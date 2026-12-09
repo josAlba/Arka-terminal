@@ -316,6 +316,7 @@ dependencies = [
  "keyring",
  "libc",
  "portable-pty",
+ "rand 0.10.5",
  "rusqlite",
  "russh",
  "serde_json",

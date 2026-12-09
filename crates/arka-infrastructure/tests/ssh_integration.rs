@@ -1,0 +1,355 @@
+//! End-to-end SSH integration against an embedded `russh` server.
+//!
+//! These tests exercise the real transport (TCP, key exchange, password auth,
+//! session channels) of [`RusshConnectionManager`], which the unit tests only
+//! cover with fakes. The server accepts user `arka` / password `secret`.
+
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, TcpListener as StdListener},
+    sync::{Arc, Mutex, Once},
+    time::Duration,
+};
+
+use arka_application::{
+    HostRepository, RepositoryError, SecretError, SecretStore, SshChannelEvent, SshChannelRequest,
+    SshConnectionKey, SshConnectionManager,
+};
+use arka_domain::{AuthMethod, Host, HostId, NewHost};
+use arka_infrastructure::{RepositoryAuthResolver, RusshConnectionManager};
+use chrono::Utc;
+use russh::{
+    keys::PrivateKey,
+    server::{Auth, ChannelOpenHandle, Msg, Server as _, Session},
+    Channel, ChannelId,
+};
+use tokio::net::TcpListener;
+
+const USER: &str = "arka";
+const PASSWORD: &str = "secret";
+const EXEC_MARKER: &str = "ARKA_EXEC_OK";
+
+struct MemoryHosts(Mutex<HashMap<HostId, Host>>);
+struct MemorySecrets(Mutex<HashMap<HostId, String>>);
+
+impl HostRepository for MemoryHosts {
+    fn save(&self, host: &Host) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().insert(host.id(), host.clone());
+        Ok(())
+    }
+
+    fn find_by_id(&self, id: HostId) -> Result<Option<Host>, RepositoryError> {
+        Ok(self.0.lock().unwrap().get(&id).cloned())
+    }
+
+    fn list(&self) -> Result<Vec<Host>, RepositoryError> {
+        Ok(self.0.lock().unwrap().values().cloned().collect())
+    }
+
+    fn delete(&self, id: HostId) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+impl SecretStore for MemorySecrets {
+    fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError> {
+        self.0.lock().unwrap().insert(host, password.to_owned());
+        Ok(())
+    }
+
+    fn get_password(&self, host: HostId) -> Result<Option<String>, SecretError> {
+        Ok(self.0.lock().unwrap().get(&host).cloned())
+    }
+
+    fn delete_password(&self, host: HostId) -> Result<(), SecretError> {
+        self.0.lock().unwrap().remove(&host);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct TestServer;
+
+impl russh::server::Server for TestServer {
+    type Handler = TestHandler;
+
+    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self::Handler {
+        TestHandler
+    }
+}
+
+struct TestHandler;
+
+impl russh::server::Handler for TestHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == USER && password == PASSWORD {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _cols: u32,
+        _rows: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, b"arka-shell ready\r\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, format!("{EXEC_MARKER}\n").into_bytes())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if data == b"exit\n" {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        } else {
+            let reply = format!("echo:{}\r\n", String::from_utf8_lossy(data));
+            session.data(channel, reply.into_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+struct ServerGuard {
+    addr: SocketAddr,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        // The server task is bound to the process; dropping the guard is enough
+        // for the test process. No fixed sleeps are used to synchronize.
+        let _ = self.addr;
+    }
+}
+
+fn host_key_policy_insecure() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Integration test only: do not touch the real ~/.ssh/known_hosts.
+        std::env::set_var("ARKA_SSH_HOST_KEY_POLICY", "insecure");
+    });
+}
+
+fn start_server() -> ServerGuard {
+    // Bind synchronously so the address is known before the server task starts.
+    let std_listener = StdListener::bind(("127.0.0.1", 0)).expect("bind test server");
+    std_listener.set_nonblocking(true).expect("nonblocking listener");
+    let addr = std_listener.local_addr().expect("local addr");
+
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(std_listener).expect("tokio listener");
+            let config = Arc::new(russh::server::Config {
+                inactivity_timeout: Some(Duration::from_secs(30)),
+                auth_rejection_time: Duration::from_millis(10),
+                auth_rejection_time_initial: Some(Duration::from_millis(0)),
+                keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                    .expect("server host key")],
+                ..Default::default()
+            });
+            let mut server = TestServer;
+            let _ = server.run_on_socket(config, &listener).await;
+        });
+    });
+
+    ServerGuard { addr }
+}
+
+struct Fixture {
+    manager: Arc<RusshConnectionManager>,
+    key: SshConnectionKey,
+}
+
+fn fixture(addr: SocketAddr) -> Fixture {
+    fixture_with_password(addr, PASSWORD)
+}
+
+fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
+    host_key_policy_insecure();
+    let host_id = HostId::new();
+    let host = Host::create(
+        host_id,
+        NewHost {
+            name: "integration".into(),
+            hostname: "127.0.0.1".into(),
+            port: Some(addr.port()),
+            username: USER.into(),
+            auth: AuthMethod::Password,
+            tags: vec![],
+            group: None,
+        },
+        Utc::now(),
+    )
+    .expect("test host");
+
+    let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::from([(host_id, host)]))));
+    let secrets =
+        Arc::new(MemorySecrets(Mutex::new(HashMap::from([(host_id, password.to_owned())]))));
+    let resolver = Arc::new(RepositoryAuthResolver::new(hosts, secrets));
+    let manager = Arc::new(RusshConnectionManager::new(resolver).expect("manager"));
+
+    Fixture {
+        manager,
+        key: SshConnectionKey {
+            host_id,
+            hostname: "127.0.0.1".into(),
+            port: addr.port(),
+            username: USER.into(),
+            auth_kind: arka_application::SshAuthKind::Password,
+        },
+    }
+}
+
+fn drain_until_eof(
+    receiver: &std::sync::mpsc::Receiver<SshChannelEvent>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut data = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timeout esperando EOF del canal SSH".into());
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(SshChannelEvent::Connected) => {}
+            Ok(SshChannelEvent::Data(chunk)) => data.extend_from_slice(&chunk),
+            Ok(SshChannelEvent::ExitStatus(_)) | Ok(SshChannelEvent::Eof) => return Ok(data),
+            Ok(SshChannelEvent::Error(message)) => return Err(message),
+            Err(error) => return Err(format!("canal SSH: {error}")),
+        }
+    }
+}
+
+#[test]
+fn exec_channel_roundtrips_over_real_ssh() {
+    let server = start_server();
+    let fixture = fixture(server.addr);
+
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("abrir exec");
+
+    let data = drain_until_eof(&receiver, Duration::from_secs(10)).expect("salida de exec");
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains(EXEC_MARKER), "salida inesperada: {text:?}");
+}
+
+#[test]
+fn shell_channel_receives_a_pty_and_echoes() {
+    let server = start_server();
+    let fixture = fixture(server.addr);
+
+    let (channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Shell { cols: 80, rows: 24 })
+        .expect("abrir shell");
+
+    let mut seen = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut sent = false;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(SshChannelEvent::Connected) => {
+                if !sent {
+                    fixture.manager.write(channel, b"ping\n").expect("escribir en el shell");
+                    sent = true;
+                }
+            }
+            Ok(SshChannelEvent::Data(chunk)) => {
+                seen.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&seen).contains("echo:ping") {
+                    break;
+                }
+            }
+            Ok(SshChannelEvent::Error(message)) => panic!("error de shell: {message}"),
+            Ok(SshChannelEvent::ExitStatus(_)) | Ok(SshChannelEvent::Eof) => break,
+            Err(error) => panic!("shell SSH: {error}"),
+        }
+    }
+
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.contains("echo:ping"), "sin eco del shell: {text:?}");
+    let _ = fixture.manager.close_channel(channel);
+}
+
+#[test]
+fn wrong_password_is_rejected() {
+    let server = start_server();
+    let fixture = fixture_with_password(server.addr, "wrong-password");
+
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("open_channel returns before auth completes");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut rejected = false;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(SshChannelEvent::Error(_)) | Ok(SshChannelEvent::Eof) => {
+                rejected = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(rejected, "el servidor debía rechazar la contraseña");
+}

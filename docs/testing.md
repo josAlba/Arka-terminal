@@ -45,12 +45,16 @@ Esto permite probar CQRS completo sin red, disco ni egui.
 
 ## SSH
 
-Hoy no hay test de red. Estrategia acordada:
+`crates/arka-infrastructure/tests/ssh_integration.rs` levanta un servidor
+`russh` embebido en `127.0.0.1:0` y prueba el camino real:
 
-1. Levantar un servidor `russh` embebido en tests o un contenedor OpenSSH.
-2. Probar password, clave privada y (cuando exista) agente.
-3. Probar resize, EOF y cierre limpio.
-4. Test de integración separado, marcado `#[ignore]` si requiere red.
+- password auth (usuario `arka` / `secret`) y rechazo de contraseña incorrecta;
+- `Exec` con datos, `ExitStatus` y `Eof`;
+- `Shell` con PTY, `Connected`, escritura y eco.
+
+El test fuerza `ARKA_SSH_HOST_KEY_POLICY=insecure` para no tocar el
+`known_hosts` real. No cubre reconnect/keepalive ni un servidor OpenSSH real;
+esas variantes quedan para un harness con contenedor si hace falta.
 
 ## UI
 

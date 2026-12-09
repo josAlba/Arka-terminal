@@ -23,3 +23,6 @@ keyring = "4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+rand = "0.10"

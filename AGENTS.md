@@ -72,8 +72,9 @@ Un cambio no está terminado si la spec y las tasks no reflejan lo implementado.
 - Dominio: tests unitarios dentro del módulo (`#[cfg(test)]`).
 - Aplicación: tests de casos de uso con dobles en memoria
   (`crates/arka-application/tests/host_flow.rs`).
-- Infraestructura: tests de integración con SQLite en memoria, PTY real y git
-  temporal. Los tests de red SSH se mockean; nunca depender de un servidor real.
+- Infraestructura: tests de integración con SQLite en memoria, PTY real, git
+  temporal y un servidor `russh` embebido en loopback para el transporte SSH.
+  Nunca depender de una red o servidor externo.
 - UI: extraer lógica a funciones puras testables (`ansi`, `forms`, `key_bytes`).
 - Un bug se arregla primero con un test que lo reproduce.
 
@@ -106,9 +107,13 @@ Alias: `cargo xt`, `cargo xci`.
 ## Seguridad y datos
 
 - Directorio de datos: `~/.local/share/arka/` (`ARKA_DATA_DIR` para override).
-- `secrets.json` se escribe con `0600`; la migración a keyring es P0 del backlog.
+- `secrets.json` se escribe con `0600`; el keyring del sistema es el almacén
+  preferente (con fallback al archivo si no está disponible).
 - Verificación de host key SSH: `known_hosts` con `tofu` (default), `strict` o
-  `insecure` vía `ARKA_SSH_HOST_KEY_POLICY`; no hay prompt interactivo todavía.
+  `insecure` vía `ARKA_SSH_HOST_KEY_POLICY`; los rechazos muestran `SHA256:…`.
+  No hay prompt interactivo todavía.
+- Reconnect/keepalive: un transporte por host, keepalive único y replay de
+  shells; el estado del proceso remoto no se conserva.
 - No añadir telemetría, red no solicitada ni dependencias que llamen a casa.
 - Revisar que un comando de shell no interpole input del usuario sin escapar.
 
