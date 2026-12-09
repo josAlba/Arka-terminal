@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 portable-pty = "0.9"
 sysinfo = "0.40"
 directories = "6"
+keyring = "4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

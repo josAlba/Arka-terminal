@@ -83,25 +83,34 @@ pub struct SshConnectionKey {
     pub auth_kind: SshAuthKind, // Password | PrivateKey | Agent
 }
 
-pub trait SshConnectionManager: Send + Sync {
-    fn acquire(&self, key: SshConnectionKey) -> Result<SshConnection, SshError>;
-    fn release(&self, key: &SshConnectionKey);
+pub enum SshChannelRequest {
+    Shell { cols: u16, rows: u16 },
+    Exec { command: String },
 }
 
-// Compartido, barato de clonar.
-impl SshConnection {
-    fn open_shell(&self, cols: u16, rows: u16)
-        -> Result<(ChannelId, Receiver<TerminalEvent>), SshError>;
-    fn open_exec(&self, command: String) -> Result<ExecOutput, SshError>;
-    fn close_channel(&self, id: ChannelId) -> Result<(), SshError>;
+pub trait SshConnectionManager: Send + Sync {
+    fn open_channel(
+        &self,
+        key: &SshConnectionKey,
+        request: SshChannelRequest,
+    ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError>;
+
+    fn write(&self, channel: SshChannelId, data: &[u8]) -> Result<(), SshManagerError>;
+    fn resize(&self, channel: SshChannelId, cols: u16, rows: u16) -> Result<(), SshManagerError>;
+    fn close_channel(&self, channel: SshChannelId) -> Result<(), SshManagerError>;
+    fn transport_state(&self, key: &SshConnectionKey) -> Option<SshTransportState>;
+    fn subscribe_transport(&self) -> Receiver<(SshConnectionKey, SshTransportState)>;
 }
 ```
 
-- Un `russh::client::Handle` por `SshConnectionKey`; `acquire` reutiliza uno vivo
-  o arranca handshake+auth.
+- Un `russh::client::Handle` por `SshConnectionKey`; `open_channel` reutiliza
+  uno vivo o arranca handshake+auth.
 - N canales por transporte (shell por pestaña, exec por métricas).
 - Un owner de keepalive por transporte (30 s por defecto, N fallos → caído).
-- `release` con refcount: al llegar a cero se cierra el transporte.
+- Refcount interno: cada canal abierto retiene el transporte y `close_channel`
+  lo libera; al llegar a cero se cierra el `Handle`.
+- `subscribe_transport` publica `Connected`/`Reconnecting`/`Disconnected`/
+  `Failed` para la UI; las claves nunca contienen secretos.
 
 ### Autenticación con agente SSH
 

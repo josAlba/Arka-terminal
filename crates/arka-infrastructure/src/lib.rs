@@ -1,7 +1,8 @@
 //! Concrete adapters for Arka.
 //!
 //! * `SqliteStore` — hosts, profile and session persistence.
-//! * `FileSecretStore` — host passwords (0600 file; see issue for keyring).
+//! * `FileSecretStore` — host passwords in a `0600` JSON file.
+//! * `FallbackSecretStore` — OS keyring first, `0600` file as fallback.
 //! * `LocalPtyBackend` — local shell through a real PTY.
 //! * `SshTerminalBackend` — interactive SSH shell with `russh`.
 //! * `SystemMetricsProbe` — CPU/RAM/load/latency locally and over SSH.
@@ -23,7 +24,7 @@ pub use clock::{SystemClock, UuidIds};
 pub use local_terminal::LocalPtyBackend;
 pub use metrics::SystemMetricsProbe;
 pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};
-pub use secrets::FileSecretStore;
+pub use secrets::{FallbackSecretStore, FileSecretStore};
 pub use sqlite::SqliteStore;
 pub use ssh_terminal::SshTerminalBackend;
 pub use workspace::GitCliInspector;

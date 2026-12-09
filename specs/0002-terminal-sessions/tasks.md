@@ -40,4 +40,7 @@
 - [ ] T21 (verde) `SshConnectionManager` con refcount por `SshConnectionKey`,
   `open_shell`/`open_exec`/`close_channel` y un owner de keepalive.
   Salida: dos consumidores comparten un solo handshake (contador en fake).
+- [x] T21a (ARK-218/301) puerto de aplicación `SshConnectionManager` con
+  `SshConnectionKey`, `SshChannelRequest::{Shell, Exec}`, eventos por canal,
+  estados de transporte, suscripción y fake object-safe. Adaptador real en T21b.
 

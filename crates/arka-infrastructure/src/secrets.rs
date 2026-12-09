@@ -3,16 +3,19 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use arka_application::{SecretError, SecretStore};
 use arka_domain::HostId;
 
+/// Service name under which Arka stores host passwords in the OS keyring.
+const KEYRING_SERVICE: &str = "arka-terminal";
+
 /// JSON file secret store, created with `0600` permissions on Unix.
 ///
-/// This is intentionally the smallest useful implementation for the MVP.
-/// The backlog tracks moving to the OS keyring / encrypted storage.
+/// Still used directly for existing installations and as the fallback of
+/// [`FallbackSecretStore`] when the OS keyring is unavailable.
 pub struct FileSecretStore {
     path: PathBuf,
     cache: Mutex<HashMap<HostId, String>>,
@@ -63,6 +66,135 @@ impl SecretStore for FileSecretStore {
         cache.remove(&host);
         self.persist(&cache)
     }
+}
+
+/// Minimal OS keyring facade so the secret store can be tested without DBus.
+trait KeyringBackend: Send + Sync {
+    fn set(&self, service: &str, user: &str, password: &str) -> Result<(), String>;
+    fn get(&self, service: &str, user: &str) -> Result<Option<String>, String>;
+    fn delete(&self, service: &str, user: &str) -> Result<(), String>;
+}
+
+/// OS keyring backend built on the `keyring` crate (Secret Service, Keychain,
+/// Credential Manager).
+struct SystemKeyring;
+
+impl KeyringBackend for SystemKeyring {
+    fn set(&self, service: &str, user: &str, password: &str) -> Result<(), String> {
+        keyring::v1::Entry::new(service, user)
+            .map_err(|error| error.to_string())?
+            .set_password(password)
+            .map_err(|error| error.to_string())
+    }
+
+    fn get(&self, service: &str, user: &str) -> Result<Option<String>, String> {
+        let entry = match keyring::v1::Entry::new(service, user) {
+            Ok(entry) => entry,
+            Err(keyring::v1::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        match entry.get_password() {
+            Ok(password) => Ok(Some(password)),
+            Err(keyring::v1::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn delete(&self, service: &str, user: &str) -> Result<(), String> {
+        let entry = match keyring::v1::Entry::new(service, user) {
+            Ok(entry) => entry,
+            Err(keyring::v1::Error::NoEntry) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+/// `SecretStore` adapter over a [`KeyringBackend`].
+///
+/// It stays private: the public wiring exposes [`FallbackSecretStore`] instead,
+/// so the generic parameter never leaks into the bootstrap API.
+struct KeyringSecretStore<B: KeyringBackend> {
+    backend: B,
+}
+
+impl<B: KeyringBackend> KeyringSecretStore<B> {
+    fn new(backend: B) -> Self {
+        Self { backend }
+    }
+}
+
+impl<B: KeyringBackend> SecretStore for KeyringSecretStore<B> {
+    fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError> {
+        let user = host.to_string();
+        self.backend.set(KEYRING_SERVICE, &user, password).map_err(SecretError::new)
+    }
+
+    fn get_password(&self, host: HostId) -> Result<Option<String>, SecretError> {
+        let user = host.to_string();
+        self.backend.get(KEYRING_SERVICE, &user).map_err(SecretError::new)
+    }
+
+    fn delete_password(&self, host: HostId) -> Result<(), SecretError> {
+        let user = host.to_string();
+        self.backend.delete(KEYRING_SERVICE, &user).map_err(SecretError::new)
+    }
+}
+
+/// Store that prefers the OS keyring and falls back to the `0600` file.
+///
+/// Existing installations that still keep passwords in `secrets.json` keep
+/// working: reads fall back to the file whenever the keyring has no entry or
+/// cannot be reached.
+pub struct FallbackSecretStore {
+    keyring: Arc<dyn SecretStore>,
+    file: FileSecretStore,
+}
+
+impl FallbackSecretStore {
+    #[must_use]
+    pub fn new(keyring: Arc<dyn SecretStore>, file: FileSecretStore) -> Self {
+        Self { keyring, file }
+    }
+}
+
+impl SecretStore for FallbackSecretStore {
+    fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError> {
+        match self.keyring.set_password(host, password) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Drop any stale keyring value so it cannot shadow the file.
+                let _ = self.keyring.delete_password(host);
+                self.file.set_password(host, password)
+            }
+        }
+    }
+
+    fn get_password(&self, host: HostId) -> Result<Option<String>, SecretError> {
+        match self.keyring.get_password(host) {
+            Ok(Some(password)) => Ok(Some(password)),
+            Ok(None) | Err(_) => self.file.get_password(host),
+        }
+    }
+
+    fn delete_password(&self, host: HostId) -> Result<(), SecretError> {
+        // A keyring failure must not block cleaning the file fallback.
+        let _ = self.keyring.delete_password(host);
+        self.file.delete_password(host)
+    }
+}
+
+/// Build the production store: OS keyring first, `0600` file as fallback.
+///
+/// The keyring is never touched here, so bootstrap cannot fail because Secret
+/// Service/DBus is unavailable.
+pub(crate) fn fallback_store(path: impl Into<PathBuf>) -> Result<FallbackSecretStore, SecretError> {
+    let file = FileSecretStore::open(path)?;
+    let keyring: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new(SystemKeyring));
+    Ok(FallbackSecretStore::new(keyring, file))
 }
 
 fn load(path: &Path) -> Result<HashMap<HostId, String>, SecretError> {
@@ -147,6 +279,190 @@ mod tests {
         store.set_password(HostId::new(), "x").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeKeyring {
+        entries: Arc<Mutex<HashMap<String, String>>>,
+        fail_set: bool,
+        fail_get: bool,
+        fail_delete: bool,
+    }
+
+    impl FakeKeyring {
+        fn failing(fail_set: bool, fail_get: bool, fail_delete: bool) -> Self {
+            Self { entries: Arc::default(), fail_set, fail_get, fail_delete }
+        }
+
+        fn key(service: &str, host: HostId) -> String {
+            format!("{service}/{}", host)
+        }
+
+        fn insert(&self, service: &str, host: HostId, password: &str) {
+            self.entries.lock().unwrap().insert(Self::key(service, host), password.to_owned());
+        }
+
+        fn contains(&self, service: &str, host: HostId) -> bool {
+            self.entries.lock().unwrap().contains_key(&Self::key(service, host))
+        }
+    }
+
+    impl KeyringBackend for FakeKeyring {
+        fn set(&self, service: &str, user: &str, password: &str) -> Result<(), String> {
+            if self.fail_set {
+                return Err("keyring no disponible".to_owned());
+            }
+            self.entries.lock().unwrap().insert(format!("{service}/{user}"), password.to_owned());
+            Ok(())
+        }
+
+        fn get(&self, service: &str, user: &str) -> Result<Option<String>, String> {
+            if self.fail_get {
+                return Err("keyring bloqueado".to_owned());
+            }
+            Ok(self.entries.lock().unwrap().get(&format!("{service}/{user}")).cloned())
+        }
+
+        fn delete(&self, service: &str, user: &str) -> Result<(), String> {
+            if self.fail_delete {
+                return Err("keyring bloqueado".to_owned());
+            }
+            self.entries.lock().unwrap().remove(&format!("{service}/{user}"));
+            Ok(())
+        }
+    }
+
+    fn fallback(keyring: FakeKeyring, path: &Path) -> FallbackSecretStore {
+        FallbackSecretStore::new(
+            Arc::new(KeyringSecretStore::new(keyring)),
+            FileSecretStore::open(path).unwrap(),
+        )
+    }
+
+    #[test]
+    fn keyring_store_roundtrips_passwords() {
+        let store = KeyringSecretStore::new(FakeKeyring::default());
+        let host = HostId::new();
+
+        store.set_password(host, "s3cret").unwrap();
+        assert_eq!(store.get_password(host).unwrap().as_deref(), Some("s3cret"));
+        store.delete_password(host).unwrap();
+        assert_eq!(store.get_password(host).unwrap(), None);
+    }
+
+    #[test]
+    fn keyring_store_treats_missing_entry_as_none() {
+        let store = KeyringSecretStore::new(FakeKeyring::default());
+        assert_eq!(store.get_password(HostId::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn keyring_errors_are_reported_without_panicking() {
+        let store = KeyringSecretStore::new(FakeKeyring::failing(true, true, true));
+        let host = HostId::new();
+
+        assert!(store.set_password(host, "x").is_err());
+        assert!(store.get_password(host).is_err());
+        assert!(store.delete_password(host).is_err());
+    }
+
+    #[test]
+    fn fallback_set_uses_keyring_when_available() {
+        let path = temp_path("fallback-set-keyring");
+        let _ = std::fs::remove_file(&path);
+        let keyring = FakeKeyring::default();
+        let store = fallback(keyring.clone(), &path);
+        let host = HostId::new();
+
+        store.set_password(host, "s3cret").unwrap();
+
+        assert!(keyring.contains(KEYRING_SERVICE, host));
+        assert_eq!(store.file.get_password(host).unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_set_writes_file_when_keyring_fails() {
+        let path = temp_path("fallback-set-file");
+        let _ = std::fs::remove_file(&path);
+        let keyring = FakeKeyring::failing(true, false, false);
+        let store = fallback(keyring, &path);
+        let host = HostId::new();
+
+        store.set_password(host, "s3cret").unwrap();
+
+        assert_eq!(store.file.get_password(host).unwrap().as_deref(), Some("s3cret"));
+        assert_eq!(store.get_password(host).unwrap().as_deref(), Some("s3cret"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_get_prefers_keyring() {
+        let path = temp_path("fallback-get-keyring");
+        let _ = std::fs::remove_file(&path);
+        let keyring = FakeKeyring::default();
+        let host = HostId::new();
+        keyring.insert(KEYRING_SERVICE, host, "keyring-pw");
+        let store = fallback(keyring, &path);
+        store.file.set_password(host, "file-pw").unwrap();
+
+        assert_eq!(store.get_password(host).unwrap().as_deref(), Some("keyring-pw"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_get_reads_legacy_file_when_keyring_has_no_entry() {
+        let path = temp_path("fallback-get-legacy");
+        let _ = std::fs::remove_file(&path);
+        let store = fallback(FakeKeyring::default(), &path);
+        let host = HostId::new();
+        store.file.set_password(host, "legacy").unwrap();
+
+        assert_eq!(store.get_password(host).unwrap().as_deref(), Some("legacy"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_get_reads_file_when_keyring_fails() {
+        let path = temp_path("fallback-get-error");
+        let _ = std::fs::remove_file(&path);
+        let store = fallback(FakeKeyring::failing(false, true, false), &path);
+        let host = HostId::new();
+        store.file.set_password(host, "legacy").unwrap();
+
+        assert_eq!(store.get_password(host).unwrap().as_deref(), Some("legacy"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_delete_clears_both_stores() {
+        let path = temp_path("fallback-delete-both");
+        let _ = std::fs::remove_file(&path);
+        let keyring = FakeKeyring::default();
+        let host = HostId::new();
+        keyring.insert(KEYRING_SERVICE, host, "keyring-pw");
+        let store = fallback(keyring.clone(), &path);
+        store.file.set_password(host, "file-pw").unwrap();
+
+        store.delete_password(host).unwrap();
+
+        assert!(!keyring.contains(KEYRING_SERVICE, host));
+        assert_eq!(store.file.get_password(host).unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_delete_tolerates_keyring_failure() {
+        let path = temp_path("fallback-delete-error");
+        let _ = std::fs::remove_file(&path);
+        let store = fallback(FakeKeyring::failing(false, false, true), &path);
+        let host = HostId::new();
+        store.file.set_password(host, "file-pw").unwrap();
+
+        store.delete_password(host).unwrap();
+
+        assert_eq!(store.file.get_password(host).unwrap(), None);
         let _ = std::fs::remove_file(&path);
     }
 }

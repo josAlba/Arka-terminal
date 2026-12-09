@@ -28,7 +28,7 @@ SFTP, reenvío de puertos ni servidor remoto.
                 │ ports (traits)               │
 ┌───────────────▼──────────────────────────────┴───────────────┐
 │ arka-infrastructure                                          │
-│  SQLite · FileSecretStore · LocalPty · SshTerminal · Metrics │
+│  SQLite · Keyring/FileSecretStore · LocalPty · SshTerminal · Metrics │
 │  GitCliInspector · SystemClock · UuidIds                     │
 └──────────────────────────────┬───────────────────────────────┘
                                │ usa
@@ -119,7 +119,7 @@ la UI; nunca exponen agregados mutables.
 ### Puertos
 
 - `HostRepository`, `ProfileRepository`, `SessionRepository`.
-- `SecretStore`.
+- `SecretStore` (keyring del sistema con fallback a archivo).
 - `TerminalBackend` (`open/write/resize/close`) con `TerminalSpec` y
   `TerminalEvent::{Connected, Data, Disconnected, Error}`.
 - `MetricsProbe` con `MetricsTarget::{Local, Remote}`.
@@ -138,10 +138,16 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Tags y auth se serializan; timestamps RFC 3339.
 - Una sola conexión protegida por `Mutex`; suficiente para la app monousuario.
 
-### Secretos (`FileSecretStore`)
+### Secretos (`FallbackSecretStore`)
 
-- JSON `{ "<host-uuid>": "password" }`, `0600`, escritura atómica con rename.
-- Deuda: no cifrado; migrar a keyring (P0).
+- Preferencia: keyring del sistema (`keyring` 4, Secret Service/Keychain) con
+  servicio `arka-terminal` y usuario = UUID del host.
+- Fallback: `secrets.json` `{ "<host-uuid>": "password" }`, `0600`, escritura
+  atómica con rename. Se usa si el keyring no está disponible o falla; también
+  permite leer vaults antiguos.
+- Al guardar, no se escribe en ambos si el keyring funciona.
+- Deuda: el fallback sigue sin cifrar y no hay aviso visual de que se está
+  usando; migrar a keyring es progresivo al volver a guardar cada contraseña.
 
 ### Terminal local (`LocalPtyBackend`)
 

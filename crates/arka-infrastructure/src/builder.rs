@@ -16,7 +16,7 @@ use crate::{
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
     paths::{database_path, ensure_data_dir, secrets_path},
-    secrets::FileSecretStore,
+    secrets::fallback_store,
     sqlite::SqliteStore,
     ssh_terminal::SshTerminalBackend,
     workspace::GitCliInspector,
@@ -125,7 +125,7 @@ impl TerminalBackend for TerminalRouter {
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let data_dir = ensure_data_dir()?;
     let store = Arc::new(SqliteStore::open(&database_path())?);
-    let secrets = Arc::new(FileSecretStore::open(secrets_path())?);
+    let secrets = Arc::new(fallback_store(secrets_path())?);
 
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
         Arc::new(LocalPtyBackend::new()),

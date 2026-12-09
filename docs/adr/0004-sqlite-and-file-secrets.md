@@ -16,6 +16,14 @@ no pueden ir en la tabla de hosts. El MVP debe funcionar sin servicios externos.
   con archivo temporal + rename.
 - Directorio `~/.local/share/arka` con `0700` en Unix.
 
+## Actualización (2026-12-09)
+
+Se implementó `FallbackSecretStore` con `keyring` 4 (Secret Service/Keychain)
+como almacén preferente y `FileSecretStore` como fallback compatible. El
+arranque no toca el keyring, así que una sesión sin DBus no rompe la app; si el
+keyring falla al guardar, la contraseña cae al archivo `0600` (sin cifrar).
+Sigue pendiente el aviso visual del fallback y el cifrado del archivo.
+
 ## Alternativas
 
 - **redb/sled**: pure Rust, pero menos herramientas de inspección y migraciones.

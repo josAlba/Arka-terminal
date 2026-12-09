@@ -125,6 +125,8 @@ pub struct SessionTab {
     pub chat: Vec<ChatMessage>,
     pub input: String,
     pub raw_mode: bool,
+    pub search: String,
+    pub search_open: bool,
     pub alternate_hint: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub metrics: MetricsState,
@@ -161,6 +163,8 @@ impl SessionTab {
             chat: vec![ChatMessage::system("Conectando…")],
             input: String::new(),
             raw_mode: false,
+            search: String::new(),
+            search_open: false,
             alternate_hint: false,
             cwd: None,
             metrics: MetricsState::new(),
@@ -354,6 +358,19 @@ impl SessionTab {
                 if ui.selectable_label(!self.raw_mode, "Chat").clicked() {
                     self.raw_mode = false;
                 }
+                if !self.raw_mode && ui.small_button("Copiar todo").clicked() {
+                    ui.ctx().copy_text(transcript(&self.chat));
+                }
+                if ui
+                    .selectable_label(self.search_open, "Buscar")
+                    .on_hover_text("Filtrar los mensajes del chat")
+                    .clicked()
+                {
+                    self.search_open = !self.search_open;
+                    if self.search_open {
+                        self.raw_mode = false;
+                    }
+                }
             });
         });
     }
@@ -366,6 +383,8 @@ impl SessionTab {
         accent: Color32,
     ) {
         self.render_alternate_hint(ui);
+        self.render_search(ui);
+        let query = if self.search_open { self.search.as_str() } else { "" };
         let height = (ui.available_height() - 52.0).max(140.0);
         egui::ScrollArea::vertical()
             .id_salt(("chat", self.id.to_string()))
@@ -375,7 +394,9 @@ impl SessionTab {
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 for message in &self.chat {
-                    render_message(ui, message, profile, accent);
+                    if message_matches(&message.text, query) {
+                        render_message(ui, message, profile, accent);
+                    }
                 }
                 ui.add_space(6.0);
             });
@@ -402,6 +423,40 @@ impl SessionTab {
                 response.request_focus();
             }
         });
+    }
+
+    fn render_search(&mut self, ui: &mut Ui) {
+        if !self.search_open {
+            return;
+        }
+        let matches = self.match_count();
+        egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Buscar").small().color(theme::MUTED));
+                let width = (ui.available_width() - 210.0).max(110.0);
+                ui.add_sized(
+                    [width, 24.0],
+                    egui::TextEdit::singleline(&mut self.search).hint_text("Filtrar mensajes…"),
+                );
+                ui.label(
+                    RichText::new(format!("{matches} coincidencias")).small().color(theme::MUTED),
+                );
+                if ui.small_button("Limpiar").clicked() {
+                    self.search.clear();
+                }
+                if ui.small_button("Cerrar").clicked() {
+                    self.search_open = false;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            self.search_open = false;
+        }
+    }
+
+    fn match_count(&self) -> usize {
+        self.chat.iter().filter(|message| message_matches(&message.text, &self.search)).count()
     }
 
     fn render_alternate_hint(&mut self, ui: &mut Ui) {
@@ -702,6 +757,34 @@ pub fn alternate_hint_visible(alternate_screen: bool, raw_mode: bool) -> bool {
     alternate_screen && !raw_mode
 }
 
+/// Whether a chat message should stay visible for the given search query.
+///
+/// Matching is trimmed, case-insensitive substring matching; an empty query
+/// matches every message.
+#[must_use]
+pub fn message_matches(text: &str, query: &str) -> bool {
+    let query = query.trim();
+    query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
+}
+
+/// Plain-text rendering of a conversation, one `Role: text` line per message.
+#[must_use]
+pub fn transcript(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(match message.role {
+            ChatRole::You => "You: ",
+            ChatRole::Terminal => "Terminal: ",
+            ChatRole::System => "System: ",
+        });
+        out.push_str(&message.text);
+    }
+    out
+}
+
 fn render_message(
     ui: &mut Ui,
     message: &ChatMessage,
@@ -713,6 +796,9 @@ fn render_message(
             ui.add_space(2.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(&message.text).small().italics().color(theme::MUTED));
+                if ui.small_button("Copiar").clicked() {
+                    ui.ctx().copy_text(message.text.clone());
+                }
             });
             ui.add_space(2.0);
         }
@@ -729,9 +815,17 @@ fn render_message(
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.72).max(160.0));
-                        ui.label(
-                            RichText::new(&message.text).monospace().size(13.0).color(theme::TEXT),
-                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&message.text)
+                                    .monospace()
+                                    .size(13.0)
+                                    .color(theme::TEXT),
+                            );
+                            if ui.small_button("Copiar").clicked() {
+                                ui.ctx().copy_text(message.text.clone());
+                            }
+                        });
                     });
             });
         }
@@ -744,9 +838,17 @@ fn render_message(
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.82).max(200.0));
-                        ui.label(
-                            RichText::new(&message.text).monospace().size(13.0).color(theme::TEXT),
-                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&message.text)
+                                    .monospace()
+                                    .size(13.0)
+                                    .color(theme::TEXT),
+                            );
+                            if ui.small_button("Copiar").clicked() {
+                                ui.ctx().copy_text(message.text.clone());
+                            }
+                        });
                     });
             });
         }
@@ -978,5 +1080,36 @@ mod tests {
         assert!(alternate_hint_visible(true, false));
         assert!(!alternate_hint_visible(true, true));
         assert!(!alternate_hint_visible(false, false));
+    }
+
+    #[test]
+    fn empty_query_matches_every_message() {
+        assert!(message_matches("git status", ""));
+        assert!(message_matches("git status", "   "));
+    }
+
+    #[test]
+    fn search_is_case_insensitive_substring() {
+        assert!(message_matches("Git STATUS --short", "status"));
+        assert!(message_matches("Git STATUS --short", "  SHORT "));
+        assert!(!message_matches("git status", "commit"));
+    }
+
+    #[test]
+    fn transcript_prefixes_each_role_on_its_own_line() {
+        let messages = vec![
+            ChatMessage::user("ls -l"),
+            ChatMessage::terminal("total 0"),
+            ChatMessage::system("Sesión conectada."),
+        ];
+        assert_eq!(
+            transcript(&messages),
+            "You: ls -l\nTerminal: total 0\nSystem: Sesión conectada."
+        );
+    }
+
+    #[test]
+    fn transcript_of_an_empty_chat_is_empty() {
+        assert_eq!(transcript(&[]), "");
     }
 }

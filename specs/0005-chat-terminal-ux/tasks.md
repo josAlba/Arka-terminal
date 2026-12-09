@@ -12,4 +12,6 @@
 - [x] T10 Buffer UTF-8 incremental entre chunks (ARK-502).
 - [x] T11 Detectar alternate screen y sugerir modo terminal (ARK-503).
 - [ ] T12 Selección, copia y búsqueda en scrollback (ARK-504).
+  Implementado copiar por mensaje, copiar transcripción y búsqueda filtrada;
+  falta selección libre con ratón.
 - [ ] T13 Shell integration bidireccional (OSC 7/133) (ARK-505).

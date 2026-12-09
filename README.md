@@ -26,7 +26,8 @@ resumen). Los datos viven en:
 
 - Linux: `~/.local/share/arka/`
 - Base de datos: `arka.db` (SQLite)
-- Secretos: `secrets.json` con permisos `0600`
+- Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
+  `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`
 
 ## Comandos
@@ -109,8 +110,11 @@ dibujan iniciales con el color de acento elegido.
 
 ## Seguridad (importante)
 
-- Las contraseñas se guardan en `secrets.json` (`0600`), **no cifradas**. Migrar
-  al keyring del sistema es prioridad alta del backlog.
+- Las contraseñas se guardan preferentemente en el **keyring del sistema**
+  (Secret Service/Keychain) vía `keyring` 4. Si no está disponible, se usa
+  `secrets.json` (`0600`) como fallback, **sin cifrar**. En ese caso la app
+  funciona, pero la persistencia es plaintext; el aviso explícito en UI es
+  deuda pendiente (ARK-002/ARK-009).
 - La host key SSH se verifica contra `~/.ssh/known_hosts` con política
   `ARKA_SSH_HOST_KEY_POLICY`:
   - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;

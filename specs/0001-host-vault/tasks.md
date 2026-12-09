@@ -19,3 +19,5 @@
   `DuplicateHost` con copia de secreto y acción «Duplicar» en UI.
 - [x] T17 (ARK-115) detección de endpoint duplicado en `CreateHost` con error
   accionable y test de no sobrescritura.
+- [x] T18 (ARK-001) keyring del sistema con fallback a `secrets.json`: puerto
+  `SecretStore`, backend inyectable, lectura de vault antiguo y tests de fallo.

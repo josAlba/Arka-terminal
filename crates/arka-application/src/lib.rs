@@ -11,6 +11,7 @@ pub mod error;
 pub mod osc7;
 pub mod ports;
 pub mod queries;
+pub mod ssh_manager;
 pub mod views;
 
 pub use application::{Application, Dependencies};
@@ -24,4 +25,8 @@ pub use ports::{
     TerminalError, TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
 };
 pub use queries::*;
+pub use ssh_manager::{
+    SshAuthKind, SshChannelEvent, SshChannelId, SshChannelRequest, SshConnectionKey,
+    SshConnectionManager, SshManagerError, SshTransportState,
+};
 pub use views::{HostView, ProfileView, SessionView};
