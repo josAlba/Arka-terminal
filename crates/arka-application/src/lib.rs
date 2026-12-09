@@ -20,10 +20,11 @@ pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandle
 pub use error::ApplicationError;
 pub use osc7::{CwdUpdate, Osc7Parser};
 pub use ports::{
-    Clock, HostRepository, IdGenerator, ImportedHost, MetricsProbe, MetricsTarget, ProbeError,
-    ProfileRepository, RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SecretError,
-    SecretStore, SessionRepository, SshConfigError, SshConfigImporter, TerminalBackend,
-    TerminalError, TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
+    Clock, HostRepository, IdGenerator, ImportedHost, KnownHostKeyView, KnownHostsError,
+    KnownHostsInspector, MetricsProbe, MetricsTarget, ProbeError, ProfileRepository, RemoteAuth,
+    RemoteWorkspaceInspector, RepositoryError, SecretError, SecretStore, SessionRepository,
+    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    WorkspaceError, WorkspaceInspector,
 };
 pub use queries::*;
 pub use ssh_manager::{

@@ -14,13 +14,14 @@ use crate::{
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
-        Clock, HostRepository, IdGenerator, MetricsProbe, ProfileRepository,
+        Clock, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe, ProfileRepository,
         RemoteWorkspaceInspector, SecretStore, SessionRepository, SshConfigImporter,
         TerminalBackend, WorkspaceInspector,
     },
     queries::{
-        GetHost, GetHostHandler, GetProfile, GetProfileHandler, GetSession, GetSessionHandler,
-        ListHosts, ListHostsHandler, ListSessions, ListSessionsHandler,
+        GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
+        GetProfileHandler, GetSession, GetSessionHandler, ListHosts, ListHostsHandler,
+        ListSessions, ListSessionsHandler,
     },
 };
 
@@ -37,6 +38,7 @@ pub struct Dependencies {
     pub inspector: Arc<dyn WorkspaceInspector>,
     pub remote_inspector: Arc<dyn RemoteWorkspaceInspector>,
     pub ssh_config: Arc<dyn SshConfigImporter>,
+    pub known_hosts: Arc<dyn KnownHostsInspector>,
 }
 
 /// Composition root for the CQRS buses.
@@ -136,6 +138,10 @@ impl Application {
         queries.register::<GetProfile, _>(GetProfileHandler::new(Arc::clone(&deps.profiles)));
         queries.register::<ListSessions, _>(ListSessionsHandler::new(Arc::clone(&deps.sessions)));
         queries.register::<GetSession, _>(GetSessionHandler::new(Arc::clone(&deps.sessions)));
+        queries.register::<GetKnownHostKeys, _>(GetKnownHostKeysHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.known_hosts),
+        ));
 
         Self {
             commands,

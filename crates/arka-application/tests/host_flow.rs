@@ -10,8 +10,9 @@ use std::{
 
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
-    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator, ImportReport,
-    ImportSshConfig, ImportedHost, InspectRemoteWorkspace, ListHosts, MetricsProbe, MetricsTarget,
+    DuplicateHost, GetHost, GetKnownHostKeys, GetProfile, GetSession, HostRepository, IdGenerator,
+    ImportReport, ImportSshConfig, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView,
+    KnownHostsError, KnownHostsInspector, ListHosts, MetricsProbe, MetricsTarget,
     OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
     RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost,
     SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
@@ -252,6 +253,39 @@ impl SshConfigImporter for FakeSshConfig {
     }
 }
 
+/// In-memory `known_hosts` inspector. Tests seed it with the keys a real
+/// adapter would read from disk and record which hosts were inspected.
+#[derive(Default)]
+struct FakeKnownHosts {
+    keys: Mutex<Vec<KnownHostKeyView>>,
+    inspected: Mutex<Vec<HostId>>,
+    error: Mutex<Option<KnownHostsError>>,
+}
+
+impl FakeKnownHosts {
+    fn set_keys(&self, keys: Vec<KnownHostKeyView>) {
+        *self.keys.lock().unwrap() = keys;
+    }
+
+    fn calls(&self) -> Vec<HostId> {
+        self.inspected.lock().unwrap().clone()
+    }
+
+    fn fail_with(&self, error: KnownHostsError) {
+        *self.error.lock().unwrap() = Some(error);
+    }
+}
+
+impl KnownHostsInspector for FakeKnownHosts {
+    fn inspect(&self, host: &Host) -> Result<Vec<KnownHostKeyView>, KnownHostsError> {
+        self.inspected.lock().unwrap().push(host.id());
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(self.keys.lock().unwrap().clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -264,6 +298,7 @@ struct Fixture {
     terminal: Arc<FakeTerminal>,
     remote: Arc<FakeRemoteInspector>,
     ssh_config: Arc<FakeSshConfig>,
+    known_hosts: Arc<FakeKnownHosts>,
 }
 
 fn fixture() -> Fixture {
@@ -274,6 +309,7 @@ fn fixture() -> Fixture {
     let terminal = Arc::new(FakeTerminal::default());
     let remote = Arc::new(FakeRemoteInspector::default());
     let ssh_config = Arc::new(FakeSshConfig::default());
+    let known_hosts = Arc::new(FakeKnownHosts::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -289,9 +325,10 @@ fn fixture() -> Fixture {
         inspector: Arc::new(FakeInspector),
         remote_inspector: remote.clone(),
         ssh_config: ssh_config.clone(),
+        known_hosts: known_hosts.clone(),
     });
 
-    Fixture { app, hosts, profiles, secrets, terminal, remote, ssh_config }
+    Fixture { app, hosts, profiles, secrets, terminal, remote, ssh_config, known_hosts }
 }
 
 fn create_host_command(hostname: &str) -> CreateHost {
@@ -663,6 +700,68 @@ fn inspect_remote_workspace_propagates_inspector_errors() {
             assert!(error.0.contains("no respondió"), "mensaje inesperado: {}", error.0);
         }
         other => panic!("expected Workspace error, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Known hosts inspection (ARK-108/ARK-201)
+// ---------------------------------------------------------------------------
+
+fn known_key(algorithm: &str, fingerprint: &str) -> KnownHostKeyView {
+    KnownHostKeyView { algorithm: algorithm.into(), fingerprint: fingerprint.into() }
+}
+
+#[test]
+fn get_known_host_keys_loads_host_and_delegates() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let keys = vec![
+        known_key("ssh-ed25519", "SHA256:first"),
+        known_key("ecdsa-sha2-nistp256", "SHA256:second"),
+    ];
+    fixture.known_hosts.set_keys(keys.clone());
+
+    let result = fixture.app.query(GetKnownHostKeys { host_id: id }).unwrap();
+
+    assert_eq!(result, keys);
+    assert_eq!(fixture.known_hosts.calls(), vec![id]);
+}
+
+#[test]
+fn get_known_host_keys_on_unknown_host_returns_not_found_without_delegating() {
+    let fixture = fixture();
+    let unknown = HostId::new();
+
+    let error = fixture.app.query(GetKnownHostKeys { host_id: unknown }).unwrap_err();
+
+    assert!(matches!(error, arka_application::ApplicationError::HostNotFound(id) if id == unknown));
+    assert!(fixture.known_hosts.calls().is_empty(), "no se consulta sin host");
+}
+
+#[test]
+fn get_known_host_keys_accepts_an_empty_list() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let keys = fixture.app.query(GetKnownHostKeys { host_id: id }).unwrap();
+
+    assert!(keys.is_empty(), "un host sin entradas known_hosts devuelve lista vacía");
+    assert_eq!(fixture.known_hosts.calls(), vec![id]);
+}
+
+#[test]
+fn get_known_host_keys_surfaces_inspector_errors() {
+    let fixture = fixture();
+    fixture.known_hosts.fail_with(KnownHostsError::new("no se pudo leer el archivo"));
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let error = fixture.app.query(GetKnownHostKeys { host_id: id }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no se pudo leer"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
     }
 }
 

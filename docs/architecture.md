@@ -199,6 +199,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   del transporte SSH compartido, con timeout de 10 s y quoting de path.
 - `InspectRemoteWorkspace { host_id, path }` resuelve el host y delega en el
   puerto `RemoteWorkspaceInspector`.
+- `GetKnownHostKeys { host_id }` lee `known_hosts` (`KnownHostsInspector`) y el
+  editor muestra algoritmo + `SHA256:…` por clave; nunca expone material privado.
 - UI: `GitPanel` tiene target local/remoto y despacha el comando en un hilo; el
   chip muestra repo/rama/dirty y nunca mezcla el repo local con una pestaña
   remota. Sin OSC 7, el path remoto cae a `"."` (home del exec).

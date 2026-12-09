@@ -161,6 +161,19 @@ impl MetricsState {
     }
 }
 
+/// Free-form mouse selection over the raw terminal grid.
+///
+/// `anchor` is where the drag started and `end` the current pointer cell; both
+/// corners are inclusive and may come in any order. `selecting` is true while
+/// the drag is in progress. Once released the highlight stays on screen until
+/// the next click or drag, so the user sees exactly what was copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    anchor: (u16, u16),
+    end: (u16, u16),
+    selecting: bool,
+}
+
 pub struct SessionTab {
     pub id: SessionId,
     pub host_id: Option<HostId>,
@@ -176,6 +189,7 @@ pub struct SessionTab {
     pub alternate_hint: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub metrics: MetricsState,
+    selection: Option<Selection>,
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
     utf8: ansi::Utf8Sanitizer,
@@ -214,6 +228,7 @@ impl SessionTab {
             alternate_hint: false,
             cwd: None,
             metrics: MetricsState::new(),
+            selection: None,
             events,
             osc7: Osc7Parser::new(),
             utf8: ansi::Utf8Sanitizer::new(),
@@ -543,13 +558,15 @@ impl SessionTab {
             self.last_size = (rows, cols);
         }
 
-        let (rect, response) = ui.allocate_exact_size(available, Sense::click());
-        if response.clicked() {
-            response.request_focus();
-        }
+        let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(6), theme::TERM_BG);
         let origin = rect.min + Vec2::new(4.0, 4.0);
+        let grid_rect = Rect::from_min_size(
+            origin,
+            Vec2::new(f32::from(cols) * char_width, f32::from(rows) * row_height),
+        );
+        self.update_selection(ui.ctx(), &response, grid_rect, char_width, row_height);
 
         let (cursor_row, cursor_col, cursor_visible) = {
             let screen = self.parser.screen();
@@ -612,6 +629,27 @@ impl SessionTab {
             (row, col, !screen.hide_cursor())
         };
 
+        if let Some(selection) = self.selection {
+            let highlight = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70);
+            let (start, end) = ordered_corners(selection.anchor, selection.end);
+            let last_col = cols.saturating_sub(1);
+            for row in start.0..=end.0.min(rows.saturating_sub(1)) {
+                let from = if row == start.0 { start.1 } else { 0 }.min(last_col);
+                let to = if row == end.0 { end.1 } else { last_col }.min(last_col);
+                if from > to {
+                    continue;
+                }
+                let cell_rect = Rect::from_min_size(
+                    Pos2::new(
+                        origin.x + f32::from(from) * char_width,
+                        origin.y + f32::from(row) * row_height,
+                    ),
+                    Vec2::new(f32::from(to - from + 1) * char_width, row_height),
+                );
+                painter.rect_filled(cell_rect, CornerRadius::same(0), highlight);
+            }
+        }
+
         if cursor_visible && response.has_focus() {
             let cursor = Rect::from_min_size(
                 Pos2::new(
@@ -640,6 +678,62 @@ impl SessionTab {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    /// Applies mouse drags to the raw-grid selection and copies on release.
+    ///
+    /// A plain click only focuses the terminal and clears any previous
+    /// highlight. Dragging starts a new selection, extending it to the cell
+    /// under the pointer (clamped to the grid). On release the selected text is
+    /// copied to the system clipboard and the highlight is kept until the next
+    /// click or drag.
+    fn update_selection(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        grid_rect: Rect,
+        char_width: f32,
+        row_height: f32,
+    ) {
+        let pointer_cell = response
+            .interact_pointer_pos()
+            .map(|pos| cell_at(pos, grid_rect, char_width, row_height));
+
+        if response.clicked() {
+            self.selection = None;
+            response.request_focus();
+            return;
+        }
+
+        if response.drag_started() {
+            if let Some(cell) = pointer_cell {
+                self.selection = Some(Selection { anchor: cell, end: cell, selecting: true });
+            }
+            response.request_focus();
+        } else if response.dragged() {
+            if let Some(cell) = pointer_cell {
+                match self.selection.as_mut() {
+                    Some(selection) => selection.end = cell,
+                    None => {
+                        self.selection =
+                            Some(Selection { anchor: cell, end: cell, selecting: true });
+                    }
+                }
+            }
+        }
+
+        if response.drag_stopped() {
+            if let Some(mut selection) = self.selection {
+                if selection.selecting {
+                    selection.selecting = false;
+                    self.selection = Some(selection);
+                    let text = selected_text(self.parser.screen(), selection.anchor, selection.end);
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                    }
                 }
             }
         }
@@ -791,6 +885,71 @@ impl SessionTab {
 #[must_use]
 pub fn alternate_hint_visible(alternate_screen: bool, raw_mode: bool) -> bool {
     alternate_screen && !raw_mode
+}
+
+/// Orders two grid corners so the first one is the top-left-most.
+#[must_use]
+fn ordered_corners(start: (u16, u16), end: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+/// Maps a pointer position to a grid cell, clamped to the visible grid.
+///
+/// Coordinates outside `rect` collapse to the nearest row/column, so a drag
+/// that leaves the terminal keeps extending the selection.
+#[must_use]
+pub fn cell_at(pos: Pos2, rect: Rect, char_width: f32, row_height: f32) -> (u16, u16) {
+    let char_width = if char_width.is_finite() { char_width.max(1.0) } else { 1.0 };
+    let row_height = if row_height.is_finite() { row_height.max(1.0) } else { 1.0 };
+    let cols = (rect.width() / char_width).floor().max(1.0);
+    let rows = (rect.height() / row_height).floor().max(1.0);
+    let x = (pos.x - rect.min.x).clamp(0.0, (cols - 1.0) * char_width);
+    let y = (pos.y - rect.min.y).clamp(0.0, (rows - 1.0) * row_height);
+    let col = (x / char_width).floor();
+    let row = (y / row_height).floor();
+    (row as u16, col as u16)
+}
+
+/// Plain text for the inclusive grid rectangle between two corners.
+///
+/// Corners may come in any order. Rows are joined with `\n`, wide-continuation
+/// cells are skipped (their base cell already carries the glyph) and trailing
+/// spaces are trimmed from every line.
+#[must_use]
+pub fn selected_text(screen: &vt100::Screen, start: (u16, u16), end: (u16, u16)) -> String {
+    let (start, end) = ordered_corners(start, end);
+    let (screen_rows, screen_cols) = screen.size();
+    let last_row = end.0.min(screen_rows.get().saturating_sub(1));
+    let last_col = screen_cols.get().saturating_sub(1);
+    let mut out = String::new();
+    for row in start.0..=last_row {
+        let from = if row == start.0 { start.1 } else { 0 }.min(last_col);
+        let to = if row == end.0 { end.1 } else { last_col }.min(last_col);
+        let mut line = String::new();
+        for col in from..=to {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let contents = cell.contents();
+            if contents.is_empty() {
+                line.push(' ');
+            } else {
+                line.push_str(contents);
+            }
+        }
+        out.push_str(line.trim_end_matches(' '));
+        if row != last_row {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Whether a chat message should stay visible for the given search query.
@@ -1204,5 +1363,57 @@ mod tests {
             apply_lifecycle(TabStatus::Connected, &TerminalEvent::Data(b"ls\n".to_vec())),
             None
         );
+    }
+
+    fn parser_with(input: &[u8], rows: u16, cols: u16) -> Parser {
+        let mut parser = Parser::new(
+            NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
+            NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
+            0,
+        );
+        parser.process(input);
+        parser
+    }
+
+    #[test]
+    fn selected_text_orders_corners_and_keeps_row_breaks() {
+        let parser = parser_with(b"hello\r\nworld\r\n", 4, 10);
+        assert_eq!(selected_text(parser.screen(), (1, 2), (0, 1)), "ello\nwor");
+        assert_eq!(selected_text(parser.screen(), (0, 1), (1, 2)), "ello\nwor");
+    }
+
+    #[test]
+    fn selected_text_trims_trailing_spaces_per_line() {
+        let parser = parser_with(b"hi   \r\nthere", 2, 10);
+        assert_eq!(selected_text(parser.screen(), (0, 0), (0, 9)), "hi");
+        assert_eq!(selected_text(parser.screen(), (0, 0), (1, 4)), "hi\nthere");
+    }
+
+    #[test]
+    fn selected_text_skips_wide_continuation_cells() {
+        let parser = parser_with("世界".as_bytes(), 2, 10);
+        assert_eq!(selected_text(parser.screen(), (0, 0), (0, 3)), "世界");
+    }
+
+    #[test]
+    fn selected_text_clamps_to_screen_bounds() {
+        let parser = parser_with(b"ab", 2, 5);
+        assert_eq!(selected_text(parser.screen(), (0, 0), (0, 99)), "ab");
+        assert_eq!(selected_text(parser.screen(), (5, 5), (9, 9)), "");
+    }
+
+    #[test]
+    fn cell_at_maps_and_clamps_pointer_position() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(80.0, 40.0));
+        assert_eq!(cell_at(Pos2::new(10.0, 20.0), rect, 8.0, 10.0), (0, 0));
+        assert_eq!(cell_at(Pos2::new(33.0, 44.0), rect, 8.0, 10.0), (2, 2));
+        assert_eq!(cell_at(Pos2::new(-50.0, -50.0), rect, 8.0, 10.0), (0, 0));
+        assert_eq!(cell_at(Pos2::new(500.0, 500.0), rect, 8.0, 10.0), (3, 9));
+    }
+
+    #[test]
+    fn cell_at_guards_against_zero_sized_metrics() {
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(80.0, 40.0));
+        assert_eq!(cell_at(Pos2::new(5.0, 5.0), rect, 0.0, 0.0), (5, 5));
     }
 }

@@ -5,9 +5,10 @@ use std::{
 };
 
 use arka_application::{
-    Application, Dependencies, MetricsProbe, ProbeError, RemoteWorkspaceInspector, RepositoryError,
-    SecretError, SshConfigImporter, SshConnectionManager, TerminalBackend, TerminalError,
-    TerminalEvent, TerminalSpec, WorkspaceInspector,
+    Application, Dependencies, KnownHostsInspector, MetricsProbe, ProbeError,
+    RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
+    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    WorkspaceInspector,
 };
 use arka_domain::SessionId;
 use thiserror::Error;
@@ -15,6 +16,7 @@ use thiserror::Error;
 use crate::{
     clock::{SystemClock, UuidIds},
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
+    known_hosts_info::FileKnownHostsInspector,
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
     paths::{database_path, ensure_data_dir, secrets_path},
@@ -191,6 +193,8 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         Arc::new(SshRemoteGitInspector::new(Arc::clone(&ssh_manager)));
     // Reads only host/port/user/key-path from `~/.ssh/config`; no secrets.
     let ssh_config: Arc<dyn SshConfigImporter> = Arc::new(FileSshConfigImporter::new());
+    // Read-only look at `~/.ssh/known_hosts`: public fingerprints for the editor.
+    let known_hosts: Arc<dyn KnownHostsInspector> = Arc::new(FileKnownHostsInspector::new());
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -204,6 +208,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         inspector,
         remote_inspector,
         ssh_config,
+        known_hosts,
     });
 
     Ok(ArkaRuntime { application: Arc::new(application), data_dir, warnings, host_key_prompts })

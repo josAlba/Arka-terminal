@@ -8,9 +8,9 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView, ImportSshConfig,
-    InspectRemoteWorkspace, InspectWorkspace, ListHosts, OpenLocalTerminal, ProfileView,
-    SetFavoriteHost,
+    Application, ConnectHost, DeleteHost, DuplicateHost, GetKnownHostKeys, GetProfile, HostView,
+    ImportSshConfig, InspectRemoteWorkspace, InspectWorkspace, ListHosts, OpenLocalTerminal,
+    ProfileView, SetFavoriteHost,
 };
 use arka_domain::{HostId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
@@ -276,6 +276,17 @@ impl ArkaApp {
         }
     }
 
+    fn edit_draft(&self, host: &HostView) -> HostDraft {
+        let mut draft = HostDraft::from_view(host);
+        if let Ok(host_id) = host.id.parse::<HostId>() {
+            match self.application.query(GetKnownHostKeys { host_id }) {
+                Ok(keys) => draft.known_keys = keys,
+                Err(error) => draft.known_hosts_error = Some(error.to_string()),
+            }
+        }
+        draft
+    }
+
     fn connect_host(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
             self.error("Identificador de host inválido.");
@@ -512,7 +523,7 @@ impl ArkaApp {
 
         match action {
             Some(HostAction::Connect(host)) => self.connect_host(&host),
-            Some(HostAction::Edit(host)) => self.draft = Some(HostDraft::from_view(&host)),
+            Some(HostAction::Edit(host)) => self.draft = Some(self.edit_draft(&host)),
             Some(HostAction::Duplicate(host)) => match host.id.parse::<HostId>() {
                 Ok(id) => {
                     let name = format!("{} (copia)", host.name);
@@ -1090,6 +1101,21 @@ impl ArkaApp {
                 }
                 field(ui, "Grupo", &mut draft.group, "AWS, oficina…");
                 field(ui, "Tags (separados por coma)", &mut draft.tags, "prod, web");
+
+                if draft.is_editing() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Claves conocidas en known_hosts")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    for line in draft.known_keys_lines() {
+                        ui.label(RichText::new(line).small().monospace().color(theme::TEXT));
+                    }
+                    if let Some(error) = &draft.known_hosts_error {
+                        ui.label(RichText::new(error).small().color(theme::RED));
+                    }
+                }
 
                 if let Some(error) = &draft.error {
                     ui.add_space(4.0);

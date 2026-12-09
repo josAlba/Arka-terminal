@@ -15,6 +15,7 @@
 pub mod builder;
 pub mod clock;
 pub mod host_key_prompt;
+pub mod known_hosts_info;
 pub mod local_terminal;
 pub mod metrics;
 pub mod paths;
@@ -33,6 +34,7 @@ pub use host_key_prompt::{
     prompt_channel, HostKeyChallenge, HostKeyDecision, HostKeyPromptRequest, HostKeyPrompter,
     HostKeyStatus,
 };
+pub use known_hosts_info::FileKnownHostsInspector;
 pub use local_terminal::LocalPtyBackend;
 pub use metrics::SystemMetricsProbe;
 pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};

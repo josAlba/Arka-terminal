@@ -4,7 +4,10 @@ use arka_domain::{HostId, SessionId};
 
 use crate::{
     error::ApplicationError,
-    ports::{HostRepository, ProfileRepository, SecretStore, SessionRepository},
+    ports::{
+        HostRepository, KnownHostKeyView, KnownHostsInspector, ProfileRepository, SecretStore,
+        SessionRepository,
+    },
     views::{HostView, ProfileView, SessionView},
 };
 
@@ -143,5 +146,38 @@ impl GetSessionHandler {
 impl QueryHandler<GetSession> for GetSessionHandler {
     fn handle(&self, query: GetSession) -> Result<Option<SessionView>, ApplicationError> {
         Ok(self.sessions.find(query.id)?.as_ref().map(SessionView::from_session))
+    }
+}
+
+/// Returns the host keys recorded in `~/.ssh/known_hosts` for a saved host.
+#[derive(Debug, Clone, Copy)]
+pub struct GetKnownHostKeys {
+    pub host_id: HostId,
+}
+
+impl Query for GetKnownHostKeys {
+    type Output = Vec<KnownHostKeyView>;
+}
+
+pub struct GetKnownHostKeysHandler {
+    hosts: Arc<dyn HostRepository>,
+    known_hosts: Arc<dyn KnownHostsInspector>,
+}
+
+impl GetKnownHostKeysHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, known_hosts: Arc<dyn KnownHostsInspector>) -> Self {
+        Self { hosts, known_hosts }
+    }
+}
+
+impl QueryHandler<GetKnownHostKeys> for GetKnownHostKeysHandler {
+    fn handle(&self, query: GetKnownHostKeys) -> Result<Vec<KnownHostKeyView>, ApplicationError> {
+        let host = self
+            .hosts
+            .find_by_id(query.host_id)?
+            .ok_or(ApplicationError::HostNotFound(query.host_id))?;
+        self.known_hosts
+            .inspect(&host)
+            .map_err(|error| ApplicationError::InvalidInput(error.to_string()))
     }
 }

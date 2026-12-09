@@ -99,6 +99,28 @@ pub struct ImportedHost {
     pub auth: AuthMethod,
 }
 
+/// One host key recorded in the local `known_hosts` file.
+///
+/// Both fields are public information: an algorithm name and a SHA-256
+/// fingerprint. They never carry private key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostKeyView {
+    pub algorithm: String,
+    pub fingerprint: String,
+}
+
+/// Failure while reading the local `known_hosts` file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error al leer las claves conocidas: {0}")]
+pub struct KnownHostsError(pub String);
+
+impl KnownHostsError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 /// Time source, injected to keep handlers deterministic in tests.
 pub trait Clock: Send + Sync {
     fn now(&self) -> DateTime<Utc>;
@@ -255,6 +277,14 @@ pub trait RemoteWorkspaceInspector: Send + Sync {
 /// flows); `None` means the default `~/.ssh/config`.
 pub trait SshConfigImporter: Send + Sync {
     fn load(&self, path: Option<&Path>) -> Result<Vec<ImportedHost>, SshConfigError>;
+}
+
+/// Reads the host keys recorded for a host in the local `known_hosts` file.
+///
+/// This is a read-only, local lookup: it never opens a network connection and
+/// never learns new keys. A missing or empty file yields an empty list.
+pub trait KnownHostsInspector: Send + Sync {
+    fn inspect(&self, host: &Host) -> Result<Vec<KnownHostKeyView>, KnownHostsError>;
 }
 
 #[cfg(test)]

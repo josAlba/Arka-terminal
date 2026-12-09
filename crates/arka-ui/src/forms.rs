@@ -1,4 +1,6 @@
-use arka_application::{CreateHost, HostView, ProfileView, SaveProfile, UpdateHost};
+use arka_application::{
+    CreateHost, HostView, KnownHostKeyView, ProfileView, SaveProfile, UpdateHost,
+};
 use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +141,8 @@ pub struct HostDraft {
     pub password: String,
     pub tags: String,
     pub group: String,
+    pub known_keys: Vec<KnownHostKeyView>,
+    pub known_hosts_error: Option<String>,
     pub error: Option<String>,
 }
 
@@ -155,6 +159,8 @@ impl Default for HostDraft {
             password: String::new(),
             tags: String::new(),
             group: String::new(),
+            known_keys: Vec::new(),
+            known_hosts_error: None,
             error: None,
         }
     }
@@ -184,8 +190,23 @@ impl HostDraft {
             password: String::new(),
             tags: view.tags.join(", "),
             group: view.group.clone().unwrap_or_default(),
+            known_keys: Vec::new(),
+            known_hosts_error: None,
             error: None,
         }
+    }
+
+    /// One line per recorded host key (`algorithm  SHA256:…`), or the Spanish
+    /// empty-state message. Fingerprints are public, so they are safe to show.
+    #[must_use]
+    pub fn known_keys_lines(&self) -> Vec<String> {
+        if self.known_keys.is_empty() {
+            return vec!["sin clave registrada en known_hosts".to_owned()];
+        }
+        self.known_keys
+            .iter()
+            .map(|key| format!("{}  {}", key.algorithm, key.fingerprint))
+            .collect()
     }
 
     #[must_use]
@@ -343,5 +364,29 @@ mod tests {
         draft.username = "deploy".into();
         draft.port = "99999".into();
         assert!(draft.create_command().is_err());
+    }
+
+    #[test]
+    fn host_draft_defaults_to_no_known_keys() {
+        let draft = HostDraft::new();
+
+        assert!(draft.known_keys.is_empty());
+        assert_eq!(draft.known_keys_lines(), vec!["sin clave registrada en known_hosts"]);
+    }
+
+    #[test]
+    fn host_draft_summarizes_known_keys_with_algorithm_and_fingerprint() {
+        let mut draft = HostDraft::new();
+        draft.known_keys = vec![
+            KnownHostKeyView { algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into() },
+            KnownHostKeyView { algorithm: "rsa-sha2-512".into(), fingerprint: "SHA256:def".into() },
+        ];
+
+        let lines = draft.known_keys_lines();
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("ssh-ed25519"), "línea inesperada: {}", lines[0]);
+        assert!(lines[0].contains("SHA256:abc"), "línea inesperada: {}", lines[0]);
+        assert!(lines[1].contains("SHA256:def"), "línea inesperada: {}", lines[1]);
     }
 }
