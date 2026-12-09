@@ -13,13 +13,22 @@
 //!
 //! Each live transport has exactly one keepalive owner: the first channel that
 //! obtains a session claims the [`Transport`] keepalive slot with an atomic flag
-//! and spawns the pinger; later channels reuse it. A failed keepalive publishes
-//! `Failed` and removes the transport, so the next `open_channel` reconnects.
-//! The full bounded, jittered reconnect state machine (with `Reconnecting`) is
-//! wave 7 of ADR 0007; end-to-end keepalive coverage needs ARK-901.
+//! and spawns the pinger; later channels reuse it.
+//!
+//! When keepalive fails (or a channel notices the handle died) the adapter
+//! publishes the immediate failure (`Failed`/`Disconnected`), removes the dead
+//! transport and starts **one** reconnect supervisor per key. The supervisor
+//! publishes `Reconnecting { attempt, retry_in_ms }`, sleeps in tokio, retries
+//! the same auth/connect path, and ends with `Connected` or, once the policy's
+//! attempt budget is spent, a Spanish `Failed`.
+//!
+//! Live channels are **not** replayed: a supervisor restore only brings the
+//! transport back; reopening shell/exec channels and showing `Reconnecting` per
+//! tab is the next backend/UI task. End-to-end reconnect coverage needs ARK-901.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -113,6 +122,86 @@ impl RepositoryAuthResolver {
 /// Default interval between SSH keepalives, as agreed in ADR 0007.
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Default reconnect backoff: 500 ms base, 30 s ceiling, eight attempts.
+const DEFAULT_RECONNECT_BASE: Duration = Duration::from_millis(500);
+const DEFAULT_RECONNECT_CAP: Duration = Duration::from_secs(30);
+const DEFAULT_RECONNECT_ATTEMPTS: u32 = 8;
+
+/// Bounded, jittered backoff used by the reconnect supervisor (ADR 0007).
+///
+/// The delay grows exponentially from `base`, is capped at `cap` and receives a
+/// deterministic ±20 % jitter derived from the attempt and a per-key seed. Two
+/// transports with different keys therefore do not reconnect in lockstep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    base: Duration,
+    cap: Duration,
+    max_attempts: u32,
+}
+
+impl ReconnectPolicy {
+    /// Builds a policy. `cap` is raised to `base` when smaller and
+    /// `max_attempts` is treated as at least one.
+    #[must_use]
+    pub const fn new(base: Duration, cap: Duration, max_attempts: u32) -> Self {
+        let cap = if cap.as_millis() < base.as_millis() { base } else { cap };
+        let max_attempts = if max_attempts == 0 { 1 } else { max_attempts };
+        Self { base, cap, max_attempts }
+    }
+
+    /// Number of connection attempts the supervisor makes before giving up.
+    #[must_use]
+    pub const fn max_attempts(self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Delay before `attempt` (1-based), in milliseconds.
+    ///
+    /// The value is exponential (`base * 2^(attempt - 1)`), capped at `cap` and
+    /// jittered by ±20 % with a deterministic seed, then clamped so it always
+    /// stays within `[base, cap]`.
+    #[must_use]
+    pub fn delay_ms(&self, attempt: u32, jitter_seed: u64) -> u64 {
+        let base = duration_millis(self.base).max(1);
+        let cap = duration_millis(self.cap).max(base);
+        // `attempt` is 1-based; clamp the exponent so the shift cannot overflow.
+        let exponent = attempt.saturating_sub(1).min(31);
+        let exponential = base.saturating_mul(1_u64 << exponent).min(cap);
+        let permille = 800 + jitter_bits(attempt, jitter_seed) % 401;
+        (exponential.saturating_mul(permille) / 1_000).clamp(base, cap)
+    }
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self::new(DEFAULT_RECONNECT_BASE, DEFAULT_RECONNECT_CAP, DEFAULT_RECONNECT_ATTEMPTS)
+    }
+}
+
+/// Saturating millisecond conversion for [`Duration`].
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Deterministic 64-bit mix of the attempt and its seed.
+///
+/// Not cryptographic: it only spreads retries so different keys do not
+/// reconnect in lockstep.
+fn jitter_bits(attempt: u32, seed: u64) -> u64 {
+    let mut mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(u64::from(attempt));
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    mixed ^= mixed >> 33;
+    mixed
+}
+
+/// Stable per-key seed for the reconnect jitter.
+fn jitter_seed(key: &SshConnectionKey) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// One live SSH transport. Every channel shares the same handle through `Arc`.
 struct Transport {
     key: SshConnectionKey,
@@ -166,24 +255,37 @@ struct ChannelHandle {
 /// State shared with the spawned channel tasks.
 struct ManagerInner {
     resolver: Arc<RepositoryAuthResolver>,
+    /// Handle used to spawn reconnect supervisors on the manager runtime.
+    runtime: tokio::runtime::Handle,
     transports: Mutex<HashMap<SshConnectionKey, Arc<Transport>>>,
     channels: Mutex<HashMap<SshChannelId, ChannelHandle>>,
     next_channel: AtomicU64,
     states: Mutex<HashMap<SshConnectionKey, SshTransportState>>,
     subscribers: Mutex<Vec<Sender<(SshConnectionKey, SshTransportState)>>>,
     keepalive_interval: Duration,
+    reconnect: ReconnectPolicy,
+    /// Keys with a live reconnect supervisor; prevents duplicate retries.
+    reconnecting: Mutex<HashSet<SshConnectionKey>>,
 }
 
 impl ManagerInner {
-    fn new(resolver: Arc<RepositoryAuthResolver>, keepalive_interval: Duration) -> Self {
+    fn new(
+        resolver: Arc<RepositoryAuthResolver>,
+        keepalive_interval: Duration,
+        reconnect: ReconnectPolicy,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             resolver,
+            runtime,
             transports: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             next_channel: AtomicU64::new(0),
             states: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             keepalive_interval,
+            reconnect,
+            reconnecting: Mutex::new(HashSet::new()),
         }
     }
 
@@ -195,39 +297,67 @@ impl ManagerInner {
         )
     }
 
-    /// Ensures there is a live, authenticated handle for `transport`.
+    /// Performs the handshake and authentication for `transport`.
     ///
-    /// The first caller performs the handshake; concurrent callers wait on the
-    /// same async mutex and then reuse the handle.
-    async fn ensure_session(
+    /// Returns the session and whether it was created now (`false` means a live
+    /// session was already cached). Publishes nothing: callers decide which
+    /// state to emit, so explicit opens and reconnect attempts never interleave
+    /// spurious `Failed` events.
+    async fn establish_session(
         &self,
         transport: &Arc<Transport>,
-    ) -> Result<Arc<ClientSession>, SshManagerError> {
+    ) -> Result<(Arc<ClientSession>, bool), SshManagerError> {
         let mut slot = transport.session.lock().await;
         if let Some(session) = slot.as_ref() {
             if !session.is_closed() {
-                return Ok(Arc::clone(session));
+                return Ok((Arc::clone(session), false));
             }
         }
         *slot = None;
 
         let key = &transport.key;
-        let auth = self.resolver.resolve(key).inspect_err(|error| {
-            self.publish(key, SshTransportState::Failed(error.to_string()));
-        })?;
-
-        let session =
-            ssh::connect(&key.hostname, key.port, &key.username, &auth).await.map_err(|error| {
-                let message = format!("{error:#}");
-                self.publish(key, SshTransportState::Failed(message.clone()));
-                SshManagerError::TransportLost(message)
-            })?;
+        let auth = self.resolver.resolve(key)?;
+        let session = ssh::connect(&key.hostname, key.port, &key.username, &auth)
+            .await
+            .map_err(|error| SshManagerError::TransportLost(format!("{error:#}")))?;
 
         let session = Arc::new(session);
         *slot = Some(Arc::clone(&session));
-        self.publish(key, SshTransportState::Connected);
+        Ok((session, true))
+    }
 
-        Ok(session)
+    /// Ensures there is a live, authenticated handle for `transport`.
+    ///
+    /// The first caller performs the handshake; concurrent callers wait on the
+    /// same async mutex and then reuse the handle. A fresh session publishes
+    /// `Connected`; a failed attempt publishes `Failed` for the channel
+    /// consumer.
+    async fn ensure_session(
+        &self,
+        transport: &Arc<Transport>,
+    ) -> Result<Arc<ClientSession>, SshManagerError> {
+        match self.establish_session(transport).await {
+            Ok((session, created)) => {
+                if created {
+                    self.publish(&transport.key, SshTransportState::Connected);
+                }
+                Ok(session)
+            }
+            Err(error) => {
+                self.publish(&transport.key, SshTransportState::Failed(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether `key` currently has a live, authenticated session.
+    async fn has_live_session(&self, key: &SshConnectionKey) -> bool {
+        let transport = { lock(&self.transports).get(key).cloned() };
+        let Some(transport) = transport else {
+            return false;
+        };
+        let slot = transport.session.lock().await;
+        slot.as_ref().is_some_and(|session| !session.is_closed())
     }
 
     fn publish(&self, key: &SshConnectionKey, state: SshTransportState) {
@@ -238,45 +368,151 @@ impl ManagerInner {
 
     /// Drops a transport whose handle died and tells every subscriber.
     ///
-    /// TODO(ADR 0007 wave 7): replace this teardown with the bounded, jittered
-    /// reconnect state machine (`Reconnecting`). There is no automatic
-    /// reconnect yet: the next `open_channel` for the key starts a fresh
-    /// transport.
-    fn invalidate_transport(&self, transport: &Arc<Transport>) {
-        self.remove_transport(transport);
+    /// Sequence: publish `Disconnected` and start the reconnect supervisor (one
+    /// per key). The supervisor retries the transport without touching the
+    /// channels; a later `open_channel` starts the keepalive owner again.
+    ///
+    /// A channel task belonging to an already-replaced transport is a no-op:
+    /// only the registered transport may be invalidated.
+    fn invalidate_transport(self: &Arc<Self>, transport: &Arc<Transport>) {
+        if !self.remove_transport(transport) {
+            return;
+        }
         self.publish(&transport.key, SshTransportState::Disconnected);
+        self.start_reconnect(transport.key.clone());
     }
 
-    /// Removes `transport` from the registry if it is still the registered one.
+    /// Removes `transport` from the registry, returning whether it was still the
+    /// registered one.
     ///
     /// Channel tasks for an already-replaced transport must not evict the newer
     /// one, hence the pointer check.
-    fn remove_transport(&self, transport: &Arc<Transport>) {
+    fn remove_transport(&self, transport: &Arc<Transport>) -> bool {
         let mut transports = lock(&self.transports);
         let stale =
             transports.get(&transport.key).is_some_and(|current| Arc::ptr_eq(current, transport));
         if stale {
             transports.remove(&transport.key);
         }
+        stale
     }
 
-    /// The keepalive owner failed: publish a Spanish failure and invalidate the
-    /// transport so the next `open_channel` reconnects.
-    fn fail_keepalive(&self, transport: &Arc<Transport>, error: &russh::Error) {
-        self.remove_transport(transport);
+    /// The keepalive owner failed: publish a Spanish failure, drop the transport
+    /// and let the reconnect supervisor retry.
+    ///
+    /// A failure reported by an already-replaced transport is ignored so a
+    /// stale task cannot flap the newer connection.
+    fn fail_keepalive(self: &Arc<Self>, transport: &Arc<Transport>, error: &russh::Error) {
+        if !self.remove_transport(transport) {
+            return;
+        }
         self.publish(&transport.key, keepalive_failure_state(error));
+        self.start_reconnect(transport.key.clone());
     }
 
     /// A channel task ended: only a dead handle invalidates the transport.
-    fn note_channel_end(&self, transport: &Arc<Transport>, session: &ClientSession) {
+    fn note_channel_end(self: &Arc<Self>, transport: &Arc<Transport>, session: &ClientSession) {
         if session.is_closed() {
             self.invalidate_transport(transport);
         }
     }
 
+    /// Claims the reconnect slot for `key`. Returns `false` when a supervisor is
+    /// already running, so failures never stack duplicate retries.
+    fn claim_reconnect(&self, key: &SshConnectionKey) -> bool {
+        lock(&self.reconnecting).insert(key.clone())
+    }
+
+    /// Releases the reconnect slot once the supervisor ends.
+    fn release_reconnect(&self, key: &SshConnectionKey) {
+        lock(&self.reconnecting).remove(key);
+    }
+
+    /// Whether a reconnect supervisor currently owns `key`.
+    #[cfg(test)]
+    fn reconnect_running(&self, key: &SshConnectionKey) -> bool {
+        lock(&self.reconnecting).contains(key)
+    }
+
+    /// Starts the single reconnect supervisor for `key`, if none is running.
+    ///
+    /// The supervisor runs on the manager's tokio runtime, never on the UI
+    /// thread. Duplicate failures for the same key are folded into the running
+    /// supervisor.
+    fn start_reconnect(self: &Arc<Self>, key: SshConnectionKey) {
+        if !self.claim_reconnect(&key) {
+            return;
+        }
+        let inner = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let lease = ReconnectLease { inner, key };
+            run_reconnect(&lease.inner, &lease.key).await;
+        });
+    }
+
     fn remove_channel(&self, channel: SshChannelId) {
         lock(&self.channels).remove(&channel);
     }
+}
+
+/// Releases the per-key reconnect slot when the supervisor ends, including on
+/// early return or panic.
+struct ReconnectLease {
+    inner: Arc<ManagerInner>,
+    key: SshConnectionKey,
+}
+
+impl Drop for ReconnectLease {
+    fn drop(&mut self) {
+        self.inner.release_reconnect(&self.key);
+    }
+}
+
+/// Reconnect supervisor for one key (ADR 0007 wave 7, ARK-202).
+///
+/// Publishes `Reconnecting` before each tokio sleep, retries the same auth and
+/// handshake path used by `ensure_session`, and finishes with `Connected` or a
+/// Spanish `Failed` once the policy budget is spent.
+///
+/// It never replays shell/exec channels: restoring tabs and the per-tab
+/// `Reconnecting` status is the next backend/UI task.
+async fn run_reconnect(inner: &Arc<ManagerInner>, key: &SshConnectionKey) {
+    let policy = inner.reconnect;
+    let seed = jitter_seed(key);
+    let mut last_error = None;
+
+    for attempt in 1..=policy.max_attempts() {
+        let delay = policy.delay_ms(attempt, seed);
+        inner.publish(key, SshTransportState::Reconnecting { attempt, retry_in_ms: delay });
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+
+        // An explicit `open_channel` may have restored the transport during the
+        // backoff. A live session already published `Connected`: stop instead
+        // of tearing it down or handshaking again.
+        if inner.has_live_session(key).await {
+            return;
+        }
+
+        let transport = inner.transport_entry(key);
+        match inner.establish_session(&transport).await {
+            Ok((_session, _created)) => {
+                // `establish_session` publishes nothing; this is the single
+                // `Connected` event of the reconnect cycle.
+                inner.publish(key, SshTransportState::Connected);
+                return;
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+
+    let detail = last_error.unwrap_or_else(|| "sin detalle".to_string());
+    inner.publish(
+        key,
+        SshTransportState::Failed(format!(
+            "no se pudo restablecer la conexión SSH tras {} intentos: {detail}",
+            policy.max_attempts()
+        )),
+    );
 }
 
 /// Multiplexed SSH connection manager backed by `russh`.
@@ -296,7 +532,7 @@ impl RusshConnectionManager {
     ///
     /// Returns the runtime build error when the worker threads cannot start.
     pub fn new(resolver: Arc<RepositoryAuthResolver>) -> std::io::Result<Self> {
-        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL)
+        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL, ReconnectPolicy::default())
     }
 
     /// Builds the manager with a custom keepalive interval.
@@ -312,19 +548,40 @@ impl RusshConnectionManager {
         resolver: Arc<RepositoryAuthResolver>,
         interval: Duration,
     ) -> std::io::Result<Self> {
-        Self::build(resolver, interval)
+        Self::build(resolver, interval, ReconnectPolicy::default())
+    }
+
+    /// Builds the manager with a custom keepalive interval and reconnect policy.
+    ///
+    /// Used by tests that cannot wait for the default backoff and by future
+    /// configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build error when the worker threads cannot start.
+    pub fn with_policies(
+        resolver: Arc<RepositoryAuthResolver>,
+        keepalive_interval: Duration,
+        reconnect: ReconnectPolicy,
+    ) -> std::io::Result<Self> {
+        Self::build(resolver, keepalive_interval, reconnect)
     }
 
     fn build(
         resolver: Arc<RepositoryAuthResolver>,
         keepalive_interval: Duration,
+        reconnect: ReconnectPolicy,
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("arka-ssh-manager")
             .build()?;
-        Ok(Self { runtime, inner: Arc::new(ManagerInner::new(resolver, keepalive_interval)) })
+        let handle = runtime.handle().clone();
+        Ok(Self {
+            runtime,
+            inner: Arc::new(ManagerInner::new(resolver, keepalive_interval, reconnect, handle)),
+        })
     }
 }
 
@@ -512,8 +769,9 @@ async fn run_channel(
 ///
 /// There is a narrow window when a session is replaced while the previous
 /// owner still sleeps: the claim defers the new owner until the old task exits,
-/// and the next `open_channel` restarts it. The full ownership state machine
-/// arrives with reconnect (ADR 0007 wave 7).
+/// and the next `open_channel` restarts it. A transport restored by the
+/// reconnect supervisor has no channel yet, so its keepalive starts with the
+/// first `open_channel`. End-to-end ownership needs ARK-901.
 fn spawn_keepalive(
     inner: &Arc<ManagerInner>,
     transport: &Arc<Transport>,
@@ -532,11 +790,11 @@ fn spawn_keepalive(
 
 /// Keepalive owner loop for one transport.
 ///
-/// Sleeps the configured interval, stops when the handle is already closed and
-/// otherwise sends `keepalive(want_reply = true)`. A failed send publishes
-/// `Failed`, invalidates the transport (so the next `open_channel` reconnects)
-/// and stops the task. Channel tasks are untouched: the failure is scoped to
-/// the transport.
+/// Sleeps the configured interval and stops when the handle is already closed or
+/// when `keepalive(want_reply = true)` fails. Either path invalidates the
+/// transport: the failure is published, the transport is dropped and the
+/// reconnect supervisor takes over. Channel tasks are untouched: the failure is
+/// scoped to the transport.
 ///
 /// End-to-end keepalive against a real server needs ARK-901.
 async fn run_keepalive(
@@ -548,6 +806,8 @@ async fn run_keepalive(
     loop {
         tokio::time::sleep(interval).await;
         if !should_keepalive(session.is_closed()) {
+            // The handle died without a keepalive error: still reconnect.
+            inner.invalidate_transport(&transport);
             break;
         }
         if let Err(error) = session.send_keepalive(true).await {
@@ -875,7 +1135,14 @@ mod tests {
     #[test]
     fn keepalive_failure_removes_transport_and_publishes_spanish_failure() {
         let (key, resolver) = unreachable_key();
-        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+        // A one-hour backoff keeps the supervisor asleep, so this test observes
+        // only the synchronous failure publication and teardown.
+        let manager = RusshConnectionManager::with_policies(
+            resolver,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            ReconnectPolicy::new(Duration::from_secs(3_600), Duration::from_secs(3_600), 1),
+        )
+        .expect("runtime");
         let subscriber = manager.subscribe_transport();
         let transport = manager.inner.transport_entry(&key);
 
@@ -895,6 +1162,164 @@ mod tests {
             !lock(&manager.inner.transports).contains_key(&key),
             "el transporte caído debe eliminarse para forzar reconexión"
         );
+        assert!(
+            manager.inner.reconnect_running(&key),
+            "un fallo del keepalive debe arrancar el supervisor de reconexión"
+        );
+    }
+
+    #[test]
+    fn invalidated_transport_publishes_disconnected_then_reconnects() {
+        let (key, resolver) = unreachable_key();
+        // Keep the supervisor asleep so the assertion is deterministic.
+        let manager = RusshConnectionManager::with_policies(
+            resolver,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            ReconnectPolicy::new(Duration::from_secs(3_600), Duration::from_secs(3_600), 1),
+        )
+        .expect("runtime");
+        let subscriber = manager.subscribe_transport();
+        let transport = manager.inner.transport_entry(&key);
+
+        manager.inner.invalidate_transport(&transport);
+
+        let (_key, state) = subscriber
+            .recv_timeout(Duration::from_secs(1))
+            .expect("la invalidación debe publicar su estado");
+        assert_eq!(state, SshTransportState::Disconnected);
+        assert!(!lock(&manager.inner.transports).contains_key(&key));
+        assert!(manager.inner.reconnect_running(&key), "debe arrancar el supervisor");
+    }
+
+    #[test]
+    fn a_stale_transport_failure_does_not_flap_the_replacement() {
+        let (key, resolver) = unreachable_key();
+        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+        let stale = manager.inner.transport_entry(&key);
+        let replacement = Arc::new(Transport::new(key.clone()));
+        lock(&manager.inner.transports).insert(key.clone(), Arc::clone(&replacement));
+        let subscriber = manager.subscribe_transport();
+
+        manager.inner.fail_keepalive(&stale, &russh::Error::SendError);
+
+        assert_eq!(
+            manager.transport_state(&key),
+            None,
+            "un fallo obsoleto no debe publicar estado"
+        );
+        assert!(!manager.inner.reconnect_running(&key), "ni arrancar una reconexión");
+        assert!(
+            lock(&manager.inner.transports)
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &replacement)),
+            "el transporte nuevo no debe expulsarse"
+        );
+        assert!(subscriber.recv_timeout(Duration::from_millis(50)).is_err(), "sin eventos");
+    }
+
+    #[test]
+    fn reconnect_policy_grows_exponentially_and_caps_at_thirty_seconds() {
+        let policy = ReconnectPolicy::default();
+        let delays: Vec<u64> = (1..=12).map(|attempt| policy.delay_ms(attempt, 42)).collect();
+
+        assert!(
+            delays[..6].windows(2).all(|window| window[0] <= window[1]),
+            "el retardo debe crecer antes del techo: {delays:?}"
+        );
+        assert!((500..=600).contains(&delays[0]), "primer retardo fuera de rango: {}", delays[0]);
+        assert!(delays.iter().all(|delay| *delay <= 30_000), "sin superar el techo: {delays:?}");
+        assert_eq!(
+            delays.iter().copied().max(),
+            Some(30_000),
+            "el retardo debe alcanzar el techo: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_policy_stays_within_bounds_for_every_seed_and_attempt() {
+        let policy = ReconnectPolicy::default();
+        for seed in 0..=64_u64 {
+            for attempt in 0..=12 {
+                let delay = policy.delay_ms(attempt, seed);
+                assert!(
+                    (500..=30_000).contains(&delay),
+                    "retardo {delay} fuera de [500, 30 000] (intento {attempt}, semilla {seed})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_policy_jitter_differs_between_seeds() {
+        let policy = ReconnectPolicy::default();
+        let distinct: HashSet<u64> = (0..32_u64).map(|seed| policy.delay_ms(1, seed)).collect();
+
+        assert!(distinct.len() > 1, "el jitter debería variar entre semillas: {distinct:?}");
+    }
+
+    #[test]
+    fn reconnect_supervisor_is_claimed_once_per_key() {
+        let (key, resolver) = unreachable_key();
+        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+
+        assert!(manager.inner.claim_reconnect(&key), "el primer fallo debe iniciar el supervisor");
+        assert!(!manager.inner.claim_reconnect(&key), "un segundo fallo no debe duplicarlo");
+        assert!(manager.inner.reconnect_running(&key));
+
+        manager.inner.release_reconnect(&key);
+        assert!(!manager.inner.reconnect_running(&key), "al terminar se libera la clave");
+        assert!(manager.inner.claim_reconnect(&key), "un fallo posterior puede reintentar");
+    }
+
+    #[test]
+    fn keepalive_failure_runs_the_supervisor_until_attempts_run_out() {
+        let (key, resolver) = unreachable_key();
+        let policy = ReconnectPolicy::new(Duration::from_millis(5), Duration::from_millis(10), 2);
+        let manager =
+            RusshConnectionManager::with_policies(resolver, DEFAULT_KEEPALIVE_INTERVAL, policy)
+                .expect("runtime");
+        let subscriber = manager.subscribe_transport();
+        let transport = manager.inner.transport_entry(&key);
+
+        manager.inner.fail_keepalive(&transport, &russh::Error::SendError);
+        assert!(manager.inner.reconnect_running(&key), "el fallo debe arrancar el supervisor");
+
+        let mut states = Vec::new();
+        while states.len() < 4 {
+            let (_key, state) = subscriber
+                .recv_timeout(Duration::from_secs(10))
+                .expect("el supervisor debe publicar cada intento");
+            states.push(state);
+        }
+
+        assert!(
+            matches!(&states[0], SshTransportState::Failed(_)),
+            "primero el fallo inmediato: {:?}",
+            states[0]
+        );
+        match &states[1] {
+            SshTransportState::Reconnecting { attempt: 1, retry_in_ms } => {
+                assert!((5..=10).contains(retry_in_ms), "retardo inesperado: {retry_in_ms}");
+            }
+            other => panic!("estado inesperado: {other:?}"),
+        }
+        assert!(
+            matches!(&states[2], SshTransportState::Reconnecting { attempt: 2, .. }),
+            "estado inesperado: {:?}",
+            states[2]
+        );
+        match &states[3] {
+            SshTransportState::Failed(message) => {
+                assert!(message.contains("restablecer"), "mensaje inesperado: {message}");
+            }
+            other => panic!("estado inesperado: {other:?}"),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while manager.inner.reconnect_running(&key) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!manager.inner.reconnect_running(&key), "el supervisor debe liberar la clave");
     }
 
     #[test]

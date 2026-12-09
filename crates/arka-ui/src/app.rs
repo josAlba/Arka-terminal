@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
@@ -8,8 +8,9 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView, InspectWorkspace,
-    ListHosts, OpenLocalTerminal, ProfileView, SetFavoriteHost,
+    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView,
+    InspectRemoteWorkspace, InspectWorkspace, ListHosts, OpenLocalTerminal, ProfileView,
+    SetFavoriteHost,
 };
 use arka_domain::{HostId, WorkspaceContext};
 use eframe::CreationContext;
@@ -44,9 +45,22 @@ struct Toast {
     born: Instant,
 }
 
+/// What the git panel should inspect: a local path or a remote working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitTarget {
+    Local(String),
+    Remote { host_id: HostId, path: String },
+}
+
+impl GitTarget {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+}
+
 #[derive(Default)]
 struct GitPanel {
-    path: Option<String>,
+    target: Option<GitTarget>,
     context: Option<WorkspaceContext>,
     error: Option<String>,
     rx: Option<Receiver<Result<WorkspaceContext, String>>>,
@@ -54,24 +68,50 @@ struct GitPanel {
 }
 
 impl GitPanel {
-    fn refresh(&mut self, application: &Arc<Application>, path: String, force: bool) {
-        if self.pending {
-            return;
+    /// Points the panel at `target`, dropping any previous result or in-flight
+    /// inspection when the target changes.
+    ///
+    /// Clearing the context is what keeps a remote tab from ever showing the
+    /// local repo (and vice versa): a stale worker cannot write into the new
+    /// target because its receiver is dropped here.
+    fn adopt_target(&mut self, target: &GitTarget) -> bool {
+        if self.target.as_ref() == Some(target) {
+            return false;
         }
-        if !force
-            && self.path.as_deref() == Some(path.as_str())
-            && (self.context.is_some() || self.error.is_some())
-        {
+        self.target = Some(target.clone());
+        self.context = None;
+        self.error = None;
+        self.rx = None;
+        self.pending = false;
+        true
+    }
+
+    fn should_start(&self, target: &GitTarget, force: bool) -> bool {
+        if self.pending {
+            return false;
+        }
+        force
+            || self.target.as_ref() != Some(target)
+            || (self.context.is_none() && self.error.is_none())
+    }
+
+    fn refresh(&mut self, application: &Arc<Application>, target: GitTarget, force: bool) {
+        self.adopt_target(&target);
+        if !self.should_start(&target, force) {
             return;
         }
         self.pending = true;
-        self.path = Some(path.clone());
         self.error = None;
         let application = Arc::clone(application);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result =
-                application.dispatch(InspectWorkspace { path }).map_err(|error| error.to_string());
+            let result = match target {
+                GitTarget::Local(path) => application.dispatch(InspectWorkspace { path }),
+                GitTarget::Remote { host_id, path } => {
+                    application.dispatch(InspectRemoteWorkspace { host_id, path })
+                }
+            }
+            .map_err(|error| error.to_string());
             let _ = sender.send(result);
         });
         self.rx = Some(receiver);
@@ -105,6 +145,28 @@ impl GitPanel {
     }
 }
 
+/// Target of the panel when no tab is selected.
+fn local_git_target(cwd: Option<&Path>) -> Option<GitTarget> {
+    cwd.map(|path| path.display().to_string())
+        .or_else(|| std::env::current_dir().ok().map(|path| path.display().to_string()))
+        .map(GitTarget::Local)
+}
+
+/// Target of a session tab.
+///
+/// A remote shell without OSC 7 shell integration has no known cwd, so the
+/// path falls back to `.`. The remote inspector runs `git -C .` inside the exec
+/// session, which resolves to that user's home directory.
+fn tab_git_target(tab: &SessionTab) -> Option<GitTarget> {
+    let cwd = tab.cwd.as_ref().map(|path| path.display().to_string());
+    match tab.host_id {
+        Some(host_id) => {
+            Some(GitTarget::Remote { host_id, path: cwd.unwrap_or_else(|| ".".to_owned()) })
+        }
+        None => local_git_target(tab.cwd.as_deref()),
+    }
+}
+
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         theme::install(&cc.egui_ctx);
@@ -127,8 +189,8 @@ impl ArkaApp {
             git: GitPanel::default(),
             toast: None,
         };
-        if let Ok(cwd) = std::env::current_dir() {
-            app.git.refresh(&app.application, cwd.display().to_string(), true);
+        if let Some(target) = local_git_target(None) {
+            app.git.refresh(&app.application, target, true);
         }
         app
     }
@@ -176,7 +238,9 @@ impl ArkaApp {
                 );
                 if let Ok(cwd) = std::env::current_dir() {
                     tab.cwd = Some(cwd.clone());
-                    self.git.refresh(&self.application, cwd.display().to_string(), true);
+                    if let Some(target) = local_git_target(Some(cwd.as_path())) {
+                        self.git.refresh(&self.application, target, true);
+                    }
                 }
                 self.tabs.push(tab);
                 self.active = Some(self.tabs.len() - 1);
@@ -220,15 +284,12 @@ impl ArkaApp {
             if self.tabs.is_empty() { None } else { Some(index.min(self.tabs.len() - 1)) };
     }
 
-    fn active_cwd(&self) -> Option<String> {
+    /// Target the git panel should follow: the active tab's working copy, or
+    /// the local current directory when no tab is open.
+    fn active_git_target(&self) -> Option<GitTarget> {
         match self.active.and_then(|index| self.tabs.get(index)) {
-            Some(tab) if tab.host_id.is_none() => tab
-                .cwd
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .or_else(|| std::env::current_dir().ok().map(|path| path.display().to_string())),
-            Some(_) => None,
-            None => std::env::current_dir().ok().map(|path| path.display().to_string()),
+            Some(tab) => tab_git_target(tab),
+            None => local_git_target(None),
         }
     }
 
@@ -589,28 +650,20 @@ impl ArkaApp {
     }
 
     fn render_git_chip(&mut self, ui: &mut Ui) {
-        let remote_active = self
-            .active
-            .and_then(|index| self.tabs.get(index))
-            .is_some_and(|tab| tab.host_id.is_some());
-
-        if remote_active {
-            ui.label(
-                RichText::new("git remoto: pendiente de shell integration")
-                    .small()
-                    .color(theme::MUTED),
-            );
-            return;
-        }
+        let target = self.active_git_target();
+        let remote = target.as_ref().is_some_and(GitTarget::is_remote);
+        theme::chip(ui, if remote { "git remoto" } else { "git" }, theme::MUTED);
 
         if self.git.pending {
             ui.add(egui::Spinner::new().size(12.0));
+            if self.git.context.is_none() {
+                ui.label(RichText::new("leyendo git…").small().color(theme::MUTED));
+            }
         }
 
         if let Some(context) = &self.git.context {
             match context.git() {
                 Some(git) => {
-                    theme::chip(ui, "git", theme::MUTED);
                     ui.label(
                         RichText::new(format!("{} · {}", context.name(), git.summary()))
                             .small()
@@ -626,13 +679,13 @@ impl ArkaApp {
             }
         } else if let Some(error) = &self.git.error {
             ui.label(RichText::new(error).small().color(theme::RED));
-        } else {
+        } else if !self.git.pending {
             ui.label(RichText::new("detectando git…").small().color(theme::MUTED));
         }
 
         if ui.small_button("↻").on_hover_text("Volver a detectar rama y estado").clicked() {
-            if let Some(path) = self.active_cwd() {
-                self.git.refresh(&self.application, path, true);
+            if let Some(target) = target {
+                self.git.refresh(&self.application, target, true);
             }
         }
     }
@@ -1135,12 +1188,9 @@ impl eframe::App for ArkaApp {
         }
         self.git.poll(&ctx);
 
-        if !cwds.is_empty() {
-            if let Some(path) = self.active_cwd() {
-                self.git.refresh(&self.application, path, true);
-            }
-        } else if let Some(path) = self.active_cwd() {
-            self.git.refresh(&self.application, path, false);
+        if let Some(target) = self.active_git_target() {
+            let force = !cwds.is_empty();
+            self.git.refresh(&self.application, target, force);
         }
 
         if let Some(toast) = &self.toast {
@@ -1245,4 +1295,122 @@ fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(RichText::new(label).small().color(theme::MUTED));
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::mpsc};
+
+    use arka_domain::SessionId;
+
+    use super::*;
+
+    fn tab(host_id: Option<HostId>, cwd: Option<&str>) -> SessionTab {
+        let (_sender, receiver) = mpsc::channel();
+        let mut tab = SessionTab::new(
+            SessionId::new(),
+            host_id,
+            "sesión".into(),
+            "destino".into(),
+            receiver,
+            24,
+            80,
+        );
+        tab.cwd = cwd.map(PathBuf::from);
+        tab
+    }
+
+    fn panel_with_context(target: GitTarget) -> GitPanel {
+        GitPanel {
+            target: Some(target),
+            context: Some(WorkspaceContext::new("/tmp", None)),
+            ..GitPanel::default()
+        }
+    }
+
+    fn remote_target(host_id: HostId, path: &str) -> GitTarget {
+        GitTarget::Remote { host_id, path: path.into() }
+    }
+
+    #[test]
+    fn local_tab_uses_its_shell_cwd() {
+        let target = tab_git_target(&tab(None, Some("/home/dev/app")));
+        assert_eq!(target, Some(GitTarget::Local("/home/dev/app".into())));
+    }
+
+    #[test]
+    fn remote_tab_carries_the_host_and_its_cwd() {
+        let host_id = HostId::new();
+        let target = tab_git_target(&tab(Some(host_id), Some("/srv/app")));
+        assert_eq!(target, Some(remote_target(host_id, "/srv/app")));
+        assert!(target.as_ref().is_some_and(GitTarget::is_remote));
+    }
+
+    #[test]
+    fn remote_tab_without_osc7_falls_back_to_the_exec_home() {
+        let host_id = HostId::new();
+        let target = tab_git_target(&tab(Some(host_id), None));
+        assert_eq!(
+            target,
+            Some(remote_target(host_id, ".")),
+            "sin cwd remoto se inspecciona el home del exec"
+        );
+    }
+
+    #[test]
+    fn changing_the_target_discards_the_previous_context() {
+        let mut panel = panel_with_context(GitTarget::Local("/local".into()));
+        panel.error = Some("fallo previo".into());
+        panel.pending = true;
+
+        assert!(panel.adopt_target(&remote_target(HostId::new(), ".")));
+        assert!(panel.context.is_none(), "una pestaña remota no debe mostrar el repo local");
+        assert!(panel.error.is_none());
+        assert!(!panel.pending, "la inspección anterior se descarta");
+        assert!(panel.rx.is_none());
+    }
+
+    #[test]
+    fn keeping_the_target_preserves_the_context() {
+        let target = GitTarget::Local("/local".into());
+        let mut panel = panel_with_context(target.clone());
+
+        assert!(!panel.adopt_target(&target));
+        assert!(panel.context.is_some());
+    }
+
+    #[test]
+    fn an_inspected_target_is_only_repeated_with_force() {
+        let target = GitTarget::Local("/local".into());
+        let panel = panel_with_context(target.clone());
+
+        assert!(!panel.should_start(&target, false));
+        assert!(panel.should_start(&target, true));
+    }
+
+    #[test]
+    fn a_target_with_an_error_is_retried_only_with_force() {
+        let target = GitTarget::Local("/local".into());
+        let mut panel = panel_with_context(target.clone());
+        panel.context = None;
+        panel.error = Some("git no disponible".into());
+
+        assert!(!panel.should_start(&target, false));
+        assert!(panel.should_start(&target, true));
+    }
+
+    #[test]
+    fn an_uninspected_target_starts_right_away() {
+        let panel = GitPanel::default();
+        assert!(panel.should_start(&GitTarget::Local("/local".into()), false));
+    }
+
+    #[test]
+    fn a_pending_inspection_is_never_started_twice() {
+        let target = remote_target(HostId::new(), ".");
+        let mut panel = panel_with_context(target.clone());
+        panel.pending = true;
+
+        assert!(!panel.should_start(&target, true));
+    }
 }

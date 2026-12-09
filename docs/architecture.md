@@ -172,8 +172,9 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Canales shell/exec independientes; un fallo de canal no derriba el transporte.
 - `SystemMetricsProbe` ya usa el canal `exec` del gestor; si no hay transporte
   vivo, cae a una conexión corta acotada por timeout.
-- Pendiente: reconexión con backoff, keepalive y fan-out de caída a todos los
-  canales.
+- Keepalive y supervisor de reconexión con backoff/jitter ya implementados; el
+  replay de canales shell tras reconectar y el estado visual «Reconectando»
+  quedan pendientes (T22).
 - `known_hosts` con TOFU/strict e auth por agente ya implementados; falta el
   prompt interactivo y keyboard-interactive.
 
@@ -196,8 +197,9 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   del transporte SSH compartido, con timeout de 10 s y quoting de path.
 - `InspectRemoteWorkspace { host_id, path }` resuelve el host y delega en el
   puerto `RemoteWorkspaceInspector`.
-- La UI aún muestra «git remoto pendiente»; el chip remoto se cablea en la
-  siguiente oleada.
+- UI: `GitPanel` tiene target local/remoto y despacha el comando en un hilo; el
+  chip muestra repo/rama/dirty y nunca mezcla el repo local con una pestaña
+  remota. Sin OSC 7, el path remoto cae a `"."` (home del exec).
 - No se interpola input de usuario sin quoting; el local usa argumentos
   separados.
 

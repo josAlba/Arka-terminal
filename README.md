@@ -7,8 +7,8 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
   grupos, favoritos, duplicado y detección de endpoints repetidos.
 - **Un solo transporte SSH por host**: shell y métricas comparten canales.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
-- **Contexto git**: detecta si el directorio está dentro de un repositorio y
-  muestra rama, estado sucio y commits adelante/atrás.
+- **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
+  local como en el host remoto.
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
 - **Secretos en el keyring del sistema** con fallback local seguro.
 

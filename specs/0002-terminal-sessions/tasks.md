@@ -33,9 +33,12 @@
   `Disconnected` una vez: la máquina emite `Reconnecting { attempt: 1 }` y luego
   `Connected`, y el `next_at` crece con jitter dentro de [base, techo].
   Salida: `reconnect_backoff_is_bounded_and_jittered` (ARK-202).
-- [ ] T19 (verde) máquina `Connected -> Disconnected -> Backoff -> Reconnecting
+- [x] T19 (verde) máquina `Connected -> Disconnected -> Backoff -> Reconnecting
   -> Connected|Failed` en el adaptador, con `sleep` en tokio y sin bloqueo de UI.
-  Salida: la pestaña muestra «Reconectando (intento N)» y no congela egui.
+  Núcleo implementado (backoff 500 ms–30 s, jitter, dedupe y `Reconnecting`);
+  el replay de canales y el estado visual quedan en T22.
+- [ ] T22 Replay de canales shell tras reconectar + `TabStatus::Reconnecting` y
+  mensaje «Reconectando (intento N)» en UI (ARK-202).
 - [ ] T20 (rojo) multiplexación: un `SshConnection` abre dos canales (shell +
   exec); cerrar/fallar el exec deja el shell vivo y viceversa.
   Salida: `channel_failure_is_isolated` (ARK-218/301).
