@@ -4,9 +4,10 @@ use crate::{
     commands::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
-        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
-        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, UpdateHost,
-        UpdateHostHandler, WriteToSession, WriteToSessionHandler,
+        DuplicateHost, DuplicateHostHandler, InspectWorkspace, InspectWorkspaceHandler,
+        OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession, ResizeSessionHandler,
+        SaveProfile, SaveProfileHandler, UpdateHost, UpdateHostHandler, WriteToSession,
+        WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -60,6 +61,12 @@ impl Application {
         commands.register::<DeleteHost, _>(DeleteHostHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.secrets),
+        ));
+        commands.register::<DuplicateHost, _>(DuplicateHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
         ));
         commands.register::<SaveProfile, _>(SaveProfileHandler::new(
             Arc::clone(&deps.profiles),

@@ -82,9 +82,9 @@ UI ──query(ListHosts)─────► QueryBus ────► ListHostsHa
 
 - **Local**: `portable-pty` abre un PTY real, lanza `$SHELL` y conserva resize,
   colores y aplicaciones interactivas.
-- **SSH**: `russh` (Rust puro) abre un canal con PTY y shell. Password y clave
-  privada OpenSSH soportadas. Agente SSH y verificación estricta de host key
-  están en el backlog.
+- **SSH**: `russh` (Rust puro) abre un canal con PTY y shell. Password, clave
+  privada OpenSSH y agente SSH (`SSH_AUTH_SOCK`) soportadas. La verificación de
+  host key existe con TOFU/strict; falta el prompt interactivo.
 - **Chat**: la app conserva además un `vt100::Parser` para la vista real. En
   modo chat se limpian secuencias ANSI y se agrupa la salida por comando.
 

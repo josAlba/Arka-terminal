@@ -15,3 +15,7 @@
 - [x] T13 UI: sidebar, búsqueda, tarjetas, modal y confirmación de borrado.
 - [ ] T14 Importar `~/.ssh/config` (ARK-104).
 - [ ] T15 Carpetas/grupos como entidades y favoritos (backlog).
+- [x] T16 (ARK-101) duplicar host: dominio `Host::duplicate`, comando
+  `DuplicateHost` con copia de secreto y acción «Duplicar» en UI.
+- [x] T17 (ARK-115) detección de endpoint duplicado en `CreateHost` con error
+  accionable y test de no sobrescritura.

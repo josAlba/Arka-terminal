@@ -7,6 +7,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use arka_application::RemoteAuth;
 use russh::keys::{
+    agent::client::{AgentClient, AgentStream},
     known_hosts::{check_known_hosts_path, learn_known_hosts_path},
     PublicKey, PublicKeyOrCertificate,
 };
@@ -165,6 +166,97 @@ impl russh::client::Handler for ClientHandler {
 
 pub(crate) type ClientSession = russh::client::Handle<ClientHandler>;
 
+/// Boxed agent client: the transport is platform-specific, but boxing keeps
+/// `authenticate_with_agent` portable.
+type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
+
+/// Opens a connection to the running SSH agent through `SSH_AUTH_SOCK`.
+#[cfg(unix)]
+async fn connect_agent() -> Result<Agent> {
+    let agent = AgentClient::connect_env()
+        .await
+        .map_err(|error| anyhow::anyhow!(describe_agent_connect_error(&error)))?;
+    Ok(agent.dynamic())
+}
+
+/// Agent auth needs a Unix socket; other targets report a clear error instead
+/// of failing to compile.
+#[cfg(not(unix))]
+async fn connect_agent() -> Result<Agent> {
+    bail!("la autenticación con agente SSH requiere un sistema Unix con SSH_AUTH_SOCK")
+}
+
+/// Maps a failure to open the agent to a user-facing Spanish message.
+fn describe_agent_connect_error(error: &russh::keys::Error) -> String {
+    match error {
+        russh::keys::Error::EnvVar("SSH_AUTH_SOCK") => {
+            "no se encontró SSH_AUTH_SOCK: inicie ssh-agent (eval \"$(ssh-agent -s)\") o exporte SSH_AUTH_SOCK".to_string()
+        }
+        russh::keys::Error::BadAuthSock => {
+            "SSH_AUTH_SOCK apunta a un socket inexistente: reinicie ssh-agent".to_string()
+        }
+        russh::keys::Error::IO(_) => {
+            format!("no se pudo conectar al agente SSH en SSH_AUTH_SOCK: {error}")
+        }
+        other => format!("fallo del agente SSH: {other}"),
+    }
+}
+
+/// Builds the message shown when the agent offered identities but none were
+/// accepted. Only counts are reported, never key material.
+fn describe_agent_rejection(
+    hostname: &str,
+    username: &str,
+    offered: usize,
+    sign_failures: usize,
+) -> String {
+    if sign_failures == 0 {
+        format!(
+            "el agente SSH ofreció {offered} identidad(es), pero {hostname} rechazó todas para {username}"
+        )
+    } else {
+        format!(
+            "el agente SSH no pudo firmar con {sign_failures} de {offered} identidad(es) y {hostname} rechazó el resto para {username}"
+        )
+    }
+}
+
+/// Authenticates by offering every identity loaded in the SSH agent.
+///
+/// Private keys never leave the agent: this side only receives signatures, so
+/// no key is read from disk. An individual signing failure is treated as that
+/// identity being unusable and the next one is tried.
+async fn authenticate_with_agent(
+    session: &mut ClientSession,
+    hostname: &str,
+    username: &str,
+) -> Result<()> {
+    let mut agent = connect_agent().await?;
+
+    let identities = agent.request_identities().await.map_err(|error| {
+        anyhow::anyhow!("no se pudieron listar las identidades del agente SSH: {error}")
+    })?;
+
+    if identities.is_empty() {
+        bail!("el agente SSH no tiene identidades cargadas: añada una clave con ssh-add");
+    }
+
+    let offered = identities.len();
+    let hash = session.best_supported_rsa_hash().await?.flatten();
+    let mut sign_failures = 0usize;
+
+    for identity in &identities {
+        let key = identity.public_key().into_owned();
+        match session.authenticate_publickey_with(username, key, hash, &mut agent).await {
+            Ok(result) if result.success() => return Ok(()),
+            Ok(_) => {}
+            Err(_) => sign_failures += 1,
+        }
+    }
+
+    bail!(describe_agent_rejection(hostname, username, offered, sign_failures))
+}
+
 /// Connects and authenticates. Shared by the interactive shell and the metrics
 /// probe, so both use exactly the same auth path.
 pub(crate) async fn connect(
@@ -205,7 +297,8 @@ pub(crate) async fn connect(
             session.authenticate_publickey(username, key).await?
         }
         RemoteAuth::Agent => {
-            bail!("la autenticación con agente SSH todavía no está soportada")
+            authenticate_with_agent(&mut session, hostname, username).await?;
+            return Ok(session);
         }
     };
 
@@ -377,5 +470,35 @@ mod tests {
             verify_host_key(HostKeyPolicy::Strict, "example.com", 2222, &test_key(KEY_A), None),
             HostKeyOutcome::Rejected(reason) if reason.contains("HOME")
         ));
+    }
+
+    #[test]
+    fn agent_connect_error_mentions_missing_env_var() {
+        let message = describe_agent_connect_error(&russh::keys::Error::EnvVar("SSH_AUTH_SOCK"));
+        assert!(message.contains("SSH_AUTH_SOCK"));
+        assert!(message.contains("ssh-agent"));
+    }
+
+    #[test]
+    fn agent_connect_error_mentions_stale_socket() {
+        let message = describe_agent_connect_error(&russh::keys::Error::BadAuthSock);
+        assert!(message.contains("SSH_AUTH_SOCK"));
+        assert!(message.contains("socket"));
+    }
+
+    #[test]
+    fn agent_rejection_reports_offered_count_without_key_material() {
+        let message = describe_agent_rejection("example.com", "alice", 3, 0);
+        assert!(message.contains("example.com"));
+        assert!(message.contains("alice"));
+        assert!(message.contains("3 identidad"));
+        assert!(!message.contains("ssh-ed25519"));
+    }
+
+    #[test]
+    fn agent_rejection_reports_signing_failures() {
+        let message = describe_agent_rejection("example.com", "alice", 2, 1);
+        assert!(message.contains("firmar"));
+        assert!(message.contains("1 de 2"));
     }
 }

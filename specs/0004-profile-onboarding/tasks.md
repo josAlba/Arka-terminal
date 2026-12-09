@@ -9,7 +9,7 @@
 - [x] T7 UI: onboarding de 4 pasos con validación y preview.
 - [x] T8 UI: editor de perfil y propagación del acento.
 - [x] T9 UI: loaders de imagen y avatar Gravatar.
-- [ ] T10 Fallback a iniciales si Gravatar falla/carga lento (ARK-401).
+- [x] T10 Fallback a iniciales si Gravatar falla/carga lento (ARK-401).
 - [ ] T11 Avatar local (archivo) y recorte circular (ARK-402).
 - [ ] T12 Caché offline del avatar (ARK-403).
 - [ ] T13 Cifrado del email en reposo / opción de no guardarlo (ARK-404).

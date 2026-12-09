@@ -8,8 +8,8 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, GetProfile, HostView, InspectWorkspace, ListHosts,
-    OpenLocalTerminal, ProfileView,
+    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView, InspectWorkspace,
+    ListHosts, OpenLocalTerminal, ProfileView,
 };
 use arka_domain::{HostId, WorkspaceContext};
 use eframe::CreationContext;
@@ -417,6 +417,19 @@ impl ArkaApp {
         match action {
             Some(HostAction::Connect(host)) => self.connect_host(&host),
             Some(HostAction::Edit(host)) => self.draft = Some(HostDraft::from_view(&host)),
+            Some(HostAction::Duplicate(host)) => match host.id.parse::<HostId>() {
+                Ok(id) => {
+                    let name = format!("{} (copia)", host.name);
+                    match self.application.dispatch(DuplicateHost { id, name }) {
+                        Ok(_) => {
+                            self.reload_hosts();
+                            self.info("Host duplicado.");
+                        }
+                        Err(error) => self.error(error.to_string()),
+                    }
+                }
+                Err(_) => self.error("Identificador de host inválido."),
+            },
             Some(HostAction::Delete(host)) => self.pending_delete = Some(host),
             Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
             Some(HostAction::Local) => self.open_local(),
@@ -1133,6 +1146,7 @@ impl eframe::App for ArkaApp {
 enum HostAction {
     Connect(HostView),
     Edit(HostView),
+    Duplicate(HostView),
     Delete(HostView),
     Add,
     Local,
@@ -1186,6 +1200,9 @@ fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction
         }
         if ui.button("Editar").clicked() {
             action = Some(HostAction::Edit(host.clone()));
+        }
+        if ui.button("Duplicar").clicked() {
+            action = Some(HostAction::Duplicate(host.clone()));
         }
         if ui.button("Eliminar").clicked() {
             action = Some(HostAction::Delete(host.clone()));

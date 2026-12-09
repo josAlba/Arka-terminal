@@ -81,6 +81,20 @@ impl CommandHandler<CreateHost> for CreateHostHandler {
             },
             self.clock.now(),
         )?;
+
+        if let Some(existing) = self.hosts.list()?.into_iter().find(|existing| {
+            existing.hostname() == host.hostname()
+                && existing.port() == host.port()
+                && existing.username() == host.username()
+        }) {
+            return Err(ApplicationError::DuplicateHost {
+                name: existing.name().to_owned(),
+                hostname: host.hostname().to_owned(),
+                port: host.port(),
+                username: host.username().to_owned(),
+            });
+        }
+
         self.hosts.save(&host)?;
 
         if let Some(password) = command.password {
@@ -158,6 +172,51 @@ impl CommandHandler<UpdateHost> for UpdateHostHandler {
         )?;
         self.hosts.save(&host)?;
         Ok(())
+    }
+}
+
+/// Duplicates a host (including its stored secret) under a new identity.
+#[derive(Debug, Clone)]
+pub struct DuplicateHost {
+    pub id: HostId,
+    pub name: String,
+}
+
+impl Command for DuplicateHost {
+    type Output = HostId;
+}
+
+pub struct DuplicateHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl DuplicateHostHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        secrets: Arc<dyn SecretStore>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { hosts, secrets, clock, ids }
+    }
+}
+
+impl CommandHandler<DuplicateHost> for DuplicateHostHandler {
+    fn handle(&self, command: DuplicateHost) -> Result<HostId, ApplicationError> {
+        let original =
+            self.hosts.find_by_id(command.id)?.ok_or(ApplicationError::HostNotFound(command.id))?;
+
+        let new_id = self.ids.host_id();
+        let copy = original.duplicate(new_id, command.name, self.clock.now())?;
+        self.hosts.save(&copy)?;
+
+        if let Some(password) = self.secrets.get_password(command.id)? {
+            self.secrets.set_password(new_id, &password)?;
+        }
+        Ok(new_id)
     }
 }
 

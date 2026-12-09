@@ -372,6 +372,28 @@ impl Host {
         Ok(host)
     }
 
+    /// Creates a copy under a new identity, preserving the connection data
+    /// (endpoint, auth, tags, group) and resetting both timestamps.
+    pub fn duplicate(
+        &self,
+        new_id: HostId,
+        new_name: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, HostError> {
+        Ok(Self {
+            id: new_id,
+            name: DisplayName::parse(new_name)?,
+            hostname: self.hostname.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            auth: self.auth.clone(),
+            tags: self.tags.clone(),
+            group: self.group.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
     /// Rebuilds a host from persisted data without generating a new identity.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
@@ -608,6 +630,38 @@ mod tests {
         assert!(host.tags().any(|tag| tag == "db"));
         assert!(host.remove_tag("db"));
         assert!(!host.remove_tag("db"));
+    }
+
+    #[test]
+    fn duplicate_copies_connection_data_with_new_identity() {
+        let original_id = HostId::new();
+        let original = Host::create(original_id, new_host(), now()).unwrap();
+        let copy_id = HostId::new();
+        let later = now() + chrono::Duration::seconds(60);
+
+        let copy = original.duplicate(copy_id, "Producción (copia)", later).unwrap();
+
+        assert_eq!(copy.id(), copy_id);
+        assert_eq!(copy.name(), "Producción (copia)");
+        assert_eq!(copy.hostname(), original.hostname());
+        assert_eq!(copy.port(), original.port());
+        assert_eq!(copy.username(), original.username());
+        assert_eq!(copy.auth(), original.auth());
+        assert_eq!(copy.tags().collect::<Vec<_>>(), original.tags().collect::<Vec<_>>());
+        assert_eq!(copy.group(), original.group());
+        assert_eq!(copy.created_at(), later);
+        assert_eq!(copy.updated_at(), later);
+
+        assert_eq!(original.id(), original_id);
+        assert_eq!(original.name(), "Producción");
+        assert_eq!(original.created_at(), now());
+        assert_eq!(original.updated_at(), now());
+    }
+
+    #[test]
+    fn duplicate_rejects_invalid_name() {
+        let host = Host::create(HostId::new(), new_host(), now()).unwrap();
+        assert_eq!(host.duplicate(HostId::new(), "  ", now()), Err(HostError::EmptyName));
     }
 
     #[test]

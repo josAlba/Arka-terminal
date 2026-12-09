@@ -13,7 +13,8 @@ ruta de autenticación y cada consumidor abre su propio transporte:
 - cada pestaña SSH abre y autentica su propia conexión;
 - no hay keepalive ni reconexión: al caer el transporte la pestaña queda muerta
   y el usuario debe cerrarla y volver a conectar;
-- `RemoteAuth::Agent` responde `bail!` (agente SSH no soportado);
+- `RemoteAuth::Agent` ya tiene flujo de autenticación con `AgentClient`
+  (ARK-203); al escribir este ADR no había test end-to-end de agente;
 - la verificación de host key se implementó en ARK-204 (`known_hosts` con
   `tofu`/`strict`), pero todavía no hay prompt interactivo ni UI de confirmación.
 

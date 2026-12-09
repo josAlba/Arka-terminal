@@ -9,11 +9,11 @@ use std::{
 };
 
 use arka_application::{
-    Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies, GetHost,
-    GetProfile, GetSession, HostRepository, IdGenerator, ListHosts, MetricsProbe, MetricsTarget,
-    OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth, RepositoryError, SaveProfile,
-    SecretError, SecretStore, SessionRepository, TerminalBackend, TerminalError, TerminalEvent,
-    TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
+    Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
+    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator, ListHosts,
+    MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth,
+    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, TerminalBackend,
+    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -382,6 +382,58 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
     let view = fixture.app.query(GetHost { id }).unwrap().unwrap();
     assert_eq!(view.name, "Staging");
     assert_eq!(view.auth_kind, "agent");
+}
+
+#[test]
+fn duplicate_host_copies_secret_and_leaves_original_intact() {
+    let fixture = fixture();
+    let original_id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let original = fixture.hosts.find_by_id(original_id).unwrap().unwrap();
+
+    let copy_id = fixture
+        .app
+        .dispatch(DuplicateHost { id: original_id, name: "Producción (copia)".into() })
+        .unwrap();
+
+    assert_ne!(copy_id, original_id);
+    let copy = fixture.hosts.find_by_id(copy_id).unwrap().unwrap();
+    assert_eq!(copy.name(), "Producción (copia)");
+    assert_eq!(copy.hostname(), original.hostname());
+    assert_eq!(copy.port(), original.port());
+    assert_eq!(copy.username(), original.username());
+    assert_eq!(copy.tags().collect::<Vec<_>>(), original.tags().collect::<Vec<_>>());
+    assert_eq!(copy.group(), original.group());
+    assert_eq!(fixture.secrets.get_password(copy_id).unwrap().as_deref(), Some("s3cret"));
+
+    // The original keeps its identity, data and secret.
+    let still_original = fixture.hosts.find_by_id(original_id).unwrap().unwrap();
+    assert_eq!(still_original, original);
+    assert_eq!(fixture.secrets.get_password(original_id).unwrap().as_deref(), Some("s3cret"));
+}
+
+#[test]
+fn create_host_rejects_duplicate_endpoint_without_overwriting() {
+    let fixture = fixture();
+    let original_id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let original = fixture.hosts.find_by_id(original_id).unwrap().unwrap();
+
+    let mut second = create_host_command("PROD.example.com");
+    second.name = "Otra".into();
+    let error = fixture.app.dispatch(second).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::DuplicateHost { hostname, port, username, .. } => {
+            assert_eq!(hostname, "prod.example.com");
+            assert_eq!(port, 2222);
+            assert_eq!(username, "deploy");
+        }
+        other => panic!("expected DuplicateHost, got {other:?}"),
+    }
+
+    let hosts = fixture.hosts.list().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0], original);
+    assert_eq!(fixture.secrets.get_password(original_id).unwrap().as_deref(), Some("s3cret"));
 }
 
 #[test]

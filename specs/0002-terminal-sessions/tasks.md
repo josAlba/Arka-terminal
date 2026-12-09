@@ -12,7 +12,8 @@
 - [x] T10 Persistencia de sesiones en SQLite.
 - [x] T11 UI: pestañas, estado, cierre, toggle chat/terminal.
 - [ ] T12 (rojo) reconexión con backoff (ARK-202).
-- [ ] T13 Agente SSH (ARK-203).
+- [x] T13 Agente SSH (ARK-203). Implementado con `AgentClient`; pendiente test
+  end-to-end (ARK-901).
 - [x] T14 `known_hosts` estricto (ARK-204). Implementado con TOFU/strict/strict
   configurable; pendiente prompt interactivo.
 - [ ] T15 Keepalive y detección de red caída (ARK-205).

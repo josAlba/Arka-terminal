@@ -157,9 +157,10 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - `channel_open_session` → `request_pty` → `request_shell`.
 - Bucle `select!` entre `ChannelMsg` y un `UnboundedReceiver<SshInput>`.
 - Eventos al UI por `std::sync::mpsc`; `russh` nunca bloquea el hilo de egui.
-- Pendiente: prompt interactivo de host key, agente SSH, keyboard-interactive,
-  keepalive. La verificación contra `known_hosts` ya existe (TOFU por defecto,
-  `strict` opcional) y el motivo de rechazo se propaga a la UI.
+- Pendiente: prompt interactivo de host key, keyboard-interactive, keepalive.
+  La verificación contra `known_hosts` ya existe (TOFU por defecto, `strict`
+  opcional) y el motivo de rechazo se propaga a la UI. La autenticación con
+  agente SSH (`AgentClient`) ya está implementada.
 
 ### Métricas (`SystemMetricsProbe`)
 

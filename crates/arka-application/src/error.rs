@@ -29,6 +29,10 @@ pub enum ApplicationError {
     SessionAlreadyClosed(SessionId),
     #[error("se requiere una contraseña para guardar el host")]
     PasswordRequired,
+    #[error(
+        "ya existe el host «{name}» para {username}@{hostname}:{port}; edítalo en lugar de crear uno nuevo"
+    )]
+    DuplicateHost { name: String, hostname: String, port: u16, username: String },
     #[error("no hay ningún perfil creado todavía")]
     ProfileNotFound,
     #[error("no existe un handler registrado para {0}")]
