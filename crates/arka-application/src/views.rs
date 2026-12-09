@@ -14,6 +14,7 @@ pub struct HostView {
     pub tags: Vec<String>,
     pub group: Option<String>,
     pub has_password: bool,
+    pub favorite: bool,
     pub updated_at: String,
 }
 
@@ -36,6 +37,7 @@ impl HostView {
             tags: host.tags().map(str::to_owned).collect(),
             group: host.group().map(str::to_owned),
             has_password,
+            favorite: host.is_favorite(),
             updated_at: host.updated_at().to_rfc3339(),
         }
     }

@@ -170,8 +170,10 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   a `SshChannelId`; los eventos se traducen a `TerminalEvent` en un hilo.
 - `open_channel` no bloquea: registra el canal y lanza la tarea de conexión.
 - Canales shell/exec independientes; un fallo de canal no derriba el transporte.
-- Pendiente: reconexión con backoff, keepalive, fan-out de caída a todos los
-  canales y reutilización del transporte por el probe de métricas.
+- `SystemMetricsProbe` ya usa el canal `exec` del gestor; si no hay transporte
+  vivo, cae a una conexión corta acotada por timeout.
+- Pendiente: reconexión con backoff, keepalive y fan-out de caída a todos los
+  canales.
 - `known_hosts` con TOFU/strict e auth por agente ya implementados; falta el
   prompt interactivo y keyboard-interactive.
 
@@ -179,9 +181,12 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 
 - Local: `sysinfo` con dos refrescos de CPU separados por
   `MINIMUM_CPU_UPDATE_INTERVAL`.
-- Remoto: conexión SSH corta + `exec` de un script POSIX que lee `/proc` y
-  calcula CPU por delta; la latencia es el tiempo total del sondeo.
-- Deuda: abrir una conexión nueva cada 2 s es caro; cachear/reutilizar.
+- Remoto: `Exec` del script POSIX sobre el transporte SSH compartido (mismo
+  handshake que la pestaña); la latencia es el tiempo total del sondeo.
+- Fallback: si el gestor no puede servir el host, se abre una conexión corta
+  con timeout de 15 s; el panel muestra el error combinado si ambas fallan.
+- Límite: un transporte recién caído hace que el siguiente sondeo use el
+  fallback hasta que la oleada de reconexión lo recupere.
 
 ### Git (`GitCliInspector`)
 

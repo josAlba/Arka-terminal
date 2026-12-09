@@ -20,7 +20,8 @@ PRAGMA foreign_keys = ON;
 /// Ordered schema migrations. `MIGRATIONS[n - 1]` upgrades the database from
 /// version `n - 1` to version `n`. Append a new script to add a version; keep
 /// the existing entries untouched so older files can still be upgraded.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE IF NOT EXISTS hosts (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -56,10 +57,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_activity_at TEXT NOT NULL,
     closed_at        TEXT
 );
-"#];
+"#,
+    r#"
+ALTER TABLE hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+"#,
+];
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -291,8 +296,8 @@ impl HostRepository for SqliteStore {
         self.connection()?
             .execute(
                 "INSERT INTO hosts
-                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     hostname = excluded.hostname,
@@ -302,6 +307,7 @@ impl HostRepository for SqliteStore {
                     key_path = excluded.key_path,
                     tags = excluded.tags,
                     group_name = excluded.group_name,
+                    favorite = excluded.favorite,
                     updated_at = excluded.updated_at",
                 params![
                     host.id().to_string(),
@@ -313,6 +319,7 @@ impl HostRepository for SqliteStore {
                     key_path,
                     tags,
                     host.group(),
+                    i64::from(host.is_favorite()),
                     host.created_at().to_rfc3339(),
                     host.updated_at().to_rfc3339(),
                 ],
@@ -325,7 +332,7 @@ impl HostRepository for SqliteStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite
                  FROM hosts WHERE id = ?1",
                 params![id.to_string()],
                 RawHost::from_row,
@@ -339,7 +346,7 @@ impl HostRepository for SqliteStore {
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite
                  FROM hosts ORDER BY name COLLATE NOCASE ASC",
             )
             .map_err(db_error)?;
@@ -519,6 +526,7 @@ struct RawHost {
     group_name: Option<String>,
     created_at: String,
     updated_at: String,
+    favorite: bool,
 }
 
 impl RawHost {
@@ -535,6 +543,7 @@ impl RawHost {
             group_name: row.get(8)?,
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
+            favorite: row.get(11)?,
         })
     }
 
@@ -564,6 +573,7 @@ impl RawHost {
             auth,
             tags,
             self.group_name,
+            self.favorite,
             parse_time(&self.created_at)?,
             parse_time(&self.updated_at)?,
         )
@@ -759,6 +769,28 @@ mod tests {
     }
 
     #[test]
+    fn favorite_flag_roundtrips() {
+        let store = store();
+        let mut host = host();
+        HostRepository::save(&store, &host).unwrap();
+        assert!(
+            !HostRepository::find_by_id(&store, host.id()).unwrap().unwrap().is_favorite(),
+            "por defecto un host guardado no es favorito"
+        );
+
+        host.set_favorite(true, Utc::now());
+        HostRepository::save(&store, &host).unwrap();
+        assert!(
+            HostRepository::find_by_id(&store, host.id()).unwrap().unwrap().is_favorite(),
+            "el flag favorito debe persistir"
+        );
+
+        host.set_favorite(false, Utc::now());
+        HostRepository::save(&store, &host).unwrap();
+        assert!(!HostRepository::find_by_id(&store, host.id()).unwrap().unwrap().is_favorite());
+    }
+
+    #[test]
     fn profile_roundtrips_and_replaces_previous_row() {
         let store = store();
         let profile = Profile::new(
@@ -930,25 +962,58 @@ mod tests {
     }
 
     #[test]
-    fn legacy_unversioned_database_migrates_without_data_loss() {
-        let path = temp_path("legacy");
+    fn version_one_database_migrates_to_version_two_preserving_rows() {
+        let path = temp_path("v1");
         cleanup(&path);
-        let host_id;
+        let host_id = HostId::new();
         {
-            let store = SqliteStore::open(&path).unwrap();
-            let saved = host();
-            host_id = saved.id();
-            HostRepository::save(&store, &saved).unwrap();
-        }
-        {
-            // Reproduce a database written by the pre-migration code.
+            // Database as written by schema v1: no `favorite` column yet.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at)
+                 VALUES (?1, 'Legacy', 'legacy.example.com', 22, 'deploy', 'agent', NULL, '[]', NULL, ?2, ?2)",
+                params![host_id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
         }
         {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
-            assert!(HostRepository::find_by_id(&store, host_id).unwrap().is_some());
+            let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
+            assert_eq!(loaded.name(), "Legacy");
+            assert!(!loaded.is_favorite(), "las filas migradas no deben ser favoritas");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_unversioned_database_migrates_without_data_loss() {
+        let path = temp_path("legacy");
+        cleanup(&path);
+        let host_id = HostId::new();
+        {
+            // Reproduce a database written by the pre-migration code: version 0,
+            // only the original tables and `hosts` without the `favorite` column.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at)
+                 VALUES (?1, 'Prod', 'prod.example.com', 2222, 'deploy', 'agent', NULL, '[]', NULL, ?2, ?2)",
+                params![host_id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
+            assert_eq!(loaded.name(), "Prod");
+            assert!(!loaded.is_favorite());
         }
         cleanup(&path);
     }

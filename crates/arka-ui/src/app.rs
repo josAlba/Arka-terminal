@@ -9,7 +9,7 @@ use std::{
 
 use arka_application::{
     Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView, InspectWorkspace,
-    ListHosts, OpenLocalTerminal, ProfileView,
+    ListHosts, OpenLocalTerminal, ProfileView, SetFavoriteHost,
 };
 use arka_domain::{HostId, WorkspaceContext};
 use eframe::CreationContext;
@@ -354,7 +354,7 @@ impl ArkaApp {
         ui.add_space(4.0);
 
         let needle = self.host_search.trim().to_lowercase();
-        let filtered: Vec<HostView> = self
+        let mut filtered: Vec<HostView> = self
             .hosts
             .iter()
             .filter(|host| {
@@ -365,6 +365,7 @@ impl ArkaApp {
             })
             .cloned()
             .collect();
+        filtered.sort_by_key(|host| (!host.favorite, host.name.to_lowercase()));
 
         let mut action: Option<HostAction> = None;
         egui::ScrollArea::vertical().id_salt("host-list").auto_shrink([false, false]).show(
@@ -431,6 +432,23 @@ impl ArkaApp {
                 Err(_) => self.error("Identificador de host inválido."),
             },
             Some(HostAction::Delete(host)) => self.pending_delete = Some(host),
+            Some(HostAction::SetFavorite(host)) => {
+                let favorite = !host.favorite;
+                match host.id.parse::<HostId>() {
+                    Ok(id) => match self.application.dispatch(SetFavoriteHost { id, favorite }) {
+                        Ok(()) => {
+                            self.reload_hosts();
+                            self.info(if favorite {
+                                "Host marcado como favorito."
+                            } else {
+                                "Host quitado de favoritos."
+                            });
+                        }
+                        Err(error) => self.error(error.to_string()),
+                    },
+                    Err(_) => self.error("Identificador de host inválido."),
+                }
+            }
             Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
             Some(HostAction::Local) => self.open_local(),
             None => {}
@@ -1147,6 +1165,7 @@ enum HostAction {
     Connect(HostView),
     Edit(HostView),
     Duplicate(HostView),
+    SetFavorite(HostView),
     Delete(HostView),
     Add,
     Local,
@@ -1170,6 +1189,14 @@ fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Conectar").clicked() {
                     action = Some(HostAction::Connect(host.clone()));
+                }
+                let (star, hint) = if host.favorite {
+                    ("★", "Quitar favorito")
+                } else {
+                    ("☆", "Marcar como favorito")
+                };
+                if ui.small_button(star).on_hover_text(hint).clicked() {
+                    action = Some(HostAction::SetFavorite(host.clone()));
                 }
             });
         });
@@ -1197,6 +1224,10 @@ fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction
     card.response.context_menu(|ui| {
         if ui.button("Conectar").clicked() {
             action = Some(HostAction::Connect(host.clone()));
+        }
+        let favorite_label = if host.favorite { "Quitar favorito" } else { "Favorito" };
+        if ui.button(favorite_label).clicked() {
+            action = Some(HostAction::SetFavorite(host.clone()));
         }
         if ui.button("Editar").clicked() {
             action = Some(HostAction::Edit(host.clone()));

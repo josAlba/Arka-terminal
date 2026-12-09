@@ -18,16 +18,16 @@
 
 ## ADR 0007 — métricas sobre canal compartido
 
-- [ ] T14 (rojo) test de aplicación: con `FakeSshConnectionManager` que ya tiene
+- [x] T14 (rojo) test de aplicación: con `FakeSshConnectionManager` que ya tiene
   transporte para la clave del host, `CollectMetrics` usa `open_exec` y **no**
   llama a `SshConnector::connect`. Salida: `metrics_reuse_live_transport`
   (ARK-301).
-- [ ] T15 (verde) `SystemMetricsProbe` depende de `SshConnectionManager`; ejecuta
+- [x] T15 (verde) `SystemMetricsProbe` depende de `SshConnectionManager`; ejecuta
   el script `/proc` por `open_exec` y parsea la salida como hoy.
-- [ ] T16 (rojo) fallback: sin transporte vivo o tras `Disconnected`, el probe
+- [x] T16 (rojo) fallback: sin transporte vivo o tras `Disconnected`, el probe
   abre una conexión corta, mide y la libera; el test verifica un solo handshake
   por sondeo. Salida: `metrics_fall_back_to_short_connection` (ARK-301).
-- [ ] T17 (verde) fallback acotado y timeout de sondeo; el error de canal no
+- [x] T17 (verde) fallback acotado y timeout de sondeo; el error de canal no
   derriba la pestaña SSH del mismo host. Salida: panel muestra «sin métricas»
   sin afectar el terminal.
 

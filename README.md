@@ -3,14 +3,14 @@
 Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 
 - **Terminal local** con PTY real (como iTerm2 / Terminal.app).
-- **Cliente SSH** con gestor de hosts al estilo Termius.
-- **Vista de chat** para el día a día: tus comandos aparecen como «Tú» y la
-  salida como «Terminal», con un toggle a la **terminal real** para `vim`,
-  `htop`, `tmux` y cualquier TUI.
+- **Cliente SSH** con gestor de hosts al estilo Termius: búsqueda, tags,
+  grupos, favoritos, duplicado y detección de endpoints repetidos.
+- **Un solo transporte SSH por host**: shell y métricas comparten canales.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
 - **Contexto git**: detecta si el directorio está dentro de un repositorio y
   muestra rama, estado sucio y commits adelante/atrás.
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
+- **Secretos en el keyring del sistema** con fallback local seguro.
 
 > Estado: scaffold funcional. La app compila y los tests pasan, pero varias
 > piezas de seguridad y producto están en el backlog local (`ISSUES.local.md`).

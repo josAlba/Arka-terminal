@@ -249,6 +249,38 @@ impl CommandHandler<DeleteHost> for DeleteHostHandler {
     }
 }
 
+/// Marks or clears the favorite flag of a saved host.
+#[derive(Debug, Clone)]
+pub struct SetFavoriteHost {
+    pub id: HostId,
+    pub favorite: bool,
+}
+
+impl Command for SetFavoriteHost {
+    type Output = ();
+}
+
+pub struct SetFavoriteHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    clock: Arc<dyn Clock>,
+}
+
+impl SetFavoriteHostHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, clock: Arc<dyn Clock>) -> Self {
+        Self { hosts, clock }
+    }
+}
+
+impl CommandHandler<SetFavoriteHost> for SetFavoriteHostHandler {
+    fn handle(&self, command: SetFavoriteHost) -> Result<(), ApplicationError> {
+        let mut host =
+            self.hosts.find_by_id(command.id)?.ok_or(ApplicationError::HostNotFound(command.id))?;
+        host.set_favorite(command.favorite, self.clock.now());
+        self.hosts.save(&host)?;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Profile (onboarding)
 // ---------------------------------------------------------------------------

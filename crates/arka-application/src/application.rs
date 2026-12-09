@@ -6,8 +6,8 @@ use crate::{
         ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
         DuplicateHost, DuplicateHostHandler, InspectWorkspace, InspectWorkspaceHandler,
         OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession, ResizeSessionHandler,
-        SaveProfile, SaveProfileHandler, UpdateHost, UpdateHostHandler, WriteToSession,
-        WriteToSessionHandler,
+        SaveProfile, SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost,
+        UpdateHostHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -61,6 +61,10 @@ impl Application {
         commands.register::<DeleteHost, _>(DeleteHostHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.secrets),
+        ));
+        commands.register::<SetFavoriteHost, _>(SetFavoriteHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.clock),
         ));
         commands.register::<DuplicateHost, _>(DuplicateHostHandler::new(
             Arc::clone(&deps.hosts),

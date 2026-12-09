@@ -351,6 +351,7 @@ pub struct Host {
     auth: AuthMethod,
     tags: BTreeSet<Tag>,
     group: Option<GroupName>,
+    favorite: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -366,6 +367,7 @@ impl Host {
             auth: new.auth,
             tags: parse_tags(new.tags)?,
             group: parse_group(new.group)?,
+            favorite: false,
             created_at: now,
             updated_at: now,
         };
@@ -389,6 +391,7 @@ impl Host {
             auth: self.auth.clone(),
             tags: self.tags.clone(),
             group: self.group.clone(),
+            favorite: self.favorite,
             created_at: now,
             updated_at: now,
         })
@@ -405,6 +408,7 @@ impl Host {
         auth: AuthMethod,
         tags: Vec<String>,
         group: Option<String>,
+        favorite: bool,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
     ) -> Result<Self, HostError> {
@@ -417,6 +421,7 @@ impl Host {
             auth,
             tags: parse_tags(tags)?,
             group: parse_group(group)?,
+            favorite,
             created_at,
             updated_at,
         })
@@ -465,6 +470,14 @@ impl Host {
         removed
     }
 
+    /// Marks or clears the favorite flag. Only a real change moves `updated_at`.
+    pub fn set_favorite(&mut self, favorite: bool, now: DateTime<Utc>) {
+        if self.favorite != favorite {
+            self.favorite = favorite;
+            self.updated_at = now;
+        }
+    }
+
     #[must_use]
     pub const fn id(&self) -> HostId {
         self.id
@@ -502,6 +515,11 @@ impl Host {
     #[must_use]
     pub fn group(&self) -> Option<&str> {
         self.group.as_ref().map(GroupName::as_str)
+    }
+
+    #[must_use]
+    pub const fn is_favorite(&self) -> bool {
+        self.favorite
     }
 
     #[must_use]
@@ -594,6 +612,60 @@ mod tests {
         input.hostname = "[::1]".into();
         let host = Host::create(HostId::new(), input, now()).unwrap();
         assert_eq!(host.hostname(), "[::1]");
+    }
+
+    #[test]
+    fn create_defaults_to_not_favorite() {
+        let host = Host::create(HostId::new(), new_host(), now()).unwrap();
+        assert!(!host.is_favorite(), "un host nuevo no debe ser favorito");
+    }
+
+    #[test]
+    fn set_favorite_updates_timestamp_only_on_change() {
+        let mut host = Host::create(HostId::new(), new_host(), now()).unwrap();
+        let later = now() + chrono::Duration::seconds(15);
+
+        host.set_favorite(true, later);
+        assert!(host.is_favorite());
+        assert_eq!(host.updated_at(), later);
+
+        // Setting the same value must not move the timestamp.
+        host.set_favorite(true, now() + chrono::Duration::seconds(30));
+        assert!(host.is_favorite());
+        assert_eq!(host.updated_at(), later);
+
+        let later_still = now() + chrono::Duration::seconds(45);
+        host.set_favorite(false, later_still);
+        assert!(!host.is_favorite());
+        assert_eq!(host.updated_at(), later_still);
+    }
+
+    #[test]
+    fn duplicate_copies_favorite_flag() {
+        let mut original = Host::create(HostId::new(), new_host(), now()).unwrap();
+        original.set_favorite(true, now());
+
+        let copy = original.duplicate(HostId::new(), "Producción (copia)", now()).unwrap();
+        assert!(copy.is_favorite());
+    }
+
+    #[test]
+    fn restore_preserves_favorite_flag() {
+        let host = Host::restore(
+            HostId::new(),
+            "Prod",
+            "prod.example.com",
+            22,
+            "deploy",
+            AuthMethod::Agent,
+            vec!["prod".into()],
+            None,
+            true,
+            now(),
+            now(),
+        )
+        .unwrap();
+        assert!(host.is_favorite());
     }
 
     #[test]

@@ -23,6 +23,8 @@ resuelve con un vault; Arka necesita el equivalente local.
 - **HOST-6 (SHOULD)** soportar tags múltiples y un grupo opcional.
 - **HOST-7 (MUST NOT)** incluir la contraseña en `Host`, en la DB o en logs.
 - **HOST-8 (SHOULD)** indicar en la lista si existe un secreto guardado.
+- **HOST-9 (SHOULD)** marcar hosts como favoritos y ordenarlos antes que el
+  resto, con un toggle visible en la tarjeta y en el menú contextual.
 
 ## Escenarios
 

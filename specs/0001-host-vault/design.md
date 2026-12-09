@@ -13,6 +13,8 @@
 
 Aggregate root `Host` con id tipado y campos privados. `create` y
 `apply_update` validan; `restore` rehidrata desde SQLite sin generar id.
+`favorite` es un flag mutable con `set_favorite` (solo mueve `updated_at` si
+cambia) y se persiste en la migración de esquema v2.
 `AuthMethod` modela el método, no el secreto:
 
 ```rust
@@ -44,6 +46,7 @@ pub trait SecretStore: Send + Sync {
 
 - `CreateHost { name, hostname, port, username, auth, tags, group, password }`
   → `HostId`. Exige contraseña si `auth == Password`.
+- `SetFavoriteHost { id, favorite }` → `()`; estrella y orden en la UI.
 - `UpdateHost { id, …, password? }` → `()`. Si cambia a un método sin password,
   borra el secreto; si sigue con password y no se envía una nueva, conserva.
 - `DeleteHost { id }` → `()`, borra host y secreto.

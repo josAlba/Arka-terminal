@@ -135,9 +135,11 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
 
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
         Arc::new(LocalPtyBackend::new()),
-        Arc::new(SshTerminalBackend::new(ssh_manager)),
+        Arc::new(SshTerminalBackend::new(Arc::clone(&ssh_manager))),
     ));
-    let metrics: Arc<dyn MetricsProbe> = Arc::new(SystemMetricsProbe::new()?);
+    // Metrics reuse the same connection manager as the terminal: one transport
+    // per host, an exec channel per poll (ARK-301).
+    let metrics: Arc<dyn MetricsProbe> = Arc::new(SystemMetricsProbe::new(ssh_manager)?);
     let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);
 
     let application = Application::new(Dependencies {

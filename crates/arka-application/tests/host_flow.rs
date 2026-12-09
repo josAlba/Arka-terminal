@@ -12,8 +12,9 @@ use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
     DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator, ListHosts,
     MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth,
-    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, TerminalBackend,
-    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
+    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost,
+    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError,
+    WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -444,6 +445,30 @@ fn delete_host_removes_host_and_secret() {
     assert!(fixture.hosts.find_by_id(id).unwrap().is_none());
     assert!(fixture.secrets.get_password(id).unwrap().is_none());
     assert!(fixture.app.query(GetHost { id }).unwrap().is_none());
+}
+
+#[test]
+fn set_favorite_persists_and_is_visible_in_queries() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    assert!(!fixture.app.query(GetHost { id }).unwrap().unwrap().favorite);
+
+    fixture.app.dispatch(SetFavoriteHost { id, favorite: true }).unwrap();
+
+    assert!(fixture.hosts.find_by_id(id).unwrap().unwrap().is_favorite());
+    assert!(fixture.app.query(GetHost { id }).unwrap().unwrap().favorite);
+    assert!(fixture.app.query(ListHosts).unwrap()[0].favorite);
+
+    fixture.app.dispatch(SetFavoriteHost { id, favorite: false }).unwrap();
+    assert!(!fixture.app.query(GetHost { id }).unwrap().unwrap().favorite);
+}
+
+#[test]
+fn set_favorite_on_unknown_host_returns_not_found() {
+    let fixture = fixture();
+    let error =
+        fixture.app.dispatch(SetFavoriteHost { id: HostId::new(), favorite: true }).unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::HostNotFound(_)));
 }
 
 #[test]
