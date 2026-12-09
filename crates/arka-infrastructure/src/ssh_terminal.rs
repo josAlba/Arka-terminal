@@ -524,7 +524,7 @@ mod tests {
             hostname: "srv.example.com".to_string(),
             port: 2222,
             username: "deploy".to_string(),
-            auth: RemoteAuth::Password("secreto".to_string()),
+            auth: RemoteAuth::Password("secreto".to_string().into()),
             cols: 100,
             rows: 30,
         }

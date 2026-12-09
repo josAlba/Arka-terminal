@@ -11,6 +11,8 @@ arka-domain.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+# Wipes password buffers when the resolved auth material is dropped (ARK-003).
+zeroize = "1"
 
 [dev-dependencies]
 uuid.workspace = true

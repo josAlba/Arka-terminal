@@ -159,7 +159,7 @@ fn connection_key(host: &Host) -> SshConnectionKey {
 fn remote_auth(host: &Host, password: &Option<String>) -> Result<RemoteAuth, ProbeError> {
     match host.auth() {
         AuthMethod::Password => Ok(RemoteAuth::Password(
-            password.clone().ok_or_else(|| ProbeError::new("falta la contraseña del host"))?,
+            password.clone().ok_or_else(|| ProbeError::new("falta la contraseña del host"))?.into(),
         )),
         AuthMethod::PrivateKey { path } => Ok(RemoteAuth::PrivateKey { path: PathBuf::from(path) }),
         AuthMethod::Agent => Ok(RemoteAuth::Agent),

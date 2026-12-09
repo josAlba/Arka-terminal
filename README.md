@@ -30,8 +30,9 @@ La primera vez se abre el asistente de perfil (nombre → email/Gravatar → col
 resumen). Los datos viven en:
 
 - Linux: `~/.local/share/arka/`
-- Base de datos: `arka.db` (SQLite). Si está corrupta, se conserva un backup
-  `arka.db.corrupt-<timestamp>` y se crea una base nueva.
+- Base de datos: `arka.db` (SQLite). Antes de migrar se guarda
+  `arka.db.bak-vN-<ts>`; si está corrupta, se conserva
+  `arka.db.corrupt-<ts>` y se crea una base nueva.
 - Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
   `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`
@@ -135,7 +136,8 @@ dibujan iniciales con el color de acento elegido.
   (Secret Service/Keychain) vía `keyring` 4. Si no está disponible, se usa
   `secrets.json` (`0600`) como fallback, **sin cifrar**. En ese caso la app
   funciona y muestra un aviso de arranque; el cifrado del fallback sigue
-  pendiente (ARK-002).
+  pendiente (ARK-002). Las contraseñas se mantienen en `Zeroizing<String>` y se
+  borran al dropear.
 - La host key SSH se verifica contra `~/.ssh/known_hosts` con política
   `ARKA_SSH_HOST_KEY_POLICY`:
   - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;

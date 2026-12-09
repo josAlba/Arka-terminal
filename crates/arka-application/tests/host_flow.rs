@@ -372,7 +372,7 @@ fn connect_host_resolves_password_and_tracks_session() {
             assert_eq!(hostname, "prod.example.com");
             assert_eq!(*port, 2222);
             assert_eq!(username, "deploy");
-            assert_eq!(auth, &RemoteAuth::Password("s3cret".into()));
+            assert_eq!(auth, &RemoteAuth::Password("s3cret".to_string().into()));
             assert_eq!((*cols, *rows), (120, 40));
         }
         other => panic!("expected remote spec, got {other:?}"),

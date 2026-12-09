@@ -108,7 +108,8 @@ Alias: `cargo xt`, `cargo xci`.
 
 - Directorio de datos: `~/.local/share/arka/` (`ARKA_DATA_DIR` para override).
 - `secrets.json` se escribe con `0600`; el keyring del sistema es el almacén
-  preferente (con fallback al archivo si no está disponible).
+  preferente (con fallback al archivo si no está disponible). Las contraseñas
+  viajan en `Zeroizing<String>` y se zeroizan al dropear.
 - Verificación de host key SSH: `known_hosts` con `tofu` (default), `strict` o
   `insecure` vía `ARKA_SSH_HOST_KEY_POLICY`; los rechazos muestran `SHA256:…`.
   TOFU pide confirmación en un modal; `strict` no aprende nunca.

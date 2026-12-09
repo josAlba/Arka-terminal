@@ -419,7 +419,9 @@ pub(crate) async fn connect(
     };
 
     let auth_result = match auth {
-        RemoteAuth::Password(password) => session.authenticate_password(username, password).await?,
+        RemoteAuth::Password(password) => {
+            session.authenticate_password(username, password.as_str()).await?
+        }
         RemoteAuth::PrivateKey { path } => {
             let path = expand_tilde(path);
             let key_pair = russh::keys::load_secret_key(&path, None)

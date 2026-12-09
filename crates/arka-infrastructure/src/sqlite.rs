@@ -100,6 +100,10 @@ impl SqliteStore {
     }
 
     fn build(path: &Path, recovered_from: Option<PathBuf>) -> Result<Self, OpenFailure> {
+        // File databases are copied before any migration changes them. A brand
+        // new or empty file, and unreadable (likely corrupt) files, are skipped
+        // here: recovery owns the backup for the latter.
+        migration_backup(path).map_err(OpenFailure::other)?;
         let conn = Connection::open(path).map_err(OpenFailure::from_rusqlite)?;
         let store = Self { conn: Mutex::new(conn), recovered_from };
         // The database may contain host metadata and secrets references, so it
@@ -242,11 +246,29 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Picks a free backup path of the form `<db>.corrupt-<unix-seconds>`,
 /// disambiguating with `-<n>` when a previous backup is already there.
 fn unique_backup_path(path: &Path) -> Result<PathBuf, RepositoryError> {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default();
-    let base = with_suffix(path, &format!(".corrupt-{seconds}"));
+    unique_with_suffix(path, &format!(".corrupt-{}", unix_seconds()))
+}
+
+/// Picks a free pre-migration backup path of the form
+/// `<db>.bak-v<version>-<unix-seconds>`, disambiguating with `-<n>`.
+fn unique_migration_backup_path(path: &Path, version: u32) -> Result<PathBuf, RepositoryError> {
+    unique_migration_backup_path_at(path, version, unix_seconds())
+}
+
+/// [`unique_migration_backup_path`] with an explicit timestamp, so tests can
+/// force two migrations into the same second.
+fn unique_migration_backup_path_at(
+    path: &Path,
+    version: u32,
+    seconds: u64,
+) -> Result<PathBuf, RepositoryError> {
+    unique_with_suffix(path, &format!(".bak-v{version}-{seconds}"))
+}
+
+/// Appends `suffix` to `path`, adding `-<n>` when the name (or a sidecar) is
+/// already taken.
+fn unique_with_suffix(path: &Path, suffix: &str) -> Result<PathBuf, RepositoryError> {
+    let base = with_suffix(path, suffix);
     if !backup_taken(&base) {
         return Ok(base);
     }
@@ -257,6 +279,83 @@ fn unique_backup_path(path: &Path) -> Result<PathBuf, RepositoryError> {
         }
     }
     Err(RepositoryError::new("no se encontró un nombre libre para el respaldo de la base de datos"))
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// Copies a database and any `-wal`/`-shm` sidecars to `destination` before a
+/// migration rewrites the schema. The destination is restricted to the owner.
+fn copy_database_files(source: &Path, destination: &Path) -> Result<(), RepositoryError> {
+    std::fs::copy(source, destination).map_err(|error| {
+        RepositoryError::new(format!(
+            "no se pudo respaldar la base de datos {} en {}: {error}",
+            source.display(),
+            destination.display()
+        ))
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sidecar_path(source, suffix);
+        if sidecar.exists() {
+            let target = sidecar_path(destination, suffix);
+            std::fs::copy(&sidecar, &target).map_err(|error| {
+                RepositoryError::new(format!(
+                    "no se pudo respaldar {} en {}: {error}",
+                    sidecar.display(),
+                    target.display()
+                ))
+            })?;
+        }
+    }
+    restrict_permissions(destination, 0o600)?;
+    for suffix in ["-wal", "-shm"] {
+        let target = sidecar_path(destination, suffix);
+        if target.exists() {
+            restrict_permissions(&target, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads `PRAGMA user_version` through a short-lived connection. `None` means
+/// the file could not be read as a database; the corruption recovery path is
+/// responsible for preserving it in that case.
+fn read_schema_version(path: &Path) -> Option<u32> {
+    let conn = Connection::open(path).ok()?;
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0)).ok()
+}
+
+/// Copies a file database (and its sidecars) before a schema migration, so a
+/// failed upgrade can always be rolled back by restoring the backup.
+///
+/// A missing or zero-length file is a brand new database and needs no backup.
+/// An unreadable file is treated as corrupt: recovery moves it aside instead,
+/// so no `.bak-v*` file is created and the two backup schemes never collide.
+fn migration_backup(path: &Path) -> Result<Option<PathBuf>, RepositoryError> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if metadata.len() == 0 {
+        return Ok(None);
+    }
+    let Some(version) = read_schema_version(path) else {
+        return Ok(None);
+    };
+    if version >= CURRENT_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let backup = unique_migration_backup_path(path, version)?;
+    copy_database_files(path, &backup)?;
+    eprintln!(
+        "Aviso: se creó un respaldo de la base de datos antes de migrar de la versión {version} a \
+         {CURRENT_SCHEMA_VERSION} en {}.",
+        backup.display()
+    );
+    Ok(Some(backup))
 }
 
 /// Whether a backup path (or any of its sidecars) is already in use.
@@ -856,13 +955,29 @@ mod tests {
         }
     }
 
+    /// Removes backup files (and any sidecars they produced) from a test.
+    fn remove_backups(backups: &[PathBuf]) {
+        for backup in backups {
+            cleanup(backup);
+        }
+    }
+
     /// Backups left by recovery that match `path`, excluding their sidecars.
     fn backups_of(path: &Path) -> Vec<PathBuf> {
+        backups_with_prefix(path, ".corrupt-")
+    }
+
+    /// Pre-migration backups (`<db>.bak-v*`) that match `path`.
+    fn migration_backups_of(path: &Path) -> Vec<PathBuf> {
+        backups_with_prefix(path, ".bak-v")
+    }
+
+    fn backups_with_prefix(path: &Path, marker: &str) -> Vec<PathBuf> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
         else {
             return Vec::new();
         };
-        let prefix = format!("{name}.corrupt-");
+        let prefix = format!("{name}{marker}");
         let Ok(entries) = std::fs::read_dir(parent) else {
             return Vec::new();
         };
@@ -979,12 +1094,86 @@ mod tests {
             )
             .unwrap();
         }
-        {
+        let original_bytes = std::fs::read(&path).unwrap();
+        let backups = {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
             let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
             assert_eq!(loaded.name(), "Legacy");
             assert!(!loaded.is_favorite(), "las filas migradas no deben ser favoritas");
+            migration_backups_of(&path)
+        };
+
+        assert_eq!(backups.len(), 1, "la migración debe crear exactamente un respaldo");
+        let backup = &backups[0];
+        let name = backup.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.contains(".bak-v1-"), "nombre de respaldo inesperado: {name}");
+        assert_eq!(
+            std::fs::read(backup).unwrap(),
+            original_bytes,
+            "el respaldo debe conservar los bytes previos a la migración"
+        );
+
+        // The backup itself is the pre-migration database: it still has the row
+        // and no `favorite` column.
+        {
+            let conn = Connection::open(backup).unwrap();
+            let name: String = conn
+                .query_row(
+                    "SELECT name FROM hosts WHERE id = ?1",
+                    params![host_id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(name, "Legacy");
+            let has_favorite: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('hosts') WHERE name = 'favorite'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| count > 0)
+                .unwrap();
+            assert!(!has_favorite, "el respaldo debe ser anterior a la migración");
+        }
+
+        remove_backups(&backups);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn fresh_database_migrates_without_a_backup() {
+        let path = temp_path("fresh");
+        cleanup(&path);
+        assert!(!path.exists(), "el archivo no debe existir antes de abrir");
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            assert_eq!(store.recovered_from(), None);
+        }
+        assert!(
+            migration_backups_of(&path).is_empty(),
+            "una base de datos nueva no necesita respaldo"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migration_backup_names_are_unique_within_the_same_second() {
+        let path = temp_path("backup-name");
+        cleanup(&path);
+        let occupied = with_suffix(&path, ".bak-v1-1234");
+        std::fs::write(&occupied, b"occupied").unwrap();
+
+        let first = unique_migration_backup_path_at(&path, 1, 1234).unwrap();
+        assert_eq!(first, with_suffix(&path, ".bak-v1-1234-1"));
+        std::fs::write(&first, b"occupied").unwrap();
+
+        let second = unique_migration_backup_path_at(&path, 1, 1234).unwrap();
+        assert_eq!(second, with_suffix(&path, ".bak-v1-1234-2"));
+
+        for file in [occupied, first, second] {
+            let _ = std::fs::remove_file(file);
         }
         cleanup(&path);
     }
@@ -1008,13 +1197,23 @@ mod tests {
             )
             .unwrap();
         }
-        {
+        let original_bytes = std::fs::read(&path).unwrap();
+        let backups = {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
             let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
             assert_eq!(loaded.name(), "Prod");
             assert!(!loaded.is_favorite());
-        }
+            migration_backups_of(&path)
+        };
+
+        assert_eq!(backups.len(), 1, "una base de datos v0 con tablas debe respaldarse");
+        let backup = &backups[0];
+        let name = backup.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.contains(".bak-v0-"), "nombre de respaldo inesperado: {name}");
+        assert_eq!(std::fs::read(backup).unwrap(), original_bytes);
+
+        remove_backups(&backups);
         cleanup(&path);
     }
 

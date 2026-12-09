@@ -124,7 +124,7 @@ impl RepositoryAuthResolver {
                 .get_password(key.host_id)
                 .map_err(|_| SshManagerError::Unavailable)?
             {
-                Some(password) => Ok(RemoteAuth::Password(password)),
+                Some(password) => Ok(RemoteAuth::Password(password.into())),
                 None => Err(SshManagerError::AuthRejected),
             },
             AuthMethod::PrivateKey { path } => {
@@ -1142,7 +1142,7 @@ mod tests {
 
         assert_eq!(
             resolver.resolve(&key_for(&host, SshAuthKind::Password)),
-            Ok(RemoteAuth::Password("secreto".to_string()))
+            Ok(RemoteAuth::Password("secreto".to_string().into()))
         );
     }
 

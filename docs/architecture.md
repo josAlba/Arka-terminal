@@ -135,6 +135,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 
 - `PRAGMA journal_mode=WAL`, tablas `hosts`, `profile`, `sessions`.
 - Migraciones con `PRAGMA user_version`; una DB de versión futura se rechaza.
+- Antes de migrar se copia la DB y sus sidecars a `<db>.bak-vN-<ts>` (0600); si
+  el backup falla, no se migra.
 - DB y sidecars `-wal`/`-shm` a `0600`; directorio `0700`.
 - Si el archivo no es una DB válida, se renombra a `<db>.corrupt-<ts>` (con sus
   sidecars) y se crea una DB nueva; `recovered_from()` alimenta el banner de

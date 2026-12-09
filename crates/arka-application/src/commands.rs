@@ -493,7 +493,8 @@ impl CommandHandler<ConnectHost> for ConnectHostHandler {
             AuthMethod::Password => RemoteAuth::Password(
                 self.secrets
                     .get_password(command.host_id)?
-                    .ok_or(ApplicationError::PasswordRequired)?,
+                    .ok_or(ApplicationError::PasswordRequired)?
+                    .into(),
             ),
             AuthMethod::PrivateKey { path } => RemoteAuth::PrivateKey { path: PathBuf::from(path) },
         };

@@ -10,6 +10,7 @@ use arka_domain::{
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Persistence failure. Adapters map their native errors into this type.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -140,9 +141,12 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// Authentication material resolved for a remote session.
+///
+/// Password material lives in a [`Zeroizing`] buffer so it is wiped when the
+/// value is dropped, and `Debug` never prints it (ARK-003).
 #[derive(Clone, PartialEq, Eq)]
 pub enum RemoteAuth {
-    Password(String),
+    Password(Zeroizing<String>),
     PrivateKey { path: PathBuf },
     Agent,
 }
@@ -257,11 +261,12 @@ pub trait SshConfigImporter: Send + Sync {
 mod tests {
     use super::*;
     use crate::{SshAuthKind, SshConnectionKey};
+    use zeroize::Zeroizing;
 
     #[test]
     fn remote_auth_debug_redacts_the_password() {
         let password = "hunter2-super-secreto";
-        let auth = RemoteAuth::Password(password.to_string());
+        let auth = RemoteAuth::Password(Zeroizing::new(password.to_string()));
 
         let debug = format!("{auth:?}");
 
@@ -269,6 +274,66 @@ mod tests {
         assert!(debug.contains("***"), "Debug debe indicar que oculta el secreto: {debug}");
         assert_eq!(debug, "Password(***)");
         assert_eq!(auth.kind(), "password");
+    }
+
+    #[test]
+    fn remote_auth_password_payload_is_zeroizing() {
+        let secret = "secreto-de-prueba";
+        let auth = RemoteAuth::Password(Zeroizing::new(secret.to_string()));
+
+        match &auth {
+            RemoteAuth::Password(password) => {
+                // Type-level guarantee: the payload is `Zeroizing<String>`, whose
+                // `Drop` zeroizes the heap buffer (see the probe test below).
+                let password: &Zeroizing<String> = password;
+                assert_eq!(password.as_str(), secret);
+                assert_eq!(password.len(), secret.len());
+            }
+            other => panic!("se esperaba la variante Password, llegó {other:?}"),
+        }
+    }
+
+    /// `Zeroizing` wipes its payload on drop. Zeroed memory is not readable from
+    /// safe code, so a probe payload records the `zeroize()` call instead.
+    #[test]
+    fn zeroizing_calls_zeroize_when_dropped() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct Probe(Arc<AtomicBool>);
+
+        impl zeroize::Zeroize for Probe {
+            fn zeroize(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let zeroized = Arc::new(AtomicBool::new(false));
+        let payload = Zeroizing::new(Probe(Arc::clone(&zeroized)));
+
+        assert!(!zeroized.load(Ordering::SeqCst), "no debe zeroizar antes de dropear");
+        drop(payload);
+        assert!(zeroized.load(Ordering::SeqCst), "Zeroizing debe zeroizar al dropear");
+    }
+
+    #[test]
+    fn terminal_spec_debug_redacts_the_password() {
+        let secret = "hunter2-super-secreto";
+        let spec = TerminalSpec::Remote {
+            host_id: HostId::new(),
+            hostname: "srv.example.com".to_string(),
+            port: 2222,
+            username: "deploy".to_string(),
+            auth: RemoteAuth::Password(Zeroizing::new(secret.to_string())),
+            cols: 80,
+            rows: 24,
+        };
+
+        let debug = format!("{spec:?}");
+
+        assert!(!debug.contains(secret), "TerminalSpec no debe filtrar la contraseña: {debug}");
     }
 
     #[test]
