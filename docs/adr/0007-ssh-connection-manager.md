@@ -1,7 +1,7 @@
 # ADR 0007 — Gestor de conexiones SSH multiplexadas
 
-- Estado: implementado parcialmente (transporte + canales; reconexión/keepalive
-  en la oleada siguiente)
+- Estado: implementado parcialmente (transporte, canales, keepalive y métricas;
+  reconexión con backoff pendiente)
 - Fecha: 2026-12-09
 - Supersede parcialmente: ADR 0003 (solo el ciclo de vida de la conexión)
 

@@ -5,8 +5,8 @@ use std::{
 };
 
 use arka_application::{
-    Application, Dependencies, MetricsProbe, ProbeError, RepositoryError, SecretError,
-    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    Application, Dependencies, MetricsProbe, ProbeError, RemoteWorkspaceInspector, RepositoryError,
+    SecretError, SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
     WorkspaceInspector,
 };
 use arka_domain::SessionId;
@@ -17,6 +17,7 @@ use crate::{
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
     paths::{database_path, ensure_data_dir, secrets_path},
+    remote_git::SshRemoteGitInspector,
     secrets::fallback_store,
     sqlite::SqliteStore,
     ssh_manager::{RepositoryAuthResolver, RusshConnectionManager},
@@ -139,8 +140,13 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     ));
     // Metrics reuse the same connection manager as the terminal: one transport
     // per host, an exec channel per poll (ARK-301).
-    let metrics: Arc<dyn MetricsProbe> = Arc::new(SystemMetricsProbe::new(ssh_manager)?);
+    let metrics: Arc<dyn MetricsProbe> =
+        Arc::new(SystemMetricsProbe::new(Arc::clone(&ssh_manager))?);
     let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);
+    // Remote git context reuses the same transport: an exec channel per
+    // inspection (ARK-601).
+    let remote_inspector: Arc<dyn RemoteWorkspaceInspector> =
+        Arc::new(SshRemoteGitInspector::new(Arc::clone(&ssh_manager)));
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -152,6 +158,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         terminal,
         metrics,
         inspector,
+        remote_inspector,
     });
 
     Ok(ArkaRuntime { application: Arc::new(application), data_dir })

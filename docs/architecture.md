@@ -188,11 +188,18 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Límite: un transporte recién caído hace que el siguiente sondeo use el
   fallback hasta que la oleada de reconexión lo recupere.
 
-### Git (`GitCliInspector`)
+### Git (`GitCliInspector` + `SshRemoteGitInspector`)
 
-- `git -C <path> rev-parse/status/rev-list` como subproceso.
-- Detecta worktrees y submodules gratis; si no hay repo devuelve `git: None`.
-- No ejecuta input de usuario como shell: argumentos separados.
+- Local: `git -C <path> rev-parse/status/rev-list` como subproceso. Detecta
+  worktrees y submodules gratis; si no hay repo devuelve `git: None`.
+- Remoto: `SshRemoteGitInspector` ejecuta el mismo conjunto por un canal `exec`
+  del transporte SSH compartido, con timeout de 10 s y quoting de path.
+- `InspectRemoteWorkspace { host_id, path }` resuelve el host y delega en el
+  puerto `RemoteWorkspaceInspector`.
+- La UI aún muestra «git remoto pendiente»; el chip remoto se cablea en la
+  siguiente oleada.
+- No se interpola input de usuario sin quoting; el local usa argumentos
+  separados.
 
 ## 6. UI y concurrencia
 

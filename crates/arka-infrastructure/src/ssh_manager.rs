@@ -11,19 +11,22 @@
 //! runtime. `open_channel` only registers state and returns; the egui thread
 //! never blocks on a handshake, authentication or channel open.
 //!
-//! Reconnect and keepalive are deliberately *not* implemented in this wave: a
-//! dead handle is published as `Disconnected` and the next explicit
-//! `open_channel` starts a fresh transport. See the TODO on
-//! [`ManagerInner::invalidate_transport`].
+//! Each live transport has exactly one keepalive owner: the first channel that
+//! obtains a session claims the [`Transport`] keepalive slot with an atomic flag
+//! and spawns the pinger; later channels reuse it. A failed keepalive publishes
+//! `Failed` and removes the transport, so the next `open_channel` reconnects.
+//! The full bounded, jittered reconnect state machine (with `Reconnecting`) is
+//! wave 7 of ADR 0007; end-to-end keepalive coverage needs ARK-901.
 
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, MutexGuard,
     },
+    time::Duration,
 };
 
 use arka_application::{
@@ -107,18 +110,44 @@ impl RepositoryAuthResolver {
     }
 }
 
+/// Default interval between SSH keepalives, as agreed in ADR 0007.
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// One live SSH transport. Every channel shares the same handle through `Arc`.
 struct Transport {
     key: SshConnectionKey,
     /// Serializes "ensure a handle" so concurrent channels never handshake
     /// twice for the same key.
     session: AsyncMutex<Option<Arc<ClientSession>>>,
+    /// Guarantees a single keepalive owner per transport.
+    keepalive_started: AtomicBool,
 }
 
 impl Transport {
     fn new(key: SshConnectionKey) -> Self {
-        Self { key, session: AsyncMutex::new(None) }
+        Self { key, session: AsyncMutex::new(None), keepalive_started: AtomicBool::new(false) }
     }
+
+    /// Claims the keepalive owner slot. Only the first caller wins.
+    fn claim_keepalive(&self) -> bool {
+        !self.keepalive_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases the slot when the keepalive task stops, so a later session on
+    /// the same transport can start a fresh owner.
+    fn release_keepalive(&self) {
+        self.keepalive_started.store(false, Ordering::Release);
+    }
+}
+
+/// Keepalive tick decision: ping while the transport is alive.
+const fn should_keepalive(session_closed: bool) -> bool {
+    !session_closed
+}
+
+/// Failure state published when a keepalive cannot be sent.
+fn keepalive_failure_state(error: &russh::Error) -> SshTransportState {
+    SshTransportState::Failed(format!("se perdió el transporte SSH durante el keepalive: {error}"))
 }
 
 /// Input consumed by the task that pumps one channel.
@@ -142,10 +171,11 @@ struct ManagerInner {
     next_channel: AtomicU64,
     states: Mutex<HashMap<SshConnectionKey, SshTransportState>>,
     subscribers: Mutex<Vec<Sender<(SshConnectionKey, SshTransportState)>>>,
+    keepalive_interval: Duration,
 }
 
 impl ManagerInner {
-    fn new(resolver: Arc<RepositoryAuthResolver>) -> Self {
+    fn new(resolver: Arc<RepositoryAuthResolver>, keepalive_interval: Duration) -> Self {
         Self {
             resolver,
             transports: Mutex::new(HashMap::new()),
@@ -153,6 +183,7 @@ impl ManagerInner {
             next_channel: AtomicU64::new(0),
             states: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
+            keepalive_interval,
         }
     }
 
@@ -207,21 +238,33 @@ impl ManagerInner {
 
     /// Drops a transport whose handle died and tells every subscriber.
     ///
-    /// TODO(ADR 0007 wave 5): replace this teardown with the bounded, jittered
-    /// reconnect state machine and a single keepalive owner per transport.
-    /// There is no automatic reconnect yet: the next `open_channel` for the key
-    /// starts a fresh transport.
+    /// TODO(ADR 0007 wave 7): replace this teardown with the bounded, jittered
+    /// reconnect state machine (`Reconnecting`). There is no automatic
+    /// reconnect yet: the next `open_channel` for the key starts a fresh
+    /// transport.
     fn invalidate_transport(&self, transport: &Arc<Transport>) {
-        {
-            let mut transports = lock(&self.transports);
-            let stale = transports
-                .get(&transport.key)
-                .is_some_and(|current| Arc::ptr_eq(current, transport));
-            if stale {
-                transports.remove(&transport.key);
-            }
-        }
+        self.remove_transport(transport);
         self.publish(&transport.key, SshTransportState::Disconnected);
+    }
+
+    /// Removes `transport` from the registry if it is still the registered one.
+    ///
+    /// Channel tasks for an already-replaced transport must not evict the newer
+    /// one, hence the pointer check.
+    fn remove_transport(&self, transport: &Arc<Transport>) {
+        let mut transports = lock(&self.transports);
+        let stale =
+            transports.get(&transport.key).is_some_and(|current| Arc::ptr_eq(current, transport));
+        if stale {
+            transports.remove(&transport.key);
+        }
+    }
+
+    /// The keepalive owner failed: publish a Spanish failure and invalidate the
+    /// transport so the next `open_channel` reconnects.
+    fn fail_keepalive(&self, transport: &Arc<Transport>, error: &russh::Error) {
+        self.remove_transport(transport);
+        self.publish(&transport.key, keepalive_failure_state(error));
     }
 
     /// A channel task ended: only a dead handle invalidates the transport.
@@ -246,18 +289,42 @@ pub struct RusshConnectionManager {
 }
 
 impl RusshConnectionManager {
-    /// Builds the manager and its dedicated tokio runtime.
+    /// Builds the manager and its dedicated tokio runtime with a 30 s
+    /// keepalive interval.
     ///
     /// # Errors
     ///
     /// Returns the runtime build error when the worker threads cannot start.
     pub fn new(resolver: Arc<RepositoryAuthResolver>) -> std::io::Result<Self> {
+        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL)
+    }
+
+    /// Builds the manager with a custom keepalive interval.
+    ///
+    /// Used by tests (which cannot wait 30 s) and by future configuration. The
+    /// interval must be greater than zero; the default constructor keeps the
+    /// 30 s agreed in ADR 0007.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build error when the worker threads cannot start.
+    pub fn with_keepalive_interval(
+        resolver: Arc<RepositoryAuthResolver>,
+        interval: Duration,
+    ) -> std::io::Result<Self> {
+        Self::build(resolver, interval)
+    }
+
+    fn build(
+        resolver: Arc<RepositoryAuthResolver>,
+        keepalive_interval: Duration,
+    ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("arka-ssh-manager")
             .build()?;
-        Ok(Self { runtime, inner: Arc::new(ManagerInner::new(resolver)) })
+        Ok(Self { runtime, inner: Arc::new(ManagerInner::new(resolver, keepalive_interval)) })
     }
 }
 
@@ -351,6 +418,9 @@ async fn run_channel(
         }
     };
 
+    // Exactly one keepalive owner per transport, not per channel.
+    spawn_keepalive(&inner, &transport, Arc::clone(&session));
+
     let mut channel = match session.channel_open_session().await {
         Ok(channel) => channel,
         Err(error) => {
@@ -432,6 +502,60 @@ async fn run_channel(
     let _ = channel.close().await;
     inner.note_channel_end(&transport, &session);
     inner.remove_channel(id);
+}
+
+/// Claims and spawns the single keepalive owner for `transport`, if free.
+///
+/// The first channel that obtains a session wins the atomic claim; later
+/// channels (and reuses of the same session) are no-ops. The task runs on the
+/// manager runtime, never on the UI thread.
+///
+/// There is a narrow window when a session is replaced while the previous
+/// owner still sleeps: the claim defers the new owner until the old task exits,
+/// and the next `open_channel` restarts it. The full ownership state machine
+/// arrives with reconnect (ADR 0007 wave 7).
+fn spawn_keepalive(
+    inner: &Arc<ManagerInner>,
+    transport: &Arc<Transport>,
+    session: Arc<ClientSession>,
+) {
+    if !transport.claim_keepalive() {
+        return;
+    }
+
+    let inner = Arc::clone(inner);
+    let transport = Arc::clone(transport);
+    tokio::spawn(async move {
+        run_keepalive(inner, transport, session).await;
+    });
+}
+
+/// Keepalive owner loop for one transport.
+///
+/// Sleeps the configured interval, stops when the handle is already closed and
+/// otherwise sends `keepalive(want_reply = true)`. A failed send publishes
+/// `Failed`, invalidates the transport (so the next `open_channel` reconnects)
+/// and stops the task. Channel tasks are untouched: the failure is scoped to
+/// the transport.
+///
+/// End-to-end keepalive against a real server needs ARK-901.
+async fn run_keepalive(
+    inner: Arc<ManagerInner>,
+    transport: Arc<Transport>,
+    session: Arc<ClientSession>,
+) {
+    let interval = inner.keepalive_interval;
+    loop {
+        tokio::time::sleep(interval).await;
+        if !should_keepalive(session.is_closed()) {
+            break;
+        }
+        if let Err(error) = session.send_keepalive(true).await {
+            inner.fail_keepalive(&transport, &error);
+            break;
+        }
+    }
+    transport.release_keepalive();
 }
 
 /// Requests the PTY + shell or the exec command on a freshly opened channel.
@@ -710,6 +834,67 @@ mod tests {
             .expect("abrir exec");
 
         assert_eq!(manager.resize(exec, 120, 40), Ok(()));
+    }
+
+    #[test]
+    fn default_keepalive_interval_is_thirty_seconds() {
+        let (_key, resolver) = unreachable_key();
+        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+
+        assert_eq!(manager.inner.keepalive_interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn keepalive_interval_is_configurable() {
+        let (_key, resolver) = unreachable_key();
+        let manager =
+            RusshConnectionManager::with_keepalive_interval(resolver, Duration::from_millis(50))
+                .expect("runtime");
+
+        assert_eq!(manager.inner.keepalive_interval, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn keepalive_runs_only_while_the_session_is_open() {
+        assert!(should_keepalive(false));
+        assert!(!should_keepalive(true));
+    }
+
+    #[test]
+    fn keepalive_owner_is_claimed_once_per_transport() {
+        let (key, _resolver) = unreachable_key();
+        let transport = Transport::new(key);
+
+        assert!(transport.claim_keepalive(), "el primer canal debe reclamar el keepalive");
+        assert!(!transport.claim_keepalive(), "un segundo canal no debe duplicarlo");
+
+        transport.release_keepalive();
+        assert!(transport.claim_keepalive(), "al terminar la tarea se puede reclamar de nuevo");
+    }
+
+    #[test]
+    fn keepalive_failure_removes_transport_and_publishes_spanish_failure() {
+        let (key, resolver) = unreachable_key();
+        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+        let subscriber = manager.subscribe_transport();
+        let transport = manager.inner.transport_entry(&key);
+
+        manager.inner.fail_keepalive(&transport, &russh::Error::SendError);
+
+        let (_key, state) = subscriber
+            .recv_timeout(Duration::from_secs(1))
+            .expect("el keepalive debe publicar el fallo");
+        match state {
+            SshTransportState::Failed(message) => {
+                assert!(message.contains("keepalive"), "mensaje inesperado: {message}");
+                assert!(message.contains("transporte"), "mensaje inesperado: {message}");
+            }
+            other => panic!("estado inesperado: {other:?}"),
+        }
+        assert!(
+            !lock(&manager.inner.transports).contains_key(&key),
+            "el transporte caído debe eliminarse para forzar reconexión"
+        );
     }
 
     #[test]

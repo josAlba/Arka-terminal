@@ -4,16 +4,18 @@ use crate::{
     commands::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
-        DuplicateHost, DuplicateHostHandler, InspectWorkspace, InspectWorkspaceHandler,
-        OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession, ResizeSessionHandler,
-        SaveProfile, SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost,
-        UpdateHostHandler, WriteToSession, WriteToSessionHandler,
+        DuplicateHost, DuplicateHostHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
+        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
+        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
+        SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, WriteToSession,
+        WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
-        Clock, HostRepository, IdGenerator, MetricsProbe, ProfileRepository, SecretStore,
-        SessionRepository, TerminalBackend, WorkspaceInspector,
+        Clock, HostRepository, IdGenerator, MetricsProbe, ProfileRepository,
+        RemoteWorkspaceInspector, SecretStore, SessionRepository, TerminalBackend,
+        WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetProfile, GetProfileHandler, GetSession, GetSessionHandler,
@@ -32,6 +34,7 @@ pub struct Dependencies {
     pub terminal: Arc<dyn TerminalBackend>,
     pub metrics: Arc<dyn MetricsProbe>,
     pub inspector: Arc<dyn WorkspaceInspector>,
+    pub remote_inspector: Arc<dyn RemoteWorkspaceInspector>,
 }
 
 /// Composition root for the CQRS buses.
@@ -108,6 +111,10 @@ impl Application {
         commands.register::<InspectWorkspace, _>(InspectWorkspaceHandler::new(Arc::clone(
             &deps.inspector,
         )));
+        commands.register::<InspectRemoteWorkspace, _>(InspectRemoteWorkspaceHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.remote_inspector),
+        ));
 
         let mut queries = QueryBus::new();
         queries.register::<ListHosts, _>(ListHostsHandler::new(

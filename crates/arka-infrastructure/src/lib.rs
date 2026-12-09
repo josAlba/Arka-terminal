@@ -9,12 +9,15 @@
 //!   resolution through `RepositoryAuthResolver`.
 //! * `SystemMetricsProbe` — CPU/RAM/load/latency locally and over SSH.
 //! * `GitCliInspector` — repo/branch/dirty detection.
+//! * `SshRemoteGitInspector` — the same detection on a remote host over the
+//!   shared SSH transport.
 
 pub mod builder;
 pub mod clock;
 pub mod local_terminal;
 pub mod metrics;
 pub mod paths;
+pub mod remote_git;
 pub mod secrets;
 pub mod sqlite;
 pub mod ssh;
@@ -27,6 +30,7 @@ pub use clock::{SystemClock, UuidIds};
 pub use local_terminal::LocalPtyBackend;
 pub use metrics::SystemMetricsProbe;
 pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};
+pub use remote_git::SshRemoteGitInspector;
 pub use secrets::{FallbackSecretStore, FileSecretStore};
 pub use sqlite::SqliteStore;
 pub use ssh_manager::{RepositoryAuthResolver, RusshConnectionManager};

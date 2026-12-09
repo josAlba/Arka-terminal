@@ -21,8 +21,9 @@ pub use error::ApplicationError;
 pub use osc7::{CwdUpdate, Osc7Parser};
 pub use ports::{
     Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProbeError, ProfileRepository,
-    RemoteAuth, RepositoryError, SecretError, SecretStore, SessionRepository, TerminalBackend,
-    TerminalError, TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
+    RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SecretError, SecretStore,
+    SessionRepository, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, WorkspaceError,
+    WorkspaceInspector,
 };
 pub use queries::*;
 pub use ssh_manager::{

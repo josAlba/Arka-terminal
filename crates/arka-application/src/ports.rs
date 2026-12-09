@@ -202,3 +202,11 @@ pub trait MetricsProbe: Send + Sync {
 pub trait WorkspaceInspector: Send + Sync {
     fn inspect(&self, path: &Path) -> Result<WorkspaceContext, WorkspaceError>;
 }
+
+/// Git / workspace detection port for a remote host.
+///
+/// The adapter resolves the SSH transport through the shared connection manager
+/// (ADR 0007); the host carries no secret material.
+pub trait RemoteWorkspaceInspector: Send + Sync {
+    fn inspect(&self, host: &Host, path: &str) -> Result<WorkspaceContext, WorkspaceError>;
+}

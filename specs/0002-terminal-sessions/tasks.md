@@ -16,7 +16,9 @@
   end-to-end (ARK-901).
 - [x] T14 `known_hosts` estricto (ARK-204). Implementado con TOFU/strict/strict
   configurable; pendiente prompt interactivo.
-- [ ] T15 Keepalive y detección de red caída (ARK-205).
+- [x] T15 Keepalive y detección de red caída (ARK-205). Owner único por
+  transporte, `send_keepalive(true)` cada 30 s y `Failed` + retirada al fallar.
+  La reconexión automática queda en T19.
 
 ## ADR 0007 — gestor de conexiones multiplexadas
 
@@ -45,6 +47,6 @@
   estados de transporte, suscripción y fake object-safe. Adaptador real en T21b.
 - [x] T21b (ARK-218) adaptador `russh` con un `Arc<Handle>` por clave, canales
   shell/exec independientes, resolución de auth desde repositorios y
-  `SshTerminalBackend` fino. Pendiente: reconexión/keepalive (T19) y métricas
-  sobre canal compartido (T20/ARK-301).
+  `SshTerminalBackend` fino. Keepalive en T15; métricas en T20/ARK-301.
+  Pendiente: reconexión (T19).
 

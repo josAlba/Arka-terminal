@@ -10,11 +10,11 @@ use std::{
 
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
-    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator, ListHosts,
-    MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth,
-    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost,
-    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError,
-    WorkspaceInspector,
+    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator,
+    InspectRemoteWorkspace, ListHosts, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError,
+    ProfileRepository, RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
+    SecretError, SecretStore, SessionRepository, SetFavoriteHost, TerminalBackend, TerminalError,
+    TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -196,6 +196,35 @@ impl WorkspaceInspector for FakeInspector {
     }
 }
 
+#[derive(Default)]
+struct FakeRemoteInspector {
+    calls: Mutex<Vec<(HostId, String)>>,
+    failure: Mutex<Option<WorkspaceError>>,
+}
+
+impl FakeRemoteInspector {
+    fn calls(&self) -> Vec<(HostId, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn fail_with(&self, error: WorkspaceError) {
+        *self.failure.lock().unwrap() = Some(error);
+    }
+}
+
+impl RemoteWorkspaceInspector for FakeRemoteInspector {
+    fn inspect(&self, host: &Host, path: &str) -> Result<WorkspaceContext, WorkspaceError> {
+        self.calls.lock().unwrap().push((host.id(), path.to_owned()));
+        if let Some(error) = self.failure.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(WorkspaceContext::new(
+            path,
+            Some(GitContext::new(path, "main", Some("abc1234".into()), false, 0, 0)),
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -206,6 +235,7 @@ struct Fixture {
     profiles: Arc<MemoryProfiles>,
     secrets: Arc<MemorySecrets>,
     terminal: Arc<FakeTerminal>,
+    remote: Arc<FakeRemoteInspector>,
 }
 
 fn fixture() -> Fixture {
@@ -214,6 +244,7 @@ fn fixture() -> Fixture {
     let sessions = Arc::new(MemorySessions(Mutex::new(HashMap::new())));
     let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::new())));
     let terminal = Arc::new(FakeTerminal::default());
+    let remote = Arc::new(FakeRemoteInspector::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -227,9 +258,10 @@ fn fixture() -> Fixture {
         terminal: terminal.clone(),
         metrics: Arc::new(FakeProbe),
         inspector: Arc::new(FakeInspector),
+        remote_inspector: remote.clone(),
     });
 
-    Fixture { app, hosts, profiles, secrets, terminal }
+    Fixture { app, hosts, profiles, secrets, terminal, remote }
 }
 
 fn create_host_command(hostname: &str) -> CreateHost {
@@ -553,6 +585,55 @@ fn workspace_command_reports_git_context() {
     assert!(workspace.is_repo());
     assert_eq!(workspace.git().unwrap().branch(), "main");
     assert_eq!(workspace.git().unwrap().summary(), "main* ↑1");
+}
+
+#[test]
+fn inspect_remote_workspace_loads_host_and_delegates_with_the_path() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let workspace = fixture
+        .app
+        .dispatch(InspectRemoteWorkspace { host_id: id, path: "/srv/app".into() })
+        .unwrap();
+
+    assert!(workspace.is_repo());
+    assert_eq!(workspace.path(), "/srv/app");
+    assert_eq!(workspace.git().unwrap().branch(), "main");
+    assert_eq!(fixture.remote.calls(), vec![(id, "/srv/app".to_string())]);
+}
+
+#[test]
+fn inspect_remote_workspace_on_unknown_host_returns_not_found() {
+    let fixture = fixture();
+    let unknown = HostId::new();
+
+    let error = fixture
+        .app
+        .dispatch(InspectRemoteWorkspace { host_id: unknown, path: "/srv/app".into() })
+        .unwrap_err();
+
+    assert!(matches!(error, arka_application::ApplicationError::HostNotFound(id) if id == unknown));
+    assert!(fixture.remote.calls().is_empty(), "no se delega sin host");
+}
+
+#[test]
+fn inspect_remote_workspace_propagates_inspector_errors() {
+    let fixture = fixture();
+    fixture.remote.fail_with(WorkspaceError::new("el host no respondió a tiempo"));
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let error = fixture
+        .app
+        .dispatch(InspectRemoteWorkspace { host_id: id, path: "/srv/app".into() })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::Workspace(error) => {
+            assert!(error.0.contains("no respondió"), "mensaje inesperado: {}", error.0);
+        }
+        other => panic!("expected Workspace error, got {other:?}"),
+    }
 }
 
 // Small convenience used by one test.

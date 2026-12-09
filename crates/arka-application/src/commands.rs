@@ -12,8 +12,8 @@ use crate::{
     error::ApplicationError,
     ports::{
         Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
-        RemoteAuth, SecretStore, SessionRepository, TerminalBackend, TerminalEvent, TerminalSpec,
-        WorkspaceInspector,
+        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, TerminalBackend,
+        TerminalEvent, TerminalSpec, WorkspaceInspector,
     },
     views::HostView,
 };
@@ -668,6 +668,44 @@ impl InspectWorkspaceHandler {
 impl CommandHandler<InspectWorkspace> for InspectWorkspaceHandler {
     fn handle(&self, command: InspectWorkspace) -> Result<WorkspaceContext, ApplicationError> {
         self.inspector.inspect(std::path::Path::new(&command.path)).map_err(Into::into)
+    }
+}
+
+/// Detects whether a remote directory is inside a git repository.
+#[derive(Debug, Clone)]
+pub struct InspectRemoteWorkspace {
+    pub host_id: HostId,
+    pub path: String,
+}
+
+impl Command for InspectRemoteWorkspace {
+    type Output = WorkspaceContext;
+}
+
+pub struct InspectRemoteWorkspaceHandler {
+    hosts: Arc<dyn HostRepository>,
+    inspector: Arc<dyn RemoteWorkspaceInspector>,
+}
+
+impl InspectRemoteWorkspaceHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        inspector: Arc<dyn RemoteWorkspaceInspector>,
+    ) -> Self {
+        Self { hosts, inspector }
+    }
+}
+
+impl CommandHandler<InspectRemoteWorkspace> for InspectRemoteWorkspaceHandler {
+    fn handle(
+        &self,
+        command: InspectRemoteWorkspace,
+    ) -> Result<WorkspaceContext, ApplicationError> {
+        let host = self
+            .hosts
+            .find_by_id(command.host_id)?
+            .ok_or(ApplicationError::HostNotFound(command.host_id))?;
+        self.inspector.inspect(&host, &command.path).map_err(Into::into)
     }
 }
 
