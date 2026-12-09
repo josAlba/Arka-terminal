@@ -14,8 +14,11 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
 - **Secretos en el keyring del sistema** con fallback local seguro.
 
-> Estado: scaffold funcional. La app compila y los tests pasan, pero varias
-> piezas de seguridad y producto están en el backlog local (`ISSUES.local.md`).
+> Estado: **MVP funcional**. Incluye terminal local y SSH, chat/terminal real,
+> métricas en vivo, git local y remoto, perfil con Gravatar, keyring con fallback,
+> reconexión con replay y empaquetado Linux. Quedan features de producto (SFTP,
+> snippets, paneles divididos, prompt interactivo de host key, diff/commit) en el
+> backlog local `ISSUES.local.md`.
 
 ## Arranque rápido
 

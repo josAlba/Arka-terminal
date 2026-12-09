@@ -245,7 +245,7 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 
 ## 9. Limitaciones conocidas
 
-Ver `ISSUES.local.md` (no versionado). Resumen: secretos sin cifrar, falta el
-prompt interactivo de host key (la verificación TOFU/strict ya existe), agente
-SSH no soportado, git remoto no detectado, chat heurístico y sondeo remoto sin
-caché de conexión.
+Ver `ISSUES.local.md` (no versionado). Resumen: el fallback de secretos a archivo
+sigue sin cifrar si el keyring no está disponible; falta el prompt interactivo de
+host key y keyboard-interactive; el chat usa heurísticas de prompt; y quedan
+features grandes de producto (SFTP, snippets, splits, diff/commit).
