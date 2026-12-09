@@ -13,5 +13,30 @@
 - [x] T11 UI: pestañas, estado, cierre, toggle chat/terminal.
 - [ ] T12 (rojo) reconexión con backoff (ARK-202).
 - [ ] T13 Agente SSH (ARK-203).
-- [ ] T14 `known_hosts` estricto (ARK-204).
+- [x] T14 `known_hosts` estricto (ARK-204). Implementado con TOFU/strict/strict
+  configurable; pendiente prompt interactivo.
 - [ ] T15 Keepalive y detección de red caída (ARK-205).
+
+## ADR 0007 — gestor de conexiones multiplexadas
+
+- [ ] T16 (rojo) `FakeSshConnector` con identidades de agente: un test de
+  aplicación verifica que `SshAuthKind::Agent` autentica con la primera identidad
+  aceptada y no toca disco. Salida: `agent_auth_uses_first_accepted_identity`
+  (ARK-203).
+- [ ] T17 (verde) `AgentClient::connect_env` + `request_identities` +
+  `authenticate_publickey_with`; errores `AgentUnavailable`/`AuthRejected`.
+  Salida: agente funciona con `ssh-agent`; sin agente, error de usuario en UI.
+- [ ] T18 (rojo) test de aplicación con `FakeSshConnection` que devuelve
+  `Disconnected` una vez: la máquina emite `Reconnecting { attempt: 1 }` y luego
+  `Connected`, y el `next_at` crece con jitter dentro de [base, techo].
+  Salida: `reconnect_backoff_is_bounded_and_jittered` (ARK-202).
+- [ ] T19 (verde) máquina `Connected -> Disconnected -> Backoff -> Reconnecting
+  -> Connected|Failed` en el adaptador, con `sleep` en tokio y sin bloqueo de UI.
+  Salida: la pestaña muestra «Reconectando (intento N)» y no congela egui.
+- [ ] T20 (rojo) multiplexación: un `SshConnection` abre dos canales (shell +
+  exec); cerrar/fallar el exec deja el shell vivo y viceversa.
+  Salida: `channel_failure_is_isolated` (ARK-218/301).
+- [ ] T21 (verde) `SshConnectionManager` con refcount por `SshConnectionKey`,
+  `open_shell`/`open_exec`/`close_channel` y un owner de keepalive.
+  Salida: dos consumidores comparten un solo handshake (contador en fake).
+

@@ -80,6 +80,64 @@ pub fn sanitize(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Stateful UTF-8 aware wrapper around [`sanitize`].
+///
+/// Terminal chunks may split a multi-byte UTF-8 character in half. This type
+/// keeps the incomplete trailing bytes for the next call so that the chat never
+/// shows a replacement character for a character that arrives in two reads.
+#[derive(Debug, Default)]
+pub struct Utf8Sanitizer {
+    pending: Vec<u8>,
+}
+
+impl Utf8Sanitizer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    /// Sanitizes the complete part of `bytes`, buffering any incomplete trailing
+    /// UTF-8 sequence until the next call.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let mut buffer = std::mem::take(&mut self.pending);
+        buffer.extend_from_slice(bytes);
+        let split = complete_utf8_len(&buffer);
+        self.pending = buffer[split..].to_vec();
+        sanitize(&buffer[..split])
+    }
+}
+
+/// Returns the length of the prefix that ends on a complete UTF-8 boundary.
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    let mut start = bytes.len();
+    let mut continuations = 0;
+    while start > 0 && bytes[start - 1] & 0xc0 == 0x80 && continuations < 3 {
+        start -= 1;
+        continuations += 1;
+    }
+    if start == 0 {
+        // The whole buffer is continuation bytes (invalid): let `sanitize`
+        // handle it lossily.
+        return bytes.len();
+    }
+
+    let lead = bytes[start - 1];
+    let needed = match lead {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        // Invalid lead byte: let `sanitize` handle it lossily.
+        _ => return bytes.len(),
+    };
+    let available = bytes.len() - (start - 1);
+    if available < needed {
+        start - 1
+    } else {
+        bytes.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +167,53 @@ mod tests {
     #[test]
     fn keeps_utf8() {
         assert_eq!(sanitize("héllø".as_bytes()), "héllø");
+    }
+
+    #[test]
+    fn reassembles_emoji_split_across_chunks() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        let bytes = "😀".as_bytes();
+        assert_eq!(sanitizer.push(&bytes[..2]), "");
+        assert_eq!(sanitizer.push(&bytes[2..]), "😀");
+    }
+
+    #[test]
+    fn reassembles_accented_char_split_across_chunks() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        assert_eq!(sanitizer.push(&[0xc3]), "");
+        assert_eq!(sanitizer.push(&[0xa9]), "é");
+        assert!(!sanitizer.push(b"").contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn buffers_incomplete_char_after_ascii_text() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        assert_eq!(sanitizer.push(b"a\xc3"), "a");
+        assert_eq!(sanitizer.push(b"\xa9"), "é");
+    }
+
+    #[test]
+    fn keeps_surrounding_text_when_a_char_is_split() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        let bytes = "a😀b".as_bytes();
+        assert_eq!(sanitizer.push(&bytes[..2]), "a");
+        assert_eq!(sanitizer.push(&bytes[2..]), "😀b");
+    }
+
+    #[test]
+    fn accumulates_normal_text_across_chunks() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        let mut out = String::new();
+        out.push_str(&sanitizer.push(b"hola "));
+        out.push_str(&sanitizer.push(b"mun"));
+        out.push_str(&sanitizer.push(b"do\n"));
+        assert_eq!(out, "hola mundo\n");
+    }
+
+    #[test]
+    fn still_strips_ansi_while_buffering_utf8() {
+        let mut sanitizer = Utf8Sanitizer::new();
+        assert_eq!(sanitizer.push(b"\x1b[1;32mhola"), "hola");
+        assert_eq!(sanitizer.push(b"\x1b[0m"), "");
     }
 }

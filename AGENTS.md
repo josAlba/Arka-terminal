@@ -107,7 +107,8 @@ Alias: `cargo xt`, `cargo xci`.
 
 - Directorio de datos: `~/.local/share/arka/` (`ARKA_DATA_DIR` para override).
 - `secrets.json` se escribe con `0600`; la migración a keyring es P0 del backlog.
-- Verificación de host key SSH está pendiente: no promocionar como seguro.
+- Verificación de host key SSH: `known_hosts` con `tofu` (default), `strict` o
+  `insecure` vía `ARKA_SSH_HOST_KEY_POLICY`; no hay prompt interactivo todavía.
 - No añadir telemetría, red no solicitada ni dependencias que llamen a casa.
 - Revisar que un comando de shell no interpole input del usuario sin escapar.
 

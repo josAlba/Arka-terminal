@@ -111,9 +111,20 @@ dibujan iniciales con el color de acento elegido.
 
 - Las contraseñas se guardan en `secrets.json` (`0600`), **no cifradas**. Migrar
   al keyring del sistema es prioridad alta del backlog.
-- La verificación de host key de SSH está **permisiva** en este scaffold. No lo
-  uses contra servidores no confiables hasta implementar `known_hosts`.
+- La host key SSH se verifica contra `~/.ssh/known_hosts` con política
+  `ARKA_SSH_HOST_KEY_POLICY`:
+  - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;
+  - `strict`: exige que el host ya esté en `known_hosts`;
+  - `insecure`: acepta cualquier clave (solo desarrollo).
+  Aún **no hay prompt interactivo** para confirmar una clave nueva o cambiada.
 - No se registran secretos en logs.
+
+### Variables de entorno
+
+| Variable | Uso |
+| --- | --- |
+| `ARKA_DATA_DIR` | Cambia el directorio de datos (útil para pruebas/portable). |
+| `ARKA_SSH_HOST_KEY_POLICY` | `tofu` \| `strict` \| `insecure` (default `tofu`). |
 
 ## Documentación y SDD
 

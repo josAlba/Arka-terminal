@@ -125,10 +125,12 @@ pub struct SessionTab {
     pub chat: Vec<ChatMessage>,
     pub input: String,
     pub raw_mode: bool,
+    pub alternate_hint: bool,
     pub cwd: Option<std::path::PathBuf>,
     pub metrics: MetricsState,
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
+    utf8: ansi::Utf8Sanitizer,
     last_size: (u16, u16),
 }
 
@@ -159,10 +161,12 @@ impl SessionTab {
             chat: vec![ChatMessage::system("Conectando…")],
             input: String::new(),
             raw_mode: false,
+            alternate_hint: false,
             cwd: None,
             metrics: MetricsState::new(),
             events,
             osc7: Osc7Parser::new(),
+            utf8: ansi::Utf8Sanitizer::new(),
             last_size: (rows, cols),
         }
     }
@@ -181,6 +185,10 @@ impl SessionTab {
                 Ok(TerminalEvent::Data(data)) => {
                     self.parser.process(&data);
                     self.append_output(&data);
+                    self.alternate_hint = alternate_hint_visible(
+                        self.parser.screen().alternate_screen(),
+                        self.raw_mode,
+                    );
                     if let Some(update) = self.osc7.feed(&data) {
                         self.cwd = Some(std::path::PathBuf::from(&update.path));
                         cwds.push(update.path);
@@ -209,7 +217,7 @@ impl SessionTab {
     }
 
     fn append_output(&mut self, bytes: &[u8]) {
-        let text = ansi::sanitize(bytes);
+        let text = self.utf8.push(bytes);
         if text.is_empty() {
             return;
         }
@@ -321,6 +329,8 @@ impl SessionTab {
     ) {
         self.render_toolbar(ui);
         ui.separator();
+        self.alternate_hint =
+            alternate_hint_visible(self.parser.screen().alternate_screen(), self.raw_mode);
         if self.raw_mode {
             self.render_raw(ui, app, accent);
         } else {
@@ -355,6 +365,7 @@ impl SessionTab {
         profile: Option<&ProfileView>,
         accent: Color32,
     ) {
+        self.render_alternate_hint(ui);
         let height = (ui.available_height() - 52.0).max(140.0);
         egui::ScrollArea::vertical()
             .id_salt(("chat", self.id.to_string()))
@@ -391,6 +402,37 @@ impl SessionTab {
                 response.request_focus();
             }
         });
+    }
+
+    fn render_alternate_hint(&mut self, ui: &mut Ui) {
+        if !self.alternate_hint {
+            return;
+        }
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(
+                theme::AMBER.r(),
+                theme::AMBER.g(),
+                theme::AMBER.b(),
+                30,
+            ))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Aplicación de pantalla completa detectada")
+                            .small()
+                            .color(theme::AMBER),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Usar terminal real").clicked() {
+                            self.raw_mode = true;
+                            self.alternate_hint = false;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
     }
 
     fn render_raw(&mut self, ui: &mut Ui, app: &Arc<Application>, accent: Color32) {
@@ -653,6 +695,11 @@ impl SessionTab {
             ui.ctx().request_repaint();
         }
     }
+}
+
+#[must_use]
+pub fn alternate_hint_visible(alternate_screen: bool, raw_mode: bool) -> bool {
+    alternate_screen && !raw_mode
 }
 
 fn render_message(
@@ -924,5 +971,12 @@ mod tests {
     fn xterm_palette_maps_basic_colors() {
         assert_eq!(xterm_color(1), Color32::from_rgb(0xcc, 0x66, 0x66));
         assert_eq!(xterm_color(232), Color32::from_gray(8));
+    }
+
+    #[test]
+    fn alternate_hint_only_when_chatting_an_alternate_screen() {
+        assert!(alternate_hint_visible(true, false));
+        assert!(!alternate_hint_visible(true, true));
+        assert!(!alternate_hint_visible(false, false));
     }
 }

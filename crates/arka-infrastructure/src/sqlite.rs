@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard},
 };
@@ -12,10 +12,15 @@ use arka_domain::{
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SCHEMA: &str = r#"
+const PRAGMAS: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+"#;
 
+/// Ordered schema migrations. `MIGRATIONS[n - 1]` upgrades the database from
+/// version `n - 1` to version `n`. Append a new script to add a version; keep
+/// the existing entries untouched so older files can still be upgraded.
+const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE IF NOT EXISTS hosts (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -51,7 +56,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_activity_at TEXT NOT NULL,
     closed_at        TEXT
 );
-"#;
+"#];
+
+/// Schema version this build of Arka writes and understands.
+const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -66,7 +74,18 @@ impl SqliteStore {
         }
         let conn = Connection::open(path).map_err(db_error)?;
         let store = Self { conn: Mutex::new(conn) };
+        // The database may contain host metadata and secrets references, so it
+        // is only readable by the owner.
+        restrict_permissions(path, 0o600)?;
         store.init()?;
+        // WAL mode creates `<db>-wal` and `<db>-shm`; harden them when SQLite
+        // materialised them during schema setup.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sidecar_path(path, suffix);
+            if sidecar.exists() {
+                restrict_permissions(&sidecar, 0o600)?;
+            }
+        }
         Ok(store)
     }
 
@@ -78,12 +97,73 @@ impl SqliteStore {
     }
 
     fn init(&self) -> Result<(), RepositoryError> {
-        self.connection()?.execute_batch(SCHEMA).map_err(db_error)
+        let conn = self.connection()?;
+        conn.execute_batch(PRAGMAS).map_err(db_error)?;
+        migrate(&conn)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
         self.conn.lock().map_err(|_| RepositoryError::new("conexión SQLite bloqueada"))
     }
+}
+
+/// Brings the database schema up to [`CURRENT_SCHEMA_VERSION`].
+///
+/// Databases written by older builds have `user_version = 0` but already
+/// contain the tables; the first migration only runs `CREATE TABLE IF NOT
+/// EXISTS`, so their rows are preserved. A file from a newer build is refused
+/// instead of being silently downgraded.
+fn migrate(conn: &Connection) -> Result<(), RepositoryError> {
+    let version: u32 =
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(db_error)?;
+
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(RepositoryError::new(format!(
+            "la base de datos usa la versión de esquema {version}, más reciente que la soportada \
+             ({CURRENT_SCHEMA_VERSION}); actualiza Arka para abrirla"
+        )));
+    }
+
+    let mut current = version;
+    while current < CURRENT_SCHEMA_VERSION {
+        let target = current + 1;
+        let script = MIGRATIONS.get(target as usize - 1).ok_or_else(|| {
+            RepositoryError::new(format!("falta la migración de esquema a la versión {target}"))
+        })?;
+        conn.execute_batch(script).map_err(db_error)?;
+        current = target;
+    }
+
+    if current != version {
+        conn.execute_batch(&format!("PRAGMA user_version = {current}")).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// Appends a SQLite sidecar suffix (`-wal`, `-shm`) to the database path.
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Restricts a file to owner-only access on Unix. A no-op elsewhere.
+fn restrict_permissions(path: &Path, mode: u32) -> Result<(), RepositoryError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+            RepositoryError::new(format!(
+                "no se pudieron ajustar los permisos de {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
 }
 
 impl HostRepository for SqliteStore {
@@ -614,5 +694,113 @@ mod tests {
         );
         SessionRepository::save(&store, &remote).unwrap();
         assert_eq!(SessionRepository::list(&store).unwrap().len(), 2);
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("arka-sqlite-{name}-{}.db", std::process::id()))
+    }
+
+    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    fn cleanup(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(sidecar(path, suffix));
+        }
+    }
+
+    fn schema_version(store: &SqliteStore) -> u32 {
+        store.connection().unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn in_memory_reports_current_schema_version() {
+        let store = store();
+        assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn temp_file_database_survives_reopen() {
+        let path = temp_path("reopen");
+        cleanup(&path);
+        let host_id;
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let saved = host();
+            host_id = saved.id();
+            HostRepository::save(&store, &saved).unwrap();
+        }
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
+            assert_eq!(loaded.name(), "Prod");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn rejects_database_from_newer_schema_version() {
+        let path = temp_path("future");
+        cleanup(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let Err(error) = SqliteStore::open(&path) else {
+            panic!("se esperaba rechazo de una base de datos más nueva");
+        };
+        assert!(error.to_string().contains("99"), "mensaje inesperado: {error}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_unversioned_database_migrates_without_data_loss() {
+        let path = temp_path("legacy");
+        cleanup(&path);
+        let host_id;
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let saved = host();
+            host_id = saved.id();
+            HostRepository::save(&store, &saved).unwrap();
+        }
+        {
+            // Reproduce a database written by the pre-migration code.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        }
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            assert!(HostRepository::find_by_id(&store, host_id).unwrap().is_some());
+        }
+        cleanup(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("perms");
+        cleanup(&path);
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            HostRepository::save(&store, &host()).unwrap();
+
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "el archivo de base de datos debe ser privado");
+
+            let wal = sidecar(&path, "-wal");
+            if wal.exists() {
+                let wal_mode = std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777;
+                assert_eq!(wal_mode, 0o600, "el archivo WAL debe ser privado");
+            }
+        }
+        cleanup(&path);
     }
 }

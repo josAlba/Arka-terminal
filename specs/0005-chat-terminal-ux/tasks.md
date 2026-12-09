@@ -9,7 +9,7 @@
 - [x] T7 (verde) toggle Chat/Terminal y toolbar de sesión.
 - [x] T8 (verde) límite de historial del chat.
 - [ ] T9 Detección de prompt y bloques por comando (ARK-501).
-- [ ] T10 Buffer UTF-8 incremental entre chunks (ARK-502).
-- [ ] T11 Detectar alternate screen y sugerir modo terminal (ARK-503).
+- [x] T10 Buffer UTF-8 incremental entre chunks (ARK-502).
+- [x] T11 Detectar alternate screen y sugerir modo terminal (ARK-503).
 - [ ] T12 Selección, copia y búsqueda en scrollback (ARK-504).
 - [ ] T13 Shell integration bidireccional (OSC 7/133) (ARK-505).

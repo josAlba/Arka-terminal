@@ -28,6 +28,8 @@ Necesitamos terminal local real y SSH interactivo. “100 % Rust” descarta
 
 - Seguridad y mantenimiento delegados a `russh`; hay que seguir sus cambios de
   API (0.x).
-- Falta implementar `known_hosts`, agente SSH, keyboard-interactive y keepalive.
+- `known_hosts` está implementado con política `tofu`/`strict`/`insecure`
+  (ARK-204); falta el prompt interactivo de confirmación.
+- Falta agente SSH, keyboard-interactive y keepalive.
 - El PTY local funciona en Linux/macOS; Windows requiere ConPTY y pruebas.
 - El cierre de sesión debe hacer `eof` + `disconnect` sin bloquear la UI.

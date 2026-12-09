@@ -68,6 +68,108 @@ pub trait TerminalBackend: Send + Sync {
 - `ExtendedData` se envía como `Data` (stderr incluido).
 - El `JoinHandle` se deja desprendido; el runtime se apaga al cerrar la app.
 
+## SshConnectionManager (ADR 0007)
+
+`SshTerminalBackend` y `SystemMetricsProbe` dejan de llamar `ssh::connect` por su
+cuenta. Ambos dependen del puerto de aplicación `SshConnectionManager`, que posee
+el transporte y su reconexión.
+
+```rust
+pub struct SshConnectionKey {
+    pub host_id: HostId,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_kind: SshAuthKind, // Password | PrivateKey | Agent
+}
+
+pub trait SshConnectionManager: Send + Sync {
+    fn acquire(&self, key: SshConnectionKey) -> Result<SshConnection, SshError>;
+    fn release(&self, key: &SshConnectionKey);
+}
+
+// Compartido, barato de clonar.
+impl SshConnection {
+    fn open_shell(&self, cols: u16, rows: u16)
+        -> Result<(ChannelId, Receiver<TerminalEvent>), SshError>;
+    fn open_exec(&self, command: String) -> Result<ExecOutput, SshError>;
+    fn close_channel(&self, id: ChannelId) -> Result<(), SshError>;
+}
+```
+
+- Un `russh::client::Handle` por `SshConnectionKey`; `acquire` reutiliza uno vivo
+  o arranca handshake+auth.
+- N canales por transporte (shell por pestaña, exec por métricas).
+- Un owner de keepalive por transporte (30 s por defecto, N fallos → caído).
+- `release` con refcount: al llegar a cero se cierra el transporte.
+
+### Autenticación con agente SSH
+
+`SshAuthKind::Agent` ejecuta, en el adaptador:
+
+1. `AgentClient::connect_env()` (respeta `SSH_AUTH_SOCK`); `connect_uds(path)`
+   como alternativa explícita.
+2. `agent.request_identities()`.
+3. Por identidad: `identity.public_key().into_owned()`, luego
+   `session.authenticate_publickey_with(username, key, session.best_supported_rsa_hash().await?.flatten(), &mut agent)`
+   hasta `AuthResult::success()`.
+
+No se lee ninguna clave privada del disco. Si el agente no está disponible o no
+ofrece una identidad aceptada, se devuelve `SshError::AgentUnavailable` /
+`SshError::AuthRejected`.
+
+## Reconexión
+
+Máquina de estados dentro del adaptador, publicada como eventos:
+
+```
+Connected -> Disconnected -> Backoff { attempt, next_at } -> Reconnecting
+                                                            -> Connected
+                                                            -> Failed
+```
+
+- Backoff exponencial acotado: base 500 ms, techo 30 s, jitter ±20 %.
+- `next_at: DateTime<Utc>` permite a la UI mostrar la cuenta atrás sin dormir.
+- El `sleep` ocurre en el runtime tokio del adaptador, nunca en el hilo egui.
+- Reintenta hasta `release`/cierre de la pestaña; entonces `Failed`/`Closed`.
+- `TerminalEvent` añade `Reconnecting { attempt, next_at }`; `TabStatus` añade
+  `Reconnecting`. `SessionStatus` de dominio **no** cambia: la reconexión es
+  estado de UI y no se persiste.
+- Al reconectar se reabren shell (proceso remoto nuevo, no se conserva estado) y
+  los exec se reintentan en el siguiente sondeo.
+
+## Multiplexación de canales
+
+- Cada canal tiene su `Receiver` y su tarea; el fallo de un canal no cierra el
+  transporte ni los demás canales.
+- El transporte solo se declara muerto por `Disconnected` del `Handle` o por el
+  keepalive; entonces todos los canales reciben `Disconnected` y entran en
+  `Backoff`.
+- Los errores de apertura de canal (p. ej. `MaxSessions`) se devuelven como
+  `TerminalError::Channel`, no como fallo de transporte.
+
+## Requisitos nuevos
+
+- **TERM-9 (MUST)** autenticar con agente SSH enumerando identidades vía
+  `SSH_AUTH_SOCK`, sin cargar claves privadas del disco.
+- **TERM-10 (MUST)** mantener un único transporte por
+  `SshConnectionKey` y multiplexar canales PTY/shell y exec sobre él.
+- **TERM-11 (MUST)** reconectar automáticamente con backoff acotado y jitter,
+  publicando `Reconnecting` sin bloquear la UI.
+- **TERM-12 (SHOULD)** aislar fallos por canal: un exec o shell roto no derriba
+  el transporte ni los demás canales.
+
+## Cambios de puertos
+
+- `TerminalBackend` se mantiene como contrato de la UI (`open/write/resize/close`).
+- Nuevos puertos: `SshConnector` (handshake+auth) y `SshConnectionManager`
+  (pool + canales + reconexión). `SshTerminalBackend` y `SystemMetricsProbe`
+  consumen `SshConnectionManager`, no `ssh::connect`.
+- `Dependencies` gana un campo `ssh: Arc<dyn SshConnectionManager>`.
+- Fakes: `FakeSshConnectionManager` (canales en memoria, script de fallos) y
+  `FakeSshConnector` (identidades de agente y resultados de auth) para tests de
+  aplicación sin red.
+
 ## Router
 
 `TerminalRouter` decide local vs SSH por la variante de `TerminalSpec`, guarda la
@@ -83,6 +185,7 @@ ruta por `SessionId` y enruta `write/resize/close`.
 ## Riesgos
 
 - `russh` es 0.x: cambios de API entre versiones.
-- Verificación de host key permisiva (deuda de seguridad).
+- Verificación de host key: `known_hosts` con TOFU/strict; falta el prompt
+  interactivo y el manejo visual de clave cambiada.
 - Falta reconexión y keepalive.
 - Windows/ConPTY sin probar.

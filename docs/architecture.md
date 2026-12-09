@@ -157,7 +157,9 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - `channel_open_session` → `request_pty` → `request_shell`.
 - Bucle `select!` entre `ChannelMsg` y un `UnboundedReceiver<SshInput>`.
 - Eventos al UI por `std::sync::mpsc`; `russh` nunca bloquea el hilo de egui.
-- Pendiente: agente SSH, `known_hosts`, keyboard-interactive, keepalive.
+- Pendiente: prompt interactivo de host key, agente SSH, keyboard-interactive,
+  keepalive. La verificación contra `known_hosts` ya existe (TOFU por defecto,
+  `strict` opcional) y el motivo de rechazo se propaga a la UI.
 
 ### Métricas (`SystemMetricsProbe`)
 
@@ -215,6 +217,7 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 
 ## 9. Limitaciones conocidas
 
-Ver `ISSUES.local.md` (no versionado). Resumen: host key SSH permisiva,
-secretos sin cifrar, agente SSH no soportado, git remoto no detectado, chat
-heurístico y sondeo remoto sin caché de conexión.
+Ver `ISSUES.local.md` (no versionado). Resumen: secretos sin cifrar, falta el
+prompt interactivo de host key (la verificación TOFU/strict ya existe), agente
+SSH no soportado, git remoto no detectado, chat heurístico y sondeo remoto sin
+caché de conexión.
