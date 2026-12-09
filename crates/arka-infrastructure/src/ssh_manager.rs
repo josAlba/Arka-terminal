@@ -28,6 +28,7 @@
 
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    fmt,
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::{
@@ -44,9 +45,12 @@ use arka_application::{
 };
 use arka_domain::AuthMethod;
 use russh::ChannelMsg;
-use tokio::sync::{
-    mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-    Mutex as AsyncMutex,
+use tokio::{
+    sync::{
+        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+        Mutex as AsyncMutex,
+    },
+    time::error::Elapsed,
 };
 
 use crate::ssh::{self, ClientSession};
@@ -130,6 +134,13 @@ impl RepositoryAuthResolver {
 
 /// Default interval between SSH keepalives, as agreed in ADR 0007.
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Upper bound for opening one channel over an already authenticated transport.
+///
+/// A live transport answers a channel open quickly; when it does not, the
+/// channel fails with a Spanish error instead of leaving its consumer waiting
+/// forever (ARK-010).
+const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default reconnect backoff: 500 ms base, 30 s ceiling, eight attempts.
 const DEFAULT_RECONNECT_BASE: Duration = Duration::from_millis(500);
@@ -275,6 +286,62 @@ fn keepalive_failure_state(error: &russh::Error) -> SshTransportState {
     SshTransportState::Failed(format!("se perdió el transporte SSH durante el keepalive: {error}"))
 }
 
+/// Spanish error for a handshake that exceeded [`ssh::CONNECT_TIMEOUT`].
+///
+/// Only endpoint and deadline are reported: credentials and key material never
+/// reach the message (ARK-009).
+fn connect_timeout_error(hostname: &str, port: u16) -> SshManagerError {
+    SshManagerError::TransportLost(format!(
+        "la conexión SSH a {hostname}:{port} superó el tiempo límite de {} s",
+        ssh::CONNECT_TIMEOUT.as_secs()
+    ))
+}
+
+/// Spanish error for a channel open that exceeded [`CHANNEL_OPEN_TIMEOUT`].
+fn channel_open_timeout_error() -> SshManagerError {
+    SshManagerError::ChannelOpen(format!(
+        "el servidor no respondió y se superó el tiempo límite de {} s",
+        CHANNEL_OPEN_TIMEOUT.as_secs()
+    ))
+}
+
+/// Maps a bounded handshake (`timeout(connect(...))`) into the adapter error.
+///
+/// An elapsed deadline becomes the Spanish [`SshManagerError::TransportLost`]
+/// from [`connect_timeout_error`]; a real failure keeps its anyhow context so
+/// host-key rejections stay actionable.
+fn map_connect_result<T, E>(
+    result: Result<Result<T, E>, Elapsed>,
+    hostname: &str,
+    port: u16,
+) -> Result<T, SshManagerError>
+where
+    E: fmt::Display,
+{
+    match result {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(error)) => Err(SshManagerError::TransportLost(format!("{error:#}"))),
+        Err(_elapsed) => Err(connect_timeout_error(hostname, port)),
+    }
+}
+
+/// Maps a bounded `channel_open_session` into the adapter error.
+///
+/// An elapsed deadline becomes the Spanish [`SshManagerError::ChannelOpen`]
+/// from [`channel_open_timeout_error`]; a real russh failure keeps its detail.
+fn map_channel_open_result<T, E>(
+    result: Result<Result<T, E>, Elapsed>,
+) -> Result<T, SshManagerError>
+where
+    E: fmt::Display,
+{
+    match result {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(error)) => Err(SshManagerError::ChannelOpen(error.to_string())),
+        Err(_elapsed) => Err(channel_open_timeout_error()),
+    }
+}
+
 /// Input consumed by the task that pumps one channel.
 enum ChannelInput {
     Data(Vec<u8>),
@@ -354,9 +421,15 @@ impl ManagerInner {
 
         let key = &transport.key;
         let auth = self.resolver.resolve(key)?;
-        let session = ssh::connect(&key.hostname, key.port, &key.username, &auth)
-            .await
-            .map_err(|error| SshManagerError::TransportLost(format!("{error:#}")))?;
+        let session = map_connect_result(
+            tokio::time::timeout(
+                ssh::CONNECT_TIMEOUT,
+                ssh::connect(&key.hostname, key.port, &key.username, &auth),
+            )
+            .await,
+            &key.hostname,
+            key.port,
+        )?;
 
         let session = Arc::new(session);
         let epoch = transport.next_epoch();
@@ -744,12 +817,13 @@ async fn run_channel(
     // Exactly one keepalive owner per transport, not per channel.
     spawn_keepalive(&inner, &transport, Arc::clone(&session), epoch);
 
-    let mut channel = match session.channel_open_session().await {
+    let mut channel = match map_channel_open_result(
+        tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, session.channel_open_session()).await,
+    ) {
         Ok(channel) => channel,
         Err(error) => {
             inner.note_channel_end(&transport, &session, epoch);
-            let _ = events
-                .send(SshChannelEvent::Error(format!("no se pudo abrir el canal SSH: {error}")));
+            let _ = events.send(SshChannelEvent::Error(error.to_string()));
             let _ = events.send(SshChannelEvent::Eof);
             inner.remove_channel(id);
             return;
@@ -1415,5 +1489,91 @@ mod tests {
             .expect("el transporte debe publicar su estado");
         assert!(matches!(state, SshTransportState::Failed(_)), "estado inesperado: {state:?}");
         assert!(matches!(manager.transport_state(&key), Some(SshTransportState::Failed(_))));
+    }
+
+    /// Produces a real [`Elapsed`] without touching the network: a pending
+    /// future always exceeds a one-millisecond deadline.
+    fn timed_out() -> Elapsed {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime de prueba");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>())
+                .await
+                .expect_err("una tarea pendiente debe agotar el tiempo")
+        })
+    }
+
+    #[test]
+    fn connection_timeouts_are_ordered_and_bounded() {
+        assert!(ssh::CONNECT_TIMEOUT > Duration::ZERO, "conectar necesita un límite");
+        assert!(CHANNEL_OPEN_TIMEOUT > Duration::ZERO, "abrir canal necesita un límite");
+        assert!(
+            CHANNEL_OPEN_TIMEOUT < ssh::CONNECT_TIMEOUT,
+            "abrir un canal ({CHANNEL_OPEN_TIMEOUT:?}) debe ser más corto que conectar ({:?})",
+            ssh::CONNECT_TIMEOUT
+        );
+        assert!(
+            ssh::CONNECT_TIMEOUT <= Duration::from_secs(30),
+            "conectar no debe esperar más de 30 s: {:?}",
+            ssh::CONNECT_TIMEOUT
+        );
+        assert!(
+            CHANNEL_OPEN_TIMEOUT <= Duration::from_secs(30),
+            "abrir canal no debe esperar más de 30 s: {CHANNEL_OPEN_TIMEOUT:?}"
+        );
+    }
+
+    #[test]
+    fn elapsed_connect_maps_to_a_spanish_transport_error_without_secrets() {
+        let password = "hunter2-super-secreto";
+        let error = match map_connect_result::<ClientSession, std::io::Error>(
+            Err(timed_out()),
+            "srv.example.com",
+            2222,
+        ) {
+            Ok(_) => panic!("un timeout no puede devolver una sesión"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(error, SshManagerError::TransportLost(_)),
+            "variante inesperada: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("tiempo límite"), "mensaje inesperado: {message}");
+        assert!(message.contains("srv.example.com:2222"), "mensaje inesperado: {message}");
+        assert!(!message.contains(password), "el mensaje no debe filtrar credenciales: {message}");
+    }
+
+    #[test]
+    fn elapsed_channel_open_maps_to_a_spanish_channel_error() {
+        let error = match map_channel_open_result::<(), String>(Err(timed_out())) {
+            Ok(()) => panic!("un timeout no puede abrir el canal"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, SshManagerError::ChannelOpen(_)), "variante inesperada: {error:?}");
+        let message = error.to_string();
+        assert!(message.contains("no se pudo abrir el canal SSH"), "mensaje inesperado: {message}");
+        assert!(message.contains("tiempo límite"), "mensaje inesperado: {message}");
+    }
+
+    #[test]
+    fn real_connect_error_is_kept_in_the_transport_error() {
+        let error = match map_connect_result::<ClientSession, &str>(
+            Ok(Err("host key cambiada")),
+            "srv",
+            22,
+        ) {
+            Ok(_) => panic!("un error no puede devolver una sesión"),
+            Err(error) => error,
+        };
+
+        assert!(
+            matches!(&error, SshManagerError::TransportLost(detail) if detail.contains("host key cambiada")),
+            "variante inesperada: {error:?}"
+        );
     }
 }

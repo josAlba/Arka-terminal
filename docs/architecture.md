@@ -137,8 +137,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Migraciones con `PRAGMA user_version`; una DB de versión futura se rechaza.
 - DB y sidecars `-wal`/`-shm` a `0600`; directorio `0700`.
 - Si el archivo no es una DB válida, se renombra a `<db>.corrupt-<ts>` (con sus
-  sidecars) y se crea una DB nueva; `recovered_from()` conserva la ruta del
-  backup para un aviso futuro en UI.
+  sidecars) y se crea una DB nueva; `recovered_from()` alimenta el banner de
+  arranque con la ruta del backup.
 - Upsert de hosts, `DELETE+INSERT` transaccional para el perfil único.
 - Tags y auth se serializan; timestamps RFC 3339.
 - Una sola conexión protegida por `Mutex`; suficiente para la app monousuario.
@@ -151,8 +151,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   atómica con rename. Se usa si el keyring no está disponible o falla; también
   permite leer vaults antiguos.
 - Al guardar, no se escribe en ambos si el keyring funciona.
-- Deuda: el fallback sigue sin cifrar y no hay aviso visual de que se está
-  usando; migrar a keyring es progresivo al volver a guardar cada contraseña.
+- El fallback sigue sin cifrar; al arrancar se avisa si el keyring no está
+  disponible. Migrar a keyring es progresivo al volver a guardar cada contraseña.
 
 ### Terminal local (`LocalPtyBackend`)
 

@@ -223,7 +223,21 @@ fn probe_local() -> Result<ServerMetrics, ProbeError> {
 /// exactly what ARK-301 removes from the steady state.
 async fn probe_short_connection(host: &Host, auth: &RemoteAuth) -> Result<ServerMetrics> {
     let started = Instant::now();
-    let session = ssh::connect(host.hostname(), host.port(), host.username(), auth).await?;
+    // Bound the handshake too: the manager already caps it, but the fallback
+    // path must not hang on a silent network either (ARK-010).
+    let session = tokio::time::timeout(
+        ssh::CONNECT_TIMEOUT,
+        ssh::connect(host.hostname(), host.port(), host.username(), auth),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "la conexión SSH a {}:{} superó el tiempo límite de {} s",
+            host.hostname(),
+            host.port(),
+            ssh::CONNECT_TIMEOUT.as_secs()
+        )
+    })??;
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, REMOTE_SCRIPT).await?;
 

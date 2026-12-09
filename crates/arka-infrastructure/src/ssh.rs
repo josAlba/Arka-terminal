@@ -15,6 +15,13 @@ use russh::keys::{
 /// Environment variable that selects how server host keys are verified.
 const HOST_KEY_POLICY_ENV: &str = "ARKA_SSH_HOST_KEY_POLICY";
 
+/// Upper bound for opening the TCP connection and completing authentication.
+///
+/// Shared by the multiplexed manager and the short-lived metrics fallback so
+/// both give up with the same deadline instead of waiting forever on a silent
+/// network path (ARK-010).
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How `ClientHandler` treats a server host key during the SSH handshake.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum HostKeyPolicy {

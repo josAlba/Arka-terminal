@@ -134,8 +134,8 @@ dibujan iniciales con el color de acento elegido.
 - Las contraseñas se guardan preferentemente en el **keyring del sistema**
   (Secret Service/Keychain) vía `keyring` 4. Si no está disponible, se usa
   `secrets.json` (`0600`) como fallback, **sin cifrar**. En ese caso la app
-  funciona, pero la persistencia es plaintext; el aviso explícito en UI es
-  deuda pendiente (ARK-002/ARK-009).
+  funciona y muestra un aviso de arranque; el cifrado del fallback sigue
+  pendiente (ARK-002).
 - La host key SSH se verifica contra `~/.ssh/known_hosts` con política
   `ARKA_SSH_HOST_KEY_POLICY`:
   - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;

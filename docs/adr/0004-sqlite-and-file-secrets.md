@@ -22,7 +22,8 @@ Se implementó `FallbackSecretStore` con `keyring` 4 (Secret Service/Keychain)
 como almacén preferente y `FileSecretStore` como fallback compatible. El
 arranque no toca el keyring, así que una sesión sin DBus no rompe la app; si el
 keyring falla al guardar, la contraseña cae al archivo `0600` (sin cifrar).
-Sigue pendiente el aviso visual del fallback y el cifrado del archivo.
+El aviso visual del fallback ya está implementado en el arranque; sigue
+pendiente el cifrado del archivo.
 
 ## Alternativas
 

@@ -73,6 +73,14 @@ trait KeyringBackend: Send + Sync {
     fn set(&self, service: &str, user: &str, password: &str) -> Result<(), String>;
     fn get(&self, service: &str, user: &str) -> Result<Option<String>, String>;
     fn delete(&self, service: &str, user: &str) -> Result<(), String>;
+
+    /// Health probe used once at startup.
+    ///
+    /// The default only reads a sentinel entry: any answer (including
+    /// `Ok(None)` when it does not exist) proves the backend is reachable.
+    fn probe(&self) -> Result<(), String> {
+        self.get(KEYRING_SERVICE, "__arka_healthcheck__").map(|_| ())
+    }
 }
 
 /// OS keyring backend built on the `keyring` crate (Secret Service, Keychain,
@@ -125,6 +133,10 @@ impl<B: KeyringBackend> KeyringSecretStore<B> {
     fn new(backend: B) -> Self {
         Self { backend }
     }
+
+    fn probe(&self) -> bool {
+        self.backend.probe().is_ok()
+    }
 }
 
 impl<B: KeyringBackend> SecretStore for KeyringSecretStore<B> {
@@ -152,12 +164,28 @@ impl<B: KeyringBackend> SecretStore for KeyringSecretStore<B> {
 pub struct FallbackSecretStore {
     keyring: Arc<dyn SecretStore>,
     file: FileSecretStore,
+    keyring_probe: Option<KeyringProbe>,
 }
+
+/// Optional health probe injected by [`fallback_store`]. Kept as a closure so
+/// the generic [`KeyringSecretStore`] never leaks into the public API.
+type KeyringProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl FallbackSecretStore {
     #[must_use]
     pub fn new(keyring: Arc<dyn SecretStore>, file: FileSecretStore) -> Self {
-        Self { keyring, file }
+        Self { keyring, file, keyring_probe: None }
+    }
+
+    /// Report whether the OS keyring looked reachable at startup.
+    ///
+    /// `None` means the store was built without a probe (tests or callers that
+    /// injected their own keyring), so health is unknown. The probe is called
+    /// at most once per invocation and may block on DBus; callers should run it
+    /// once during bootstrap.
+    #[must_use]
+    pub fn keyring_available(&self) -> Option<bool> {
+        self.keyring_probe.as_ref().map(|probe| probe())
     }
 }
 
@@ -189,12 +217,17 @@ impl SecretStore for FallbackSecretStore {
 
 /// Build the production store: OS keyring first, `0600` file as fallback.
 ///
-/// The keyring is never touched here, so bootstrap cannot fail because Secret
-/// Service/DBus is unavailable.
+/// Constructing the store does not touch the keyring, so bootstrap cannot fail
+/// because Secret Service/DBus is unavailable. The injected probe is only run
+/// when the caller asks for [`FallbackSecretStore::keyring_available`], which
+/// bootstrap does once to decide whether to warn about plaintext fallback.
 pub(crate) fn fallback_store(path: impl Into<PathBuf>) -> Result<FallbackSecretStore, SecretError> {
     let file = FileSecretStore::open(path)?;
-    let keyring: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new(SystemKeyring));
-    Ok(FallbackSecretStore::new(keyring, file))
+    let keyring = Arc::new(KeyringSecretStore::new(SystemKeyring));
+    let probe_source = Arc::clone(&keyring);
+    let keyring_probe: KeyringProbe = Arc::new(move || probe_source.probe());
+    let keyring: Arc<dyn SecretStore> = keyring;
+    Ok(FallbackSecretStore { keyring, file, keyring_probe: Some(keyring_probe) })
 }
 
 fn load(path: &Path) -> Result<HashMap<HostId, String>, SecretError> {
@@ -338,6 +371,54 @@ mod tests {
             Arc::new(KeyringSecretStore::new(keyring)),
             FileSecretStore::open(path).unwrap(),
         )
+    }
+
+    fn fallback_with_probe(keyring: FakeKeyring, path: &Path) -> FallbackSecretStore {
+        let store = Arc::new(KeyringSecretStore::new(keyring));
+        let probe_source = Arc::clone(&store);
+        let keyring_probe: KeyringProbe = Arc::new(move || probe_source.probe());
+        let keyring: Arc<dyn SecretStore> = store;
+        FallbackSecretStore {
+            keyring,
+            file: FileSecretStore::open(path).unwrap(),
+            keyring_probe: Some(keyring_probe),
+        }
+    }
+
+    #[test]
+    fn keyring_probe_succeeds_when_backend_is_reachable() {
+        let store = KeyringSecretStore::new(FakeKeyring::default());
+        assert!(store.probe());
+    }
+
+    #[test]
+    fn keyring_probe_fails_when_backend_is_unreachable() {
+        let store = KeyringSecretStore::new(FakeKeyring::failing(false, true, false));
+        assert!(!store.probe());
+    }
+
+    #[test]
+    fn fallback_without_probe_reports_unknown_keyring_health() {
+        let path = temp_path("fallback-health-unknown");
+        let _ = std::fs::remove_file(&path);
+        let store = fallback(FakeKeyring::default(), &path);
+
+        assert_eq!(store.keyring_available(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_with_probe_reports_keyring_health() {
+        let path = temp_path("fallback-health-known");
+        let _ = std::fs::remove_file(&path);
+
+        let healthy = fallback_with_probe(FakeKeyring::default(), &path);
+        assert_eq!(healthy.keyring_available(), Some(true));
+
+        let unhealthy = fallback_with_probe(FakeKeyring::failing(false, true, false), &path);
+        assert_eq!(unhealthy.keyring_available(), Some(false));
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

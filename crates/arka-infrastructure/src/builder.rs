@@ -58,10 +58,22 @@ pub fn recovery_warning(path: &Path) -> String {
     )
 }
 
+/// Spanish warning shown when the OS keyring is unreachable and passwords will
+/// be written to the plaintext `secrets.json` fallback.
+#[must_use]
+pub fn keyring_warning() -> String {
+    "El keyring del sistema no está disponible; las contraseñas se guardarán en secrets.json sin cifrar."
+        .to_owned()
+}
+
 /// Startup warnings derived from the store state. Empty on a normal open.
 #[must_use]
-fn startup_warnings(recovered: Option<&Path>) -> Vec<String> {
-    recovered.map(recovery_warning).into_iter().collect()
+fn startup_warnings(recovered: Option<&Path>, keyring_available: Option<bool>) -> Vec<String> {
+    let mut warnings: Vec<String> = recovered.map(recovery_warning).into_iter().collect();
+    if keyring_available == Some(false) {
+        warnings.push(keyring_warning());
+    }
+    warnings
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,10 +159,11 @@ impl TerminalBackend for TerminalRouter {
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let data_dir = ensure_data_dir()?;
     let store = Arc::new(SqliteStore::open(&database_path())?);
-    // Read the recovery marker before the store is moved into the application
-    // dependencies: the backup path is the only trace left of a corrupted file.
-    let warnings = startup_warnings(store.recovered_from());
     let secrets = Arc::new(fallback_store(secrets_path())?);
+    // A single startup probe of the keyring decides whether to warn the user
+    // that passwords will fall back to `secrets.json`. It may block briefly on
+    // DBus but never fails bootstrap.
+    let warnings = startup_warnings(store.recovered_from(), secrets.keyring_available());
 
     let auth_resolver = Arc::new(RepositoryAuthResolver::new(store.clone(), secrets.clone()));
     let ssh_manager: Arc<dyn SshConnectionManager> =
@@ -209,16 +222,40 @@ mod tests {
 
     #[test]
     fn normal_startup_produces_no_warnings() {
-        assert!(startup_warnings(None).is_empty());
+        assert!(startup_warnings(None, None).is_empty());
+        assert!(startup_warnings(None, Some(true)).is_empty());
     }
 
     #[test]
     fn recovery_startup_produces_a_single_warning() {
         let path = Path::new("/tmp/arka.db.corrupt-1700000000");
-        let warnings = startup_warnings(Some(path));
+        let warnings = startup_warnings(Some(path), None);
 
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("recuper"));
         assert!(warnings[0].contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn unavailable_keyring_produces_a_warning() {
+        let warnings = startup_warnings(None, Some(false));
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("keyring"));
+        assert!(
+            warnings[0].contains("sin cifrar"),
+            "debe advertir del texto plano: {}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn recovery_and_keyring_warnings_are_both_reported() {
+        let path = Path::new("/tmp/arka.db.corrupt-1700000000");
+        let warnings = startup_warnings(Some(path), Some(false));
+
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("recuper"));
+        assert!(warnings[1].contains("keyring"));
     }
 }

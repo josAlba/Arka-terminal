@@ -252,3 +252,51 @@ pub trait RemoteWorkspaceInspector: Send + Sync {
 pub trait SshConfigImporter: Send + Sync {
     fn load(&self, path: Option<&Path>) -> Result<Vec<ImportedHost>, SshConfigError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SshAuthKind, SshConnectionKey};
+
+    #[test]
+    fn remote_auth_debug_redacts_the_password() {
+        let password = "hunter2-super-secreto";
+        let auth = RemoteAuth::Password(password.to_string());
+
+        let debug = format!("{auth:?}");
+
+        assert!(!debug.contains(password), "Debug no debe filtrar la contraseña: {debug}");
+        assert!(debug.contains("***"), "Debug debe indicar que oculta el secreto: {debug}");
+        assert_eq!(debug, "Password(***)");
+        assert_eq!(auth.kind(), "password");
+    }
+
+    #[test]
+    fn remote_auth_debug_keeps_non_secret_variants_readable() {
+        assert_eq!(format!("{:?}", RemoteAuth::Agent), "Agent");
+
+        let debug = format!("{:?}", RemoteAuth::PrivateKey { path: PathBuf::from("~/.ssh/id") });
+        assert!(debug.contains("PrivateKey"));
+        assert!(debug.contains("id"), "la ruta es útil para diagnosticar: {debug}");
+    }
+
+    #[test]
+    fn ssh_connection_key_debug_contains_no_secret_material() {
+        let key = SshConnectionKey {
+            host_id: HostId::new(),
+            hostname: "srv.example.com".to_string(),
+            port: 2222,
+            username: "deploy".to_string(),
+            auth_kind: SshAuthKind::Password,
+        };
+
+        let debug = format!("{key:?}");
+
+        assert!(debug.contains("srv.example.com"), "Debug inesperado: {debug}");
+        assert!(debug.contains("deploy"), "Debug inesperado: {debug}");
+        assert!(debug.contains("Password"), "Debug inesperado: {debug}");
+        assert!(!debug.contains("secret"), "la clave no debe llevar secretos: {debug}");
+        assert!(!debug.contains("path"), "la clave no debe llevar rutas de clave: {debug}");
+        assert!(!debug.contains("PrivateKey"), "la clave solo guarda el tipo de auth: {debug}");
+    }
+}
