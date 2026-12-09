@@ -1,0 +1,1200 @@
+use std::{
+    path::PathBuf,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use arka_application::{
+    Application, ConnectHost, DeleteHost, GetProfile, HostView, InspectWorkspace, ListHosts,
+    OpenLocalTerminal, ProfileView,
+};
+use arka_domain::{HostId, WorkspaceContext};
+use eframe::CreationContext;
+use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
+
+use crate::{
+    forms::{AuthKind, HostDraft, ProfileDraft},
+    terminal::{format_latency, latency_color, SessionTab, TabStatus},
+    theme,
+};
+
+/// Application shell: sidebar, chat-first terminals, metrics and git context.
+pub struct ArkaApp {
+    application: Arc<Application>,
+    data_dir: PathBuf,
+    profile: Option<ProfileView>,
+    onboarding: Option<ProfileDraft>,
+    profile_editor: Option<ProfileDraft>,
+    hosts: Vec<HostView>,
+    host_search: String,
+    draft: Option<HostDraft>,
+    pending_delete: Option<HostView>,
+    tabs: Vec<SessionTab>,
+    active: Option<usize>,
+    git: GitPanel,
+    toast: Option<Toast>,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    born: Instant,
+}
+
+#[derive(Default)]
+struct GitPanel {
+    path: Option<String>,
+    context: Option<WorkspaceContext>,
+    error: Option<String>,
+    rx: Option<Receiver<Result<WorkspaceContext, String>>>,
+    pending: bool,
+}
+
+impl GitPanel {
+    fn refresh(&mut self, application: &Arc<Application>, path: String, force: bool) {
+        if self.pending {
+            return;
+        }
+        if !force
+            && self.path.as_deref() == Some(path.as_str())
+            && (self.context.is_some() || self.error.is_some())
+        {
+            return;
+        }
+        self.pending = true;
+        self.path = Some(path.clone());
+        self.error = None;
+        let application = Arc::clone(application);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                application.dispatch(InspectWorkspace { path }).map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        self.rx = Some(receiver);
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.rx.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(context)) => {
+                self.context = Some(context);
+                self.error = None;
+                self.pending = false;
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                self.context = None;
+                self.error = Some(error);
+                self.pending = false;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                self.rx = Some(receiver);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending = false;
+                self.error = Some("la detección de git terminó inesperadamente".into());
+            }
+        }
+    }
+}
+
+impl ArkaApp {
+    pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
+        theme::install(&cc.egui_ctx);
+        let application = runtime.application;
+        let profile = application.query(GetProfile).ok().flatten();
+        let hosts = application.query(ListHosts).unwrap_or_default();
+        let onboarding = profile.is_none().then(ProfileDraft::onboarding);
+        let mut app = Self {
+            application,
+            data_dir: runtime.data_dir,
+            profile,
+            onboarding,
+            profile_editor: None,
+            hosts,
+            host_search: String::new(),
+            draft: None,
+            pending_delete: None,
+            tabs: Vec::new(),
+            active: None,
+            git: GitPanel::default(),
+            toast: None,
+        };
+        if let Ok(cwd) = std::env::current_dir() {
+            app.git.refresh(&app.application, cwd.display().to_string(), true);
+        }
+        app
+    }
+
+    fn accent(&self) -> Color32 {
+        self.profile
+            .as_ref()
+            .map(|profile| theme::accent_from_hex(&profile.accent_hex))
+            .unwrap_or(theme::DEFAULT_ACCENT)
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), error: false, born: Instant::now() });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), error: true, born: Instant::now() });
+    }
+
+    fn reload_hosts(&mut self) {
+        match self.application.query(ListHosts) {
+            Ok(hosts) => self.hosts = hosts,
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    fn reload_profile(&mut self) {
+        match self.application.query(GetProfile) {
+            Ok(profile) => self.profile = profile,
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    fn open_local(&mut self) {
+        match self.application.dispatch(OpenLocalTerminal { cols: 120, rows: 32, shell: None }) {
+            Ok(opened) => {
+                let mut tab = SessionTab::new(
+                    opened.session_id,
+                    None,
+                    "Terminal local".into(),
+                    "shell local".into(),
+                    opened.events,
+                    32,
+                    120,
+                );
+                if let Ok(cwd) = std::env::current_dir() {
+                    tab.cwd = Some(cwd.clone());
+                    self.git.refresh(&self.application, cwd.display().to_string(), true);
+                }
+                self.tabs.push(tab);
+                self.active = Some(self.tabs.len() - 1);
+            }
+            Err(error) => self.error(format!("No se pudo abrir el terminal local: {error}")),
+        }
+    }
+
+    fn connect_host(&mut self, host: &HostView) {
+        let Ok(host_id) = host.id.parse::<HostId>() else {
+            self.error("Identificador de host inválido.");
+            return;
+        };
+        match self.application.dispatch(ConnectHost { host_id, cols: 120, rows: 32 }) {
+            Ok(opened) => {
+                let tab = SessionTab::new(
+                    opened.session_id,
+                    Some(host_id),
+                    host.name.clone(),
+                    host.endpoint(),
+                    opened.events,
+                    32,
+                    120,
+                );
+                self.tabs.push(tab);
+                self.active = Some(self.tabs.len() - 1);
+            }
+            Err(error) => self.error(format!("No se pudo conectar: {error}")),
+        }
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            let _ =
+                self.application.dispatch(arka_application::CloseSession { session_id: tab.id });
+        }
+        if index < self.tabs.len() {
+            self.tabs.remove(index);
+        }
+        self.active =
+            if self.tabs.is_empty() { None } else { Some(index.min(self.tabs.len() - 1)) };
+    }
+
+    fn active_cwd(&self) -> Option<String> {
+        match self.active.and_then(|index| self.tabs.get(index)) {
+            Some(tab) if tab.host_id.is_none() => tab
+                .cwd
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .or_else(|| std::env::current_dir().ok().map(|path| path.display().to_string())),
+            Some(_) => None,
+            None => std::env::current_dir().ok().map(|path| path.display().to_string()),
+        }
+    }
+
+    fn finish_onboarding(&mut self) {
+        let Some(draft) = self.onboarding.clone() else {
+            return;
+        };
+        match self.application.dispatch(draft.command()) {
+            Ok(_) => {
+                self.reload_profile();
+                self.onboarding = None;
+                self.reload_hosts();
+                self.open_local();
+                self.info("Perfil creado. ¡Bienvenido a Arka!");
+            }
+            Err(error) => {
+                if let Some(draft) = self.onboarding.as_mut() {
+                    draft.error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn render_shell(&mut self, ui: &mut Ui) {
+        egui::Panel::top("topbar").exact_size(58.0).show(ui, |ui| self.render_topbar(ui));
+        egui::Panel::bottom("statusbar").exact_size(32.0).show(ui, |ui| self.render_statusbar(ui));
+        egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(egui::Rangef::new(240.0, 430.0))
+            .show(ui, |ui| self.render_sidebar(ui));
+        egui::Panel::right("metrics-panel")
+            .resizable(true)
+            .default_size(310.0)
+            .size_range(egui::Rangef::new(260.0, 470.0))
+            .show(ui, |ui| self.render_metrics(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.render_workspace(ui));
+    }
+
+    fn render_topbar(&mut self, ui: &mut Ui) {
+        let accent = self.accent();
+        ui.horizontal_centered(|ui| {
+            ui.label(RichText::new("ARKA").size(22.0).strong().color(accent));
+            ui.label(RichText::new("terminal").small().color(theme::MUTED));
+            ui.add_space(12.0);
+            if ui.button("Abrir terminal local").clicked() {
+                self.open_local();
+            }
+            if ui.button("+ Host").clicked() {
+                self.draft = Some(HostDraft::new());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let profile = self.profile.clone();
+                if let Some(profile) = profile {
+                    if ui.small_button("Editar perfil").clicked() {
+                        self.profile_editor = Some(ProfileDraft::from_view(&profile));
+                    }
+                    ui.label(RichText::new(&profile.name).strong());
+                    theme::avatar(
+                        ui,
+                        profile.avatar_url.as_deref(),
+                        &profile.initials,
+                        accent,
+                        30.0,
+                    );
+                }
+                ui.label(RichText::new("SSH · PTY · métricas").small().color(theme::MUTED));
+            });
+        });
+    }
+
+    fn render_sidebar(&mut self, ui: &mut Ui) {
+        let accent = self.accent();
+        ui.add_space(8.0);
+
+        if let Some(profile) = self.profile.clone() {
+            Frame::new().fill(theme::CARD).corner_radius(12).inner_margin(12).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::avatar(
+                        ui,
+                        profile.avatar_url.as_deref(),
+                        &profile.initials,
+                        accent,
+                        40.0,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&profile.name).strong());
+                        ui.label(
+                            RichText::new(
+                                profile.email.clone().unwrap_or_else(|| "sin email".into()),
+                            )
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        if ui
+            .add_sized([ui.available_width(), 36.0], egui::Button::new("Abrir terminal local"))
+            .clicked()
+        {
+            self.open_local();
+        }
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("HOSTS").small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("+ Añadir").clicked() {
+                    self.draft = Some(HostDraft::new());
+                }
+            });
+        });
+
+        ui.add(
+            egui::TextEdit::singleline(&mut self.host_search)
+                .hint_text("Buscar host, IP o tag…")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+
+        let needle = self.host_search.trim().to_lowercase();
+        let filtered: Vec<HostView> = self
+            .hosts
+            .iter()
+            .filter(|host| {
+                needle.is_empty()
+                    || host.name.to_lowercase().contains(&needle)
+                    || host.hostname.to_lowercase().contains(&needle)
+                    || host.tags.iter().any(|tag| tag.to_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect();
+
+        let mut action: Option<HostAction> = None;
+        egui::ScrollArea::vertical().id_salt("host-list").auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                if filtered.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(if self.hosts.is_empty() {
+                                "Aún no tienes hosts guardados."
+                            } else {
+                                "Ningún host coincide con la búsqueda."
+                            })
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                        if self.hosts.is_empty() && ui.button("Añadir tu primer host").clicked() {
+                            action = Some(HostAction::Add);
+                        }
+                    });
+                }
+                for host in &filtered {
+                    if let Some(selected) = host_card(ui, host, accent) {
+                        action = Some(selected);
+                    }
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(RichText::new("LOCAL").small().color(theme::MUTED));
+                Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        theme::avatar(ui, None, ">_", theme::MUTED, 30.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Esta máquina").strong());
+                            ui.label(
+                                RichText::new("shell local con PTY").small().color(theme::MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Abrir").clicked() {
+                                action = Some(HostAction::Local);
+                            }
+                        });
+                    });
+                });
+            },
+        );
+
+        match action {
+            Some(HostAction::Connect(host)) => self.connect_host(&host),
+            Some(HostAction::Edit(host)) => self.draft = Some(HostDraft::from_view(&host)),
+            Some(HostAction::Delete(host)) => self.pending_delete = Some(host),
+            Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
+            Some(HostAction::Local) => self.open_local(),
+            None => {}
+        }
+    }
+
+    fn render_workspace(&mut self, ui: &mut Ui) {
+        if !self.tabs.is_empty() {
+            let mut select = self.active;
+            let mut close = None;
+            ui.horizontal_wrapped(|ui| {
+                for (index, tab) in self.tabs.iter().enumerate() {
+                    let marker = match tab.status {
+                        TabStatus::Connected => "●",
+                        TabStatus::Connecting => "◐",
+                        TabStatus::Failed => "×",
+                        TabStatus::Closed => "○",
+                    };
+                    let selected = self.active == Some(index);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            RichText::new(format!("{marker} {}", tab.title)).size(13.0),
+                        )
+                        .clicked()
+                    {
+                        select = Some(index);
+                    }
+                    if ui.small_button("×").on_hover_text("Cerrar pestaña").clicked() {
+                        close = Some(index);
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+            self.active = select;
+            ui.separator();
+            if let Some(index) = close {
+                self.close_tab(index);
+            }
+        }
+
+        let Some(index) = self.active else {
+            self.render_empty(ui);
+            return;
+        };
+        let application = Arc::clone(&self.application);
+        let profile = self.profile.clone();
+        let accent = self.accent();
+        let Some(tab) = self.tabs.get_mut(index) else {
+            self.render_empty(ui);
+            return;
+        };
+        tab.render(ui, &application, profile.as_ref(), accent);
+    }
+
+    fn render_empty(&mut self, ui: &mut Ui) {
+        let accent = self.accent();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.17).max(24.0));
+            ui.label(RichText::new("ARKA").size(36.0).strong().color(accent));
+            ui.label(
+                RichText::new("Terminal con conversación, SSH y salud del servidor.")
+                    .color(theme::MUTED),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Local o remoto. Chat para el día a día, terminal real para TUIs.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            ui.add_space(22.0);
+            if ui.add_sized([260.0, 40.0], egui::Button::new("Abrir terminal local")).clicked() {
+                self.open_local();
+            }
+            if ui.add_sized([260.0, 40.0], egui::Button::new("Añadir un host SSH")).clicked() {
+                self.draft = Some(HostDraft::new());
+            }
+            if !self.hosts.is_empty() {
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("También puedes conectar desde la lista de hosts.")
+                        .small()
+                        .color(theme::MUTED),
+                );
+            }
+        });
+    }
+
+    fn render_metrics(&mut self, ui: &mut Ui) {
+        let accent = self.accent();
+        let Some(index) = self.active else {
+            ui.add_space(12.0);
+            ui.label(RichText::new("MÉTRICAS").small().color(theme::MUTED));
+            ui.label(
+                RichText::new("Abre o selecciona una sesión para ver CPU, RAM y latencia.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.render_metrics(ui, accent);
+    }
+
+    fn render_statusbar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.label(RichText::new("datos").small().color(theme::MUTED));
+            ui.label(
+                RichText::new(self.data_dir.display().to_string()).small().color(theme::MUTED),
+            );
+            ui.separator();
+            self.render_git_chip(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(tab) = self.active.and_then(|index| self.tabs.get(index)) {
+                    ui.label(RichText::new(tab.status.label()).small().color(tab.status.color()));
+                    if let Some(metrics) = &tab.metrics.latest {
+                        ui.label(
+                            RichText::new(format!("CPU {:.0}%", metrics.cpu_percent()))
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!("RAM {:.0}%", metrics.memory_percent()))
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format_latency(metrics.latency_ms()))
+                                .small()
+                                .color(latency_color(metrics.latency_ms())),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_git_chip(&mut self, ui: &mut Ui) {
+        let remote_active = self
+            .active
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.host_id.is_some());
+
+        if remote_active {
+            ui.label(
+                RichText::new("git remoto: pendiente de shell integration")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            return;
+        }
+
+        if self.git.pending {
+            ui.add(egui::Spinner::new().size(12.0));
+        }
+
+        if let Some(context) = &self.git.context {
+            match context.git() {
+                Some(git) => {
+                    theme::chip(ui, "git", theme::MUTED);
+                    ui.label(
+                        RichText::new(format!("{} · {}", context.name(), git.summary()))
+                            .small()
+                            .color(if git.is_dirty() { theme::AMBER } else { theme::GREEN }),
+                    );
+                    if let Some(head) = git.head() {
+                        ui.label(RichText::new(head).small().color(theme::MUTED));
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("sin repositorio git").small().color(theme::MUTED));
+                }
+            }
+        } else if let Some(error) = &self.git.error {
+            ui.label(RichText::new(error).small().color(theme::RED));
+        } else {
+            ui.label(RichText::new("detectando git…").small().color(theme::MUTED));
+        }
+
+        if ui.small_button("↻").on_hover_text("Volver a detectar rama y estado").clicked() {
+            if let Some(path) = self.active_cwd() {
+                self.git.refresh(&self.application, path, true);
+            }
+        }
+    }
+
+    fn render_onboarding(&mut self, ui: &mut Ui) {
+        let mut save = false;
+        let accent;
+        {
+            let Some(draft) = self.onboarding.as_mut() else {
+                return;
+            };
+            accent = theme::accent_from_hex(&draft.accent);
+            ui.vertical_centered(|ui| {
+                ui.add_space(34.0);
+                ui.label(RichText::new("ARKA").size(34.0).strong().color(accent));
+                ui.label(
+                    RichText::new("Tu terminal SSH, con conversación y métricas.")
+                        .color(theme::MUTED),
+                );
+                ui.add_space(18.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(540.0, 460.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        Frame::new()
+                            .fill(theme::PANEL)
+                            .corner_radius(16)
+                            .inner_margin(22)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for step in 0..ProfileDraft::STEP_COUNT {
+                                        let active = draft.step == step;
+                                        ui.label(
+                                            RichText::new(format!("{}", step + 1))
+                                                .strong()
+                                                .color(if active { accent } else { theme::MUTED }),
+                                        );
+                                        if step + 1 < ProfileDraft::STEP_COUNT {
+                                            ui.label(
+                                                RichText::new("—")
+                                                    .color(if active {
+                                                        accent
+                                                    } else {
+                                                        theme::MUTED
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(draft.step_title())
+                                        .size(20.0)
+                                        .strong(),
+                                );
+                                ui.add_space(8.0);
+
+                                match draft.step {
+                                    0 => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Arka usará este nombre en el saludo y en tus mensajes.",
+                                            )
+                                            .small()
+                                            .color(theme::MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        field(ui, "Nombre", &mut draft.name, "José Alba");
+                                    }
+                                    1 => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Si pones tu email, Arka descarga tu avatar de Gravatar. Es opcional.",
+                                            )
+                                            .small()
+                                            .color(theme::MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        field(
+                                            ui,
+                                            "Email",
+                                            &mut draft.email,
+                                            "tu@email.com",
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.vertical_centered(|ui| {
+                                            theme::avatar(
+                                                ui,
+                                                draft.gravatar_url().as_deref(),
+                                                &theme::initials(&draft.name),
+                                                accent,
+                                                92.0,
+                                            );
+                                        });
+                                    }
+                                    2 => {
+                                        ui.label(
+                                            RichText::new("Se usa en acentos, burbujas y botones.")
+                                                .small()
+                                                .color(theme::MUTED),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            for hex in [
+                                                "#2dd4bf", "#60a5fa", "#f97316", "#f472b6",
+                                                "#a3e635",
+                                            ] {
+                                                let color = theme::accent_from_hex(hex);
+                                                let (rect, response) = ui.allocate_exact_size(
+                                                    Vec2::splat(34.0),
+                                                    Sense::click(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    rect.center(),
+                                                    15.0,
+                                                    color,
+                                                );
+                                                if draft.accent == hex {
+                                                    ui.painter().circle_stroke(
+                                                        rect.center(),
+                                                        17.0,
+                                                        Stroke::new(2.0, theme::TEXT),
+                                                    );
+                                                }
+                                                if response.clicked() {
+                                                    draft.accent = hex.into();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                        field(ui, "Color personalizado", &mut draft.accent, "#2dd4bf");
+                                    }
+                                    _ => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Revisa tu perfil y empieza. Podrás editarlo después.",
+                                            )
+                                            .small()
+                                            .color(theme::MUTED),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            theme::avatar(
+                                                ui,
+                                                draft.gravatar_url().as_deref(),
+                                                &theme::initials(&draft.name),
+                                                accent,
+                                                64.0,
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(&draft.name).size(18.0).strong(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        if draft.email.trim().is_empty() {
+                                                            "sin email (avatar con iniciales)"
+                                                                .to_owned()
+                                                        } else {
+                                                            draft.email.clone()
+                                                        },
+                                                    )
+                                                    .small()
+                                                    .color(theme::MUTED),
+                                                );
+                                                theme::chip(ui, &draft.accent, accent);
+                                            });
+                                        });
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Los datos se guardan en {}",
+                                                self.data_dir.display()
+                                            ))
+                                            .small()
+                                            .color(theme::MUTED),
+                                        );
+                                    }
+                                }
+
+                                if let Some(error) = &draft.error {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(error).small().color(theme::RED));
+                                }
+
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if draft.step > 0 && ui.button("Atrás").clicked() {
+                                        draft.back();
+                                    }
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if draft.step + 1 < ProfileDraft::STEP_COUNT {
+                                                if ui.button("Continuar").clicked() {
+                                                    draft.next();
+                                                }
+                                            } else if ui.button("Empezar").clicked() {
+                                                save = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    },
+                );
+            });
+        }
+
+        if save {
+            self.finish_onboarding();
+        }
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        self.render_host_editor(ctx);
+        self.render_profile_editor(ctx);
+        self.render_delete_confirm(ctx);
+    }
+
+    fn render_host_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.draft.take() else {
+            return;
+        };
+        let accent = self.accent();
+        let mut action = None;
+
+        egui::Window::new(if draft.is_editing() { "Editar host" } else { "Nuevo host SSH" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                ui.label(
+                    RichText::new("Los secretos se guardan aparte, nunca en la base de datos.")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                field(ui, "Nombre", &mut draft.name, "Producción");
+                field(ui, "Host o IP", &mut draft.hostname, "ssh.example.com");
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        field(ui, "Puerto", &mut draft.port, "22");
+                    });
+                    ui.vertical(|ui| {
+                        field(ui, "Usuario", &mut draft.username, "deploy");
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Autenticación").small().color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, "Agente SSH");
+                    ui.selectable_value(&mut draft.auth, AuthKind::Password, "Contraseña");
+                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, "Clave privada");
+                });
+                match draft.auth {
+                    AuthKind::Agent => {
+                        ui.label(
+                            RichText::new("Usa SSH_AUTH_SOCK (soporte de agente en curso).")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                    }
+                    AuthKind::Password => {
+                        field(
+                            ui,
+                            if draft.is_editing() {
+                                "Nueva contraseña (vacío = conservar)"
+                            } else {
+                                "Contraseña"
+                            },
+                            &mut draft.password,
+                            "••••••••",
+                        );
+                    }
+                    AuthKind::PrivateKey => {
+                        field(ui, "Ruta de la clave", &mut draft.key_path, "~/.ssh/id_ed25519");
+                    }
+                }
+                field(ui, "Grupo", &mut draft.group, "AWS, oficina…");
+                field(ui, "Tags (separados por coma)", &mut draft.tags, "prod, web");
+
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        action = Some(HostEditorAction::Cancel);
+                    }
+                    if draft.is_editing() && ui.button("Eliminar").clicked() {
+                        action = Some(HostEditorAction::Delete);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Guardar").color(Color32::BLACK)))
+                            .clicked()
+                        {
+                            action = Some(HostEditorAction::Save);
+                        }
+                        let _ = accent;
+                    });
+                });
+            });
+
+        match action {
+            None => self.draft = Some(draft),
+            Some(HostEditorAction::Cancel) => {}
+            Some(HostEditorAction::Delete) => {
+                self.pending_delete = self
+                    .hosts
+                    .iter()
+                    .find(|host| Some(&host.id) == draft.editing.as_ref())
+                    .cloned();
+            }
+            Some(HostEditorAction::Save) => {
+                let result = if draft.is_editing() {
+                    draft.update_command().map_err(|error| error.to_string()).and_then(|command| {
+                        self.application
+                            .dispatch(command)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    })
+                } else {
+                    draft.create_command().map_err(|error| error.to_string()).and_then(|command| {
+                        self.application
+                            .dispatch(command)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    })
+                };
+                match result {
+                    Ok(()) => {
+                        self.reload_hosts();
+                        self.info("Host guardado.");
+                    }
+                    Err(error) => {
+                        draft.error = Some(error);
+                        self.draft = Some(draft);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_profile_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.profile_editor.take() else {
+            return;
+        };
+        let accent = theme::accent_from_hex(&draft.accent);
+        let mut action = None;
+        egui::Window::new("Tu perfil")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.horizontal(|ui| {
+                    theme::avatar(
+                        ui,
+                        draft.gravatar_url().as_deref(),
+                        &theme::initials(&draft.name),
+                        accent,
+                        64.0,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&draft.name).strong().size(17.0));
+                        ui.label(
+                            RichText::new(if draft.email.trim().is_empty() {
+                                "sin email".to_owned()
+                            } else {
+                                draft.email.clone()
+                            })
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                field(ui, "Nombre", &mut draft.name, "José Alba");
+                field(ui, "Email para Gravatar", &mut draft.email, "tu@email.com");
+                field(ui, "Color de acento", &mut draft.accent, "#2dd4bf");
+                if let Some(error) = &draft.error {
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        action = Some(false);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Guardar perfil").clicked() {
+                            action = Some(true);
+                        }
+                    });
+                });
+            });
+
+        match action {
+            None => self.profile_editor = Some(draft),
+            Some(false) => {}
+            Some(true) => match self.application.dispatch(draft.command()) {
+                Ok(_) => {
+                    self.reload_profile();
+                    self.info("Perfil actualizado.");
+                }
+                Err(error) => {
+                    draft.error = Some(error.to_string());
+                    self.profile_editor = Some(draft);
+                }
+            },
+        }
+    }
+
+    fn render_delete_confirm(&mut self, ctx: &egui::Context) {
+        let Some(host) = self.pending_delete.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Eliminar host")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(format!(
+                        "¿Eliminar «{}»? También se borrará su contraseña guardada.",
+                        host.name
+                    ))
+                    .color(theme::TEXT),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Eliminar").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if confirm {
+            match host.id.parse::<HostId>() {
+                Ok(id) => {
+                    if let Err(error) = self.application.dispatch(DeleteHost { id }) {
+                        self.error(error.to_string());
+                    } else {
+                        self.info("Host eliminado.");
+                    }
+                }
+                Err(_) => self.error("Identificador de host inválido."),
+            }
+            self.pending_delete = None;
+            self.draft = None;
+            self.reload_hosts();
+        } else if close {
+            self.pending_delete = None;
+        }
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else {
+            return;
+        };
+        let color = if toast.error { theme::RED } else { theme::GREEN };
+        egui::Area::new(egui::Id::unique("arka-toast"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36))
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&toast.text).color(theme::TEXT));
+                    });
+            });
+    }
+}
+
+impl eframe::App for ArkaApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let mut cwds = Vec::new();
+        for tab in &mut self.tabs {
+            cwds.extend(tab.poll_events());
+        }
+        for tab in &mut self.tabs {
+            tab.poll_metrics(&self.application, &ctx);
+        }
+        self.git.poll(&ctx);
+
+        if !cwds.is_empty() {
+            if let Some(path) = self.active_cwd() {
+                self.git.refresh(&self.application, path, true);
+            }
+        } else if let Some(path) = self.active_cwd() {
+            self.git.refresh(&self.application, path, false);
+        }
+
+        if let Some(toast) = &self.toast {
+            if toast.born.elapsed() > Duration::from_secs(5) {
+                self.toast = None;
+            }
+        }
+
+        if self.profile.is_none() {
+            self.render_onboarding(ui);
+        } else {
+            self.render_shell(ui);
+        }
+
+        self.render_modals(&ctx);
+        self.render_toast(&ctx);
+        ctx.request_repaint_after(Duration::from_millis(450));
+    }
+}
+
+enum HostAction {
+    Connect(HostView),
+    Edit(HostView),
+    Delete(HostView),
+    Add,
+    Local,
+}
+
+enum HostEditorAction {
+    Cancel,
+    Save,
+    Delete,
+}
+
+fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction> {
+    let mut action = None;
+    let card = Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            theme::avatar(ui, None, &theme::initials(&host.name), accent, 30.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&host.name).strong());
+                ui.label(RichText::new(host.endpoint()).small().monospace().color(theme::MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Conectar").clicked() {
+                    action = Some(HostAction::Connect(host.clone()));
+                }
+            });
+        });
+        if !host.tags.is_empty() || host.group.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(group) = &host.group {
+                    theme::chip(ui, group, theme::MUTED);
+                }
+                for tag in &host.tags {
+                    theme::chip(ui, tag, accent);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(host.auth_label()).small().color(theme::MUTED));
+            if host.has_password {
+                theme::chip(ui, "secreto guardado", theme::GREEN);
+            }
+        });
+    });
+
+    if card.response.double_clicked() {
+        action = Some(HostAction::Connect(host.clone()));
+    }
+    card.response.context_menu(|ui| {
+        if ui.button("Conectar").clicked() {
+            action = Some(HostAction::Connect(host.clone()));
+        }
+        if ui.button("Editar").clicked() {
+            action = Some(HostAction::Edit(host.clone()));
+        }
+        if ui.button("Eliminar").clicked() {
+            action = Some(HostAction::Delete(host.clone()));
+        }
+    });
+    action
+}
+
+fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(RichText::new(label).small().color(theme::MUTED));
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));
+}

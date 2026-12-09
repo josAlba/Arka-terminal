@@ -1,0 +1,486 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver},
+        Arc, Mutex,
+    },
+};
+
+use arka_application::{
+    Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies, GetHost,
+    GetProfile, GetSession, HostRepository, IdGenerator, ListHosts, MetricsProbe, MetricsTarget,
+    OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth, RepositoryError, SaveProfile,
+    SecretError, SecretStore, SessionRepository, TerminalBackend, TerminalError, TerminalEvent,
+    TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
+};
+use arka_domain::{
+    AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
+    WorkspaceContext,
+};
+use chrono::{DateTime, Utc};
+
+// ---------------------------------------------------------------------------
+// Fakes (test doubles for every port)
+// ---------------------------------------------------------------------------
+
+struct MemoryHosts(Mutex<HashMap<HostId, Host>>);
+
+impl HostRepository for MemoryHosts {
+    fn save(&self, host: &Host) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().insert(host.id(), host.clone());
+        Ok(())
+    }
+
+    fn find_by_id(&self, id: HostId) -> Result<Option<Host>, RepositoryError> {
+        Ok(self.0.lock().unwrap().get(&id).cloned())
+    }
+
+    fn list(&self) -> Result<Vec<Host>, RepositoryError> {
+        let mut hosts: Vec<_> = self.0.lock().unwrap().values().cloned().collect();
+        hosts.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(hosts)
+    }
+
+    fn delete(&self, id: HostId) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+struct MemoryProfiles(Mutex<Option<Profile>>);
+
+impl ProfileRepository for MemoryProfiles {
+    fn save(&self, profile: &Profile) -> Result<(), RepositoryError> {
+        *self.0.lock().unwrap() = Some(profile.clone());
+        Ok(())
+    }
+
+    fn find(&self) -> Result<Option<Profile>, RepositoryError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+struct MemorySessions(Mutex<HashMap<SessionId, Session>>);
+
+impl SessionRepository for MemorySessions {
+    fn save(&self, session: &Session) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().insert(session.id(), session.clone());
+        Ok(())
+    }
+
+    fn find(&self, id: SessionId) -> Result<Option<Session>, RepositoryError> {
+        Ok(self.0.lock().unwrap().get(&id).cloned())
+    }
+
+    fn list(&self) -> Result<Vec<Session>, RepositoryError> {
+        Ok(self.0.lock().unwrap().values().cloned().collect())
+    }
+
+    fn remove(&self, id: SessionId) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+struct MemorySecrets(Mutex<HashMap<HostId, String>>);
+
+impl SecretStore for MemorySecrets {
+    fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError> {
+        self.0.lock().unwrap().insert(host, password.to_owned());
+        Ok(())
+    }
+
+    fn get_password(&self, host: HostId) -> Result<Option<String>, SecretError> {
+        Ok(self.0.lock().unwrap().get(&host).cloned())
+    }
+
+    fn delete_password(&self, host: HostId) -> Result<(), SecretError> {
+        self.0.lock().unwrap().remove(&host);
+        Ok(())
+    }
+}
+
+struct FixedClock(DateTime<Utc>);
+
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+struct SequentialIds(AtomicU64);
+
+impl SequentialIds {
+    fn next(&self) -> u128 {
+        u128::from(self.0.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+impl IdGenerator for SequentialIds {
+    fn host_id(&self) -> HostId {
+        HostId::from_uuid(uuid::Uuid::from_u128(self.next()))
+    }
+
+    fn session_id(&self) -> SessionId {
+        SessionId::from_uuid(uuid::Uuid::from_u128(self.next()))
+    }
+
+    fn profile_id(&self) -> ProfileId {
+        ProfileId::from_uuid(uuid::Uuid::from_u128(self.next()))
+    }
+}
+
+#[derive(Default)]
+struct FakeTerminal {
+    opened: Mutex<Vec<(SessionId, TerminalSpec)>>,
+    writes: Mutex<Vec<(SessionId, Vec<u8>)>>,
+    resizes: Mutex<Vec<(SessionId, u16, u16)>>,
+    closed: Mutex<Vec<SessionId>>,
+}
+
+impl TerminalBackend for FakeTerminal {
+    fn open(
+        &self,
+        session_id: SessionId,
+        spec: TerminalSpec,
+    ) -> Result<Receiver<TerminalEvent>, TerminalError> {
+        self.opened.lock().unwrap().push((session_id, spec));
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(TerminalEvent::Connected);
+        Ok(rx)
+    }
+
+    fn write(&self, session_id: SessionId, data: &[u8]) -> Result<(), TerminalError> {
+        self.writes.lock().unwrap().push((session_id, data.to_vec()));
+        Ok(())
+    }
+
+    fn resize(&self, session_id: SessionId, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        self.resizes.lock().unwrap().push((session_id, cols, rows));
+        Ok(())
+    }
+
+    fn close(&self, session_id: SessionId) -> Result<(), TerminalError> {
+        self.closed.lock().unwrap().push(session_id);
+        Ok(())
+    }
+}
+
+struct FakeProbe;
+
+impl MetricsProbe for FakeProbe {
+    fn probe(&self, _target: &MetricsTarget) -> Result<ServerMetrics, ProbeError> {
+        ServerMetrics::new(12.5, 1_000, 2_000, Some([0.1, 0.2, 0.3]), Some(3_600), 18.0, Utc::now())
+            .map_err(|error| ProbeError::new(error.to_string()))
+    }
+}
+
+struct FakeInspector;
+
+impl WorkspaceInspector for FakeInspector {
+    fn inspect(&self, path: &Path) -> Result<WorkspaceContext, WorkspaceError> {
+        Ok(WorkspaceContext::new(
+            path.display().to_string(),
+            Some(GitContext::new(
+                path.display().to_string(),
+                "main",
+                Some("abc1234".into()),
+                true,
+                1,
+                0,
+            )),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    app: Application,
+    hosts: Arc<MemoryHosts>,
+    profiles: Arc<MemoryProfiles>,
+    secrets: Arc<MemorySecrets>,
+    terminal: Arc<FakeTerminal>,
+}
+
+fn fixture() -> Fixture {
+    let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::new())));
+    let profiles = Arc::new(MemoryProfiles(Mutex::new(None)));
+    let sessions = Arc::new(MemorySessions(Mutex::new(HashMap::new())));
+    let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::new())));
+    let terminal = Arc::new(FakeTerminal::default());
+    let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
+    let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
+
+    let app = Application::new(Dependencies {
+        hosts: hosts.clone(),
+        profiles: profiles.clone(),
+        sessions,
+        secrets: secrets.clone(),
+        clock,
+        ids,
+        terminal: terminal.clone(),
+        metrics: Arc::new(FakeProbe),
+        inspector: Arc::new(FakeInspector),
+    });
+
+    Fixture { app, hosts, profiles, secrets, terminal }
+}
+
+fn create_host_command(hostname: &str) -> CreateHost {
+    CreateHost {
+        name: "Producción".into(),
+        hostname: hostname.into(),
+        port: Some(2222),
+        username: "deploy".into(),
+        auth: AuthMethod::Password,
+        tags: vec!["prod".into(), "web".into()],
+        group: Some("AWS".into()),
+        password: Some("s3cret".into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_host_persists_host_and_secret() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let host = fixture.hosts.find_by_id(id).unwrap().unwrap();
+    assert_eq!(host.hostname(), "prod.example.com");
+    assert_eq!(host.port(), 2222);
+    assert_eq!(host.tags().collect::<Vec<_>>(), vec!["prod", "web"]);
+    assert_eq!(fixture.secrets.get_password(id).unwrap().as_deref(), Some("s3cret"));
+
+    let view = fixture.app.query(GetHost { id }).unwrap().unwrap();
+    assert_eq!(view.id, id.to_string());
+    assert_eq!(view.auth_label(), "contraseña");
+    assert!(view.has_password);
+    assert_eq!(view.endpoint(), "deploy@prod.example.com:2222");
+}
+
+#[test]
+fn create_password_host_without_password_fails() {
+    let fixture = fixture();
+    let mut command = create_host_command("prod.example.com");
+    command.password = None;
+    let error = fixture.app.dispatch(command).unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::PasswordRequired));
+    assert!(fixture.apps_hosts_empty());
+}
+
+#[test]
+fn list_hosts_sorts_and_reports_secret_presence() {
+    let fixture = fixture();
+    let mut second = create_host_command("z.example.com");
+    second.name = "Zeta".into();
+    second.auth = AuthMethod::Agent;
+    second.password = None;
+    fixture.app.dispatch(create_host_command("a.example.com")).unwrap();
+    fixture.app.dispatch(second).unwrap();
+
+    let hosts = fixture.app.query(ListHosts).unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0].name, "Producción");
+    assert_eq!(hosts[1].name, "Zeta");
+    assert!(hosts[0].has_password);
+    assert!(!hosts[1].has_password);
+}
+
+#[test]
+fn connect_host_resolves_password_and_tracks_session() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let opened = fixture.app.dispatch(ConnectHost { host_id: id, cols: 120, rows: 40 }).unwrap();
+
+    let opened_specs = fixture.terminal.opened.lock().unwrap();
+    let (session_id, spec) = &opened_specs[0];
+    assert_eq!(*session_id, opened.session_id);
+    match spec {
+        TerminalSpec::Remote { hostname, port, username, auth, cols, rows, .. } => {
+            assert_eq!(hostname, "prod.example.com");
+            assert_eq!(*port, 2222);
+            assert_eq!(username, "deploy");
+            assert_eq!(auth, &RemoteAuth::Password("s3cret".into()));
+            assert_eq!((*cols, *rows), (120, 40));
+        }
+        other => panic!("expected remote spec, got {other:?}"),
+    }
+
+    let session = fixture.app.query(GetSession { id: opened.session_id }).unwrap().unwrap();
+    assert_eq!(session.status, "connecting");
+    assert!(!session.is_local);
+}
+
+#[test]
+fn open_local_terminal_uses_local_spec() {
+    let fixture = fixture();
+    let opened = fixture
+        .app
+        .dispatch(OpenLocalTerminal { cols: 80, rows: 24, shell: Some("/bin/sh".into()) })
+        .unwrap();
+
+    let opened_specs = fixture.terminal.opened.lock().unwrap();
+    match &opened_specs[0].1 {
+        TerminalSpec::Local { shell, cols, rows, .. } => {
+            assert_eq!(shell, "/bin/sh");
+            assert_eq!((*cols, *rows), (80, 24));
+        }
+        other => panic!("expected local spec, got {other:?}"),
+    }
+
+    let session = fixture.app.query(GetSession { id: opened.session_id }).unwrap().unwrap();
+    assert!(session.is_local);
+    assert_eq!(session.target, "Local");
+}
+
+#[test]
+fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    fixture
+        .app
+        .dispatch(UpdateHost {
+            id,
+            name: "Staging".into(),
+            hostname: "staging.example.com".into(),
+            port: 22,
+            username: "ops".into(),
+            auth: AuthMethod::Password,
+            tags: vec![],
+            group: None,
+            password: Some("new-secret".into()),
+        })
+        .unwrap();
+    assert_eq!(fixture.secrets.get_password(id).unwrap().as_deref(), Some("new-secret"));
+
+    fixture
+        .app
+        .dispatch(UpdateHost {
+            id,
+            name: "Staging".into(),
+            hostname: "staging.example.com".into(),
+            port: 22,
+            username: "ops".into(),
+            auth: AuthMethod::Agent,
+            tags: vec![],
+            group: None,
+            password: None,
+        })
+        .unwrap();
+    assert!(fixture.secrets.get_password(id).unwrap().is_none());
+
+    let view = fixture.app.query(GetHost { id }).unwrap().unwrap();
+    assert_eq!(view.name, "Staging");
+    assert_eq!(view.auth_kind, "agent");
+}
+
+#[test]
+fn delete_host_removes_host_and_secret() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    fixture.app.dispatch(DeleteHost { id }).unwrap();
+    assert!(fixture.hosts.find_by_id(id).unwrap().is_none());
+    assert!(fixture.secrets.get_password(id).unwrap().is_none());
+    assert!(fixture.app.query(GetHost { id }).unwrap().is_none());
+}
+
+#[test]
+fn write_resize_and_close_are_forwarded_to_terminal() {
+    use arka_application::{CloseSession, ResizeSession, WriteToSession};
+
+    let fixture = fixture();
+    let opened =
+        fixture.app.dispatch(OpenLocalTerminal { cols: 80, rows: 24, shell: None }).unwrap();
+
+    fixture
+        .app
+        .dispatch(WriteToSession { session_id: opened.session_id, data: b"ls\n".to_vec() })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(ResizeSession { session_id: opened.session_id, cols: 100, rows: 30 })
+        .unwrap();
+    fixture.app.dispatch(CloseSession { session_id: opened.session_id }).unwrap();
+
+    assert_eq!(fixture.terminal.writes.lock().unwrap()[0].1, b"ls\n");
+    assert_eq!(fixture.terminal.resizes.lock().unwrap()[0], (opened.session_id, 100, 30));
+    assert_eq!(fixture.terminal.closed.lock().unwrap().as_slice(), &[opened.session_id]);
+}
+
+#[test]
+fn first_run_profile_is_created_and_then_updated() {
+    let fixture = fixture();
+    assert!(fixture.app.query(GetProfile).unwrap().is_none());
+
+    let id = fixture
+        .app
+        .dispatch(SaveProfile {
+            name: "José Alba".into(),
+            email: Some("jose@example.com".into()),
+            accent_hex: Some("#2dd4bf".into()),
+        })
+        .unwrap();
+
+    let profile = fixture.app.query(GetProfile).unwrap().unwrap();
+    assert_eq!(profile.id, id.to_string());
+    assert_eq!(profile.name, "José Alba");
+    assert_eq!(profile.initials, "JA");
+    assert!(profile.is_gravatar);
+    assert!(profile.avatar_url.unwrap().contains("gravatar.com"));
+
+    fixture
+        .app
+        .dispatch(SaveProfile {
+            name: "José A.".into(),
+            email: Some("jose@example.com".into()),
+            accent_hex: Some("#f97316".into()),
+        })
+        .unwrap();
+    let updated = fixture.app.query(GetProfile).unwrap().unwrap();
+    assert_eq!(updated.name, "José A.");
+    assert_eq!(updated.accent_hex, "#f97316");
+    assert_eq!(fixture.profiles.find().unwrap().unwrap().id(), id);
+}
+
+#[test]
+fn metrics_command_probes_locally_and_remotely() {
+    let fixture = fixture();
+    let local = fixture.app.dispatch(CollectMetrics { host_id: None }).unwrap();
+    assert_eq!(local.cpu_percent(), 12.5);
+    assert_eq!(local.latency_ms(), 18.0);
+
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let remote = fixture.app.dispatch(CollectMetrics { host_id: Some(id) }).unwrap();
+    assert_eq!(remote.memory_total_bytes(), 2_000);
+}
+
+#[test]
+fn workspace_command_reports_git_context() {
+    use arka_application::InspectWorkspace;
+
+    let fixture = fixture();
+    let workspace = fixture
+        .app
+        .dispatch(InspectWorkspace { path: "/home/josalba/github/Arka-ssh".into() })
+        .unwrap();
+    assert!(workspace.is_repo());
+    assert_eq!(workspace.git().unwrap().branch(), "main");
+    assert_eq!(workspace.git().unwrap().summary(), "main* ↑1");
+}
+
+// Small convenience used by one test.
+impl Fixture {
+    fn apps_hosts_empty(&self) -> bool {
+        self.hosts.list().unwrap().is_empty()
+    }
+}

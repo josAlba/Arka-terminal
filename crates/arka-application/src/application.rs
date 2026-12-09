@@ -1,0 +1,155 @@
+use std::sync::Arc;
+
+use crate::{
+    commands::{
+        CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
+        ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
+        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
+        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, UpdateHost,
+        UpdateHostHandler, WriteToSession, WriteToSessionHandler,
+    },
+    cqrs::{Command, CommandBus, Query, QueryBus},
+    error::ApplicationError,
+    ports::{
+        Clock, HostRepository, IdGenerator, MetricsProbe, ProfileRepository, SecretStore,
+        SessionRepository, TerminalBackend, WorkspaceInspector,
+    },
+    queries::{
+        GetHost, GetHostHandler, GetProfile, GetProfileHandler, GetSession, GetSessionHandler,
+        ListHosts, ListHostsHandler, ListSessions, ListSessionsHandler,
+    },
+};
+
+/// All adapters and services the application needs. Built once in `main`.
+pub struct Dependencies {
+    pub hosts: Arc<dyn HostRepository>,
+    pub profiles: Arc<dyn ProfileRepository>,
+    pub sessions: Arc<dyn SessionRepository>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub clock: Arc<dyn Clock>,
+    pub ids: Arc<dyn IdGenerator>,
+    pub terminal: Arc<dyn TerminalBackend>,
+    pub metrics: Arc<dyn MetricsProbe>,
+    pub inspector: Arc<dyn WorkspaceInspector>,
+}
+
+/// Composition root for the CQRS buses.
+pub struct Application {
+    commands: CommandBus,
+    queries: QueryBus,
+    terminal: Arc<dyn TerminalBackend>,
+    metrics: Arc<dyn MetricsProbe>,
+    inspector: Arc<dyn WorkspaceInspector>,
+}
+
+impl Application {
+    #[must_use]
+    pub fn new(deps: Dependencies) -> Self {
+        let mut commands = CommandBus::new();
+        commands.register::<CreateHost, _>(CreateHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<UpdateHost, _>(UpdateHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+            Arc::clone(&deps.clock),
+        ));
+        commands.register::<DeleteHost, _>(DeleteHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+        ));
+        commands.register::<SaveProfile, _>(SaveProfileHandler::new(
+            Arc::clone(&deps.profiles),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<ConnectHost, _>(ConnectHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+            Arc::clone(&deps.sessions),
+            Arc::clone(&deps.terminal),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<OpenLocalTerminal, _>(OpenLocalTerminalHandler::new(
+            Arc::clone(&deps.sessions),
+            Arc::clone(&deps.terminal),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands
+            .register::<WriteToSession, _>(WriteToSessionHandler::new(Arc::clone(&deps.terminal)));
+        commands
+            .register::<ResizeSession, _>(ResizeSessionHandler::new(Arc::clone(&deps.terminal)));
+        commands.register::<CloseSession, _>(CloseSessionHandler::new(
+            Arc::clone(&deps.sessions),
+            Arc::clone(&deps.terminal),
+            Arc::clone(&deps.clock),
+        ));
+        commands.register::<CollectMetrics, _>(CollectMetricsHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+            Arc::clone(&deps.metrics),
+        ));
+        commands.register::<InspectWorkspace, _>(InspectWorkspaceHandler::new(Arc::clone(
+            &deps.inspector,
+        )));
+
+        let mut queries = QueryBus::new();
+        queries.register::<ListHosts, _>(ListHostsHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+        ));
+        queries.register::<GetHost, _>(GetHostHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.secrets),
+        ));
+        queries.register::<GetProfile, _>(GetProfileHandler::new(Arc::clone(&deps.profiles)));
+        queries.register::<ListSessions, _>(ListSessionsHandler::new(Arc::clone(&deps.sessions)));
+        queries.register::<GetSession, _>(GetSessionHandler::new(Arc::clone(&deps.sessions)));
+
+        Self {
+            commands,
+            queries,
+            terminal: deps.terminal,
+            metrics: deps.metrics,
+            inspector: deps.inspector,
+        }
+    }
+
+    pub fn dispatch<C: Command>(&self, command: C) -> Result<C::Output, ApplicationError> {
+        self.commands.dispatch(command)
+    }
+
+    pub fn query<Q: Query>(&self, query: Q) -> Result<Q::Output, ApplicationError> {
+        self.queries.dispatch(query)
+    }
+
+    #[must_use]
+    pub fn terminal(&self) -> &Arc<dyn TerminalBackend> {
+        &self.terminal
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<dyn MetricsProbe> {
+        &self.metrics
+    }
+
+    #[must_use]
+    pub fn inspector(&self) -> &Arc<dyn WorkspaceInspector> {
+        &self.inspector
+    }
+
+    #[must_use]
+    pub const fn commands(&self) -> &CommandBus {
+        &self.commands
+    }
+
+    #[must_use]
+    pub const fn queries(&self) -> &QueryBus {
+        &self.queries
+    }
+}

@@ -1,0 +1,347 @@
+use arka_application::{CreateHost, HostView, ProfileView, SaveProfile, UpdateHost};
+use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    Agent,
+    Password,
+    PrivateKey,
+}
+
+/// Editable state of the first-run onboarding modal.
+#[derive(Debug, Clone)]
+pub struct ProfileDraft {
+    pub editing: bool,
+    pub step: usize,
+    pub name: String,
+    pub email: String,
+    pub accent: String,
+    pub error: Option<String>,
+}
+
+impl ProfileDraft {
+    #[must_use]
+    pub fn onboarding() -> Self {
+        Self {
+            editing: false,
+            step: 0,
+            name: String::new(),
+            email: String::new(),
+            accent: "#2dd4bf".into(),
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_view(view: &ProfileView) -> Self {
+        Self {
+            editing: true,
+            step: 3,
+            name: view.name.clone(),
+            email: view.email.clone().unwrap_or_default(),
+            accent: view.accent_hex.clone(),
+            error: None,
+        }
+    }
+
+    pub const STEP_COUNT: usize = 4;
+
+    #[must_use]
+    pub fn step_title(&self) -> &'static str {
+        if self.editing {
+            return "Edita tu perfil";
+        }
+        match self.step {
+            0 => "¿Cómo te llamas?",
+            1 => "Tu avatar de Gravatar",
+            2 => "Elige tu color",
+            _ => "Todo listo",
+        }
+    }
+
+    #[must_use]
+    pub fn gravatar_url(&self) -> Option<String> {
+        let email = self.email.trim();
+        if !email.is_empty() && email.contains('@') {
+            Some(format!(
+                "https://www.gravatar.com/avatar/{}?d=identicon&s=200",
+                gravatar_hash(email)
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn validate_current(&mut self) -> bool {
+        self.error = None;
+        match self.step {
+            0 => {
+                if self.name.trim().is_empty() {
+                    self.error = Some("El nombre no puede estar vacío.".into());
+                    return false;
+                }
+            }
+            1 => {
+                if !self.email.trim().is_empty() && Email::parse(&self.email).is_err() {
+                    self.error = Some("Ese email no parece válido.".into());
+                    return false;
+                }
+            }
+            2 => {
+                if AccentColor::parse_hex(&self.accent).is_err() {
+                    self.error = Some("Usa un color con formato #RRGGBB.".into());
+                    return false;
+                }
+            }
+            _ => {
+                if self.name.trim().is_empty() {
+                    self.error = Some("El nombre no puede estar vacío.".into());
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn next(&mut self) {
+        if self.validate_current() && self.step + 1 < Self::STEP_COUNT {
+            self.step += 1;
+        }
+    }
+
+    pub fn back(&mut self) {
+        self.error = None;
+        if self.step > 0 {
+            self.step -= 1;
+        }
+    }
+
+    #[must_use]
+    pub fn command(&self) -> SaveProfile {
+        SaveProfile {
+            name: self.name.trim().to_owned(),
+            email: Some(self.email.trim().to_owned()).filter(|email| !email.is_empty()),
+            accent_hex: Some(self.accent.trim().to_owned()),
+        }
+    }
+}
+
+/// Editable state of the host create/edit modal.
+#[derive(Debug, Clone)]
+pub struct HostDraft {
+    pub editing: Option<String>,
+    pub name: String,
+    pub hostname: String,
+    pub port: String,
+    pub username: String,
+    pub auth: AuthKind,
+    pub key_path: String,
+    pub password: String,
+    pub tags: String,
+    pub group: String,
+    pub error: Option<String>,
+}
+
+impl Default for HostDraft {
+    fn default() -> Self {
+        Self {
+            editing: None,
+            name: String::new(),
+            hostname: String::new(),
+            port: "22".into(),
+            username: String::new(),
+            auth: AuthKind::Agent,
+            key_path: String::new(),
+            password: String::new(),
+            tags: String::new(),
+            group: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl HostDraft {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn from_view(view: &HostView) -> Self {
+        let auth = match view.auth_kind.as_str() {
+            "password" => AuthKind::Password,
+            "private_key" => AuthKind::PrivateKey,
+            _ => AuthKind::Agent,
+        };
+        Self {
+            editing: Some(view.id.clone()),
+            name: view.name.clone(),
+            hostname: view.hostname.clone(),
+            port: view.port.to_string(),
+            username: view.username.clone(),
+            auth,
+            key_path: view.key_path.clone().unwrap_or_default(),
+            password: String::new(),
+            tags: view.tags.join(", "),
+            group: view.group.clone().unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.error = None;
+        if self.name.trim().is_empty() {
+            return Err("Ponle un nombre al host.".into());
+        }
+        if self.hostname.trim().is_empty() {
+            return Err("El hostname o IP es obligatorio.".into());
+        }
+        if self.username.trim().is_empty() {
+            return Err("El usuario SSH es obligatorio.".into());
+        }
+        let port = self.port_u16()?;
+        if port == 0 {
+            return Err("El puerto debe estar entre 1 y 65535.".into());
+        }
+        if self.auth == AuthKind::PrivateKey && self.key_path.trim().is_empty() {
+            return Err("Indica la ruta de la clave privada.".into());
+        }
+        if self.auth == AuthKind::Password && !self.is_editing() && self.password.is_empty() {
+            return Err("Escribe la contraseña SSH.".into());
+        }
+        Ok(())
+    }
+
+    pub fn port_u16(&self) -> Result<u16, String> {
+        self.port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "El puerto debe ser un número entre 1 y 65535.".to_owned())
+    }
+
+    #[must_use]
+    pub fn auth_method(&self) -> AuthMethod {
+        match self.auth {
+            AuthKind::Agent => AuthMethod::Agent,
+            AuthKind::Password => AuthMethod::Password,
+            AuthKind::PrivateKey => {
+                AuthMethod::PrivateKey { path: self.key_path.trim().to_owned() }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn tag_list(&self) -> Vec<String> {
+        self.tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn create_command(&mut self) -> Result<CreateHost, String> {
+        self.validate()?;
+        Ok(CreateHost {
+            name: self.name.trim().to_owned(),
+            hostname: self.hostname.trim().to_owned(),
+            port: Some(self.port_u16()?),
+            username: self.username.trim().to_owned(),
+            auth: self.auth_method(),
+            tags: self.tag_list(),
+            group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
+            password: Some(self.password.clone()).filter(|password| !password.is_empty()),
+        })
+    }
+
+    pub fn update_command(&mut self) -> Result<UpdateHost, String> {
+        self.validate()?;
+        let id = self
+            .editing
+            .as_deref()
+            .ok_or_else(|| "Falta el identificador del host.".to_owned())?
+            .parse::<HostId>()
+            .map_err(|_| "Identificador de host inválido.".to_owned())?;
+        Ok(UpdateHost {
+            id,
+            name: self.name.trim().to_owned(),
+            hostname: self.hostname.trim().to_owned(),
+            port: self.port_u16()?,
+            username: self.username.trim().to_owned(),
+            auth: self.auth_method(),
+            tags: self.tag_list(),
+            group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
+            password: Some(self.password.clone()).filter(|password| !password.is_empty()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_draft_validates_required_name() {
+        let mut draft = ProfileDraft::onboarding();
+        assert!(!draft.validate_current());
+        assert!(draft.error.is_some());
+        draft.name = "José".into();
+        assert!(draft.validate_current());
+        draft.next();
+        assert_eq!(draft.step, 1);
+    }
+
+    #[test]
+    fn profile_draft_builds_gravatar_url() {
+        let mut draft = ProfileDraft::onboarding();
+        draft.email = "jose@example.com".into();
+        let url = draft.gravatar_url().unwrap();
+        assert!(url.contains("gravatar.com"));
+        assert!(url.contains("s=200"));
+    }
+
+    #[test]
+    fn host_draft_validates_and_builds_password_command() {
+        let mut draft = HostDraft::new();
+        draft.name = "Prod".into();
+        draft.hostname = "prod.example.com".into();
+        draft.username = "deploy".into();
+        draft.auth = AuthKind::Password;
+        draft.password = "secret".into();
+        draft.tags = "prod, web".into();
+
+        let command = draft.create_command().unwrap();
+        assert_eq!(command.port, Some(22));
+        assert_eq!(command.tags, vec!["prod", "web"]);
+        assert_eq!(command.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn host_draft_requires_existing_password_when_editing() {
+        let mut draft = HostDraft {
+            editing: Some("00000000-0000-0000-0000-000000000000".into()),
+            name: "Prod".into(),
+            hostname: "prod.example.com".into(),
+            username: "deploy".into(),
+            auth: AuthKind::Password,
+            password: String::new(),
+            ..HostDraft::new()
+        };
+        assert!(draft.update_command().is_ok());
+    }
+
+    #[test]
+    fn host_draft_rejects_bad_port() {
+        let mut draft = HostDraft::new();
+        draft.name = "Prod".into();
+        draft.hostname = "prod.example.com".into();
+        draft.username = "deploy".into();
+        draft.port = "99999".into();
+        assert!(draft.create_command().is_err());
+    }
+}

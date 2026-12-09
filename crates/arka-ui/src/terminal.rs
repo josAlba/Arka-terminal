@@ -1,0 +1,928 @@
+use std::{
+    num::NonZeroU16,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use arka_application::{
+    Application, CollectMetrics, Osc7Parser, ProfileView, ResizeSession, TerminalEvent,
+    WriteToSession,
+};
+use arka_domain::{HostId, ServerMetrics, SessionId};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Event, FontId, Key, Layout, Modifiers, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Ui, Vec2,
+};
+use vt100::{Color as VtColor, Parser};
+
+use crate::{ansi, theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabStatus {
+    Connecting,
+    Connected,
+    Closed,
+    Failed,
+}
+
+impl TabStatus {
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Connecting | Self::Connected)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "conectando",
+            Self::Connected => "conectada",
+            Self::Closed => "cerrada",
+            Self::Failed => "error",
+        }
+    }
+
+    #[must_use]
+    pub const fn color(self) -> Color32 {
+        match self {
+            Self::Connecting => theme::AMBER,
+            Self::Connected => theme::GREEN,
+            Self::Closed => theme::MUTED,
+            Self::Failed => theme::RED,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    You,
+    Terminal,
+    System,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+}
+
+impl ChatMessage {
+    fn system(text: impl Into<String>) -> Self {
+        Self { role: ChatRole::System, text: text.into() }
+    }
+
+    fn user(text: impl Into<String>) -> Self {
+        Self { role: ChatRole::You, text: text.into() }
+    }
+
+    fn terminal(text: impl Into<String>) -> Self {
+        Self { role: ChatRole::Terminal, text: text.into() }
+    }
+}
+
+#[derive(Default)]
+pub struct MetricsState {
+    pub latest: Option<ServerMetrics>,
+    pub error: Option<String>,
+    pub history: Vec<f32>,
+    pub pending: bool,
+    rx: Option<Receiver<Result<ServerMetrics, String>>>,
+    last_poll: Option<Instant>,
+}
+
+impl MetricsState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark_due(&mut self) {
+        self.last_poll = None;
+    }
+
+    fn is_due(&self) -> bool {
+        self.last_poll.is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+    }
+
+    fn record(&mut self, metrics: ServerMetrics) {
+        self.history.push(metrics.cpu_percent());
+        if self.history.len() > 60 {
+            self.history.remove(0);
+        }
+        self.latest = Some(metrics);
+        self.error = None;
+    }
+}
+
+pub struct SessionTab {
+    pub id: SessionId,
+    pub host_id: Option<HostId>,
+    pub title: String,
+    pub subtitle: String,
+    pub status: TabStatus,
+    pub parser: Parser,
+    pub chat: Vec<ChatMessage>,
+    pub input: String,
+    pub raw_mode: bool,
+    pub cwd: Option<std::path::PathBuf>,
+    pub metrics: MetricsState,
+    events: Receiver<TerminalEvent>,
+    osc7: Osc7Parser,
+    last_size: (u16, u16),
+}
+
+impl SessionTab {
+    #[must_use]
+    pub fn new(
+        id: SessionId,
+        host_id: Option<HostId>,
+        title: String,
+        subtitle: String,
+        events: Receiver<TerminalEvent>,
+        rows: u16,
+        cols: u16,
+    ) -> Self {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        Self {
+            id,
+            host_id,
+            title,
+            subtitle,
+            status: TabStatus::Connecting,
+            parser: Parser::new(
+                NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
+                NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
+                2_000,
+            ),
+            chat: vec![ChatMessage::system("Conectando…")],
+            input: String::new(),
+            raw_mode: false,
+            cwd: None,
+            metrics: MetricsState::new(),
+            events,
+            osc7: Osc7Parser::new(),
+            last_size: (rows, cols),
+        }
+    }
+
+    /// Drains terminal events. Returns cwd updates reported by shell integration.
+    pub fn poll_events(&mut self) -> Vec<String> {
+        let mut cwds = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(TerminalEvent::Connected) => {
+                    if self.status == TabStatus::Connecting {
+                        self.status = TabStatus::Connected;
+                        self.push_system("Sesión conectada.");
+                    }
+                }
+                Ok(TerminalEvent::Data(data)) => {
+                    self.parser.process(&data);
+                    self.append_output(&data);
+                    if let Some(update) = self.osc7.feed(&data) {
+                        self.cwd = Some(std::path::PathBuf::from(&update.path));
+                        cwds.push(update.path);
+                    }
+                }
+                Ok(TerminalEvent::Error(message)) => {
+                    self.status = TabStatus::Failed;
+                    self.push_system(format!("Error: {message}"));
+                }
+                Ok(TerminalEvent::Disconnected { reason }) => {
+                    self.status = TabStatus::Closed;
+                    self.push_system(
+                        reason.unwrap_or_else(|| "La sesión se ha cerrado.".to_owned()),
+                    );
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.status.is_active() {
+                        self.status = TabStatus::Closed;
+                    }
+                    break;
+                }
+            }
+        }
+        cwds
+    }
+
+    fn append_output(&mut self, bytes: &[u8]) {
+        let text = ansi::sanitize(bytes);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = self.chat.last_mut() {
+            if last.role == ChatRole::Terminal {
+                last.text.push_str(&text);
+            } else {
+                self.chat.push(ChatMessage::terminal(text));
+            }
+        } else {
+            self.chat.push(ChatMessage::terminal(text));
+        }
+        self.trim_chat();
+    }
+
+    fn trim_chat(&mut self) {
+        const MAX_CHARS: usize = 120_000;
+        let mut total: usize = self.chat.iter().map(|message| message.text.len()).sum();
+        while total > MAX_CHARS && self.chat.len() > 1 {
+            if let Some(removed) = self.chat.first() {
+                total = total.saturating_sub(removed.text.len());
+            }
+            self.chat.remove(0);
+        }
+    }
+
+    fn push_system(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if self.chat.last().is_some_and(|last| last.role == ChatRole::System && last.text == text) {
+            return;
+        }
+        self.chat.push(ChatMessage::system(text));
+    }
+
+    fn submit(&mut self, app: &Application) -> Result<(), String> {
+        let line = std::mem::take(&mut self.input);
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        self.chat.push(ChatMessage::user(line.clone()));
+        if line.trim() == "clear" {
+            self.chat.clear();
+            self.chat.push(ChatMessage::user(line.clone()));
+        }
+        app.dispatch(WriteToSession { session_id: self.id, data: format!("{line}\r").into_bytes() })
+            .map_err(|error| error.to_string())
+    }
+
+    fn send_bytes(&mut self, app: &Application, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Err(error) =
+            app.dispatch(WriteToSession { session_id: self.id, data: bytes.to_vec() })
+        {
+            self.push_system(format!("No se pudo enviar al terminal: {error}"));
+        }
+    }
+
+    pub fn poll_metrics(&mut self, app: &Arc<Application>, ctx: &egui::Context) {
+        if let Some(rx) = self.metrics.rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(metrics)) => {
+                    self.metrics.pending = false;
+                    self.metrics.record(metrics);
+                }
+                Ok(Err(error)) => {
+                    self.metrics.pending = false;
+                    self.metrics.error = Some(error);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.metrics.rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.metrics.pending = false;
+                    self.metrics.error = Some("el sondeo de métricas terminó".into());
+                }
+            }
+        }
+
+        if self.metrics.pending {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
+        if !self.status.is_active() || !self.metrics.is_due() {
+            return;
+        }
+
+        let host_id = self.host_id;
+        let app = Arc::clone(app);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                app.dispatch(CollectMetrics { host_id }).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        self.metrics.rx = Some(rx);
+        self.metrics.pending = true;
+        self.metrics.last_poll = Some(Instant::now());
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    pub fn render(
+        &mut self,
+        ui: &mut Ui,
+        app: &Arc<Application>,
+        profile: Option<&ProfileView>,
+        accent: Color32,
+    ) {
+        self.render_toolbar(ui);
+        ui.separator();
+        if self.raw_mode {
+            self.render_raw(ui, app, accent);
+        } else {
+            self.render_chat(ui, app, profile, accent);
+        }
+    }
+
+    fn render_toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").size(10.0).color(self.status.color()));
+            ui.label(RichText::new(&self.title).strong());
+            ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
+            if let Some(cwd) = &self.cwd {
+                theme::chip(ui, &cwd.display().to_string(), theme::MUTED);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(self.status.label()).small().color(self.status.color()));
+                if ui.selectable_label(self.raw_mode, "Terminal").clicked() {
+                    self.raw_mode = true;
+                }
+                if ui.selectable_label(!self.raw_mode, "Chat").clicked() {
+                    self.raw_mode = false;
+                }
+            });
+        });
+    }
+
+    fn render_chat(
+        &mut self,
+        ui: &mut Ui,
+        app: &Arc<Application>,
+        profile: Option<&ProfileView>,
+        accent: Color32,
+    ) {
+        let height = (ui.available_height() - 52.0).max(140.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("chat", self.id.to_string()))
+            .max_height(height)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                for message in &self.chat {
+                    render_message(ui, message, profile, accent);
+                }
+                ui.add_space(6.0);
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            let (url, initials) = match profile {
+                Some(profile) => (profile.avatar_url.as_deref(), profile.initials.as_str()),
+                None => (None, "Tú"),
+            };
+            theme::avatar(ui, url, initials, accent, 28.0);
+            let width = (ui.available_width() - 92.0).max(120.0);
+            let response = ui.add_sized(
+                [width, 30.0],
+                egui::TextEdit::singleline(&mut self.input)
+                    .hint_text("Escribe un comando y pulsa Enter…"),
+            );
+            let submit = ui.add_sized([76.0, 30.0], egui::Button::new("Enviar")).clicked();
+            let enter = response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if submit || enter {
+                if let Err(error) = self.submit(app) {
+                    self.push_system(format!("Error al enviar: {error}"));
+                }
+                response.request_focus();
+            }
+        });
+    }
+
+    fn render_raw(&mut self, ui: &mut Ui, app: &Arc<Application>, accent: Color32) {
+        let font = FontId::monospace(14.0);
+        let char_width = ui.ctx().fonts_mut(|fonts| fonts.glyph_width(&font, 'M')).max(1.0);
+        let row_height = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font)).max(1.0);
+        let available = ui.available_size();
+        let cols = (((available.x - 10.0) / char_width).floor() as u16).max(20);
+        let rows = (((available.y - 10.0) / row_height).floor() as u16).max(6);
+
+        if (rows, cols) != self.last_size {
+            self.parser.set_size(
+                NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
+                NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
+            );
+            let _ = app.dispatch(ResizeSession { session_id: self.id, cols, rows });
+            self.last_size = (rows, cols);
+        }
+
+        let (rect, response) = ui.allocate_exact_size(available, Sense::click());
+        if response.clicked() {
+            response.request_focus();
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(6), theme::TERM_BG);
+        let origin = rect.min + Vec2::new(4.0, 4.0);
+
+        let (cursor_row, cursor_col, cursor_visible) = {
+            let screen = self.parser.screen();
+            for row in 0..rows {
+                let y = origin.y + f32::from(row) * row_height;
+                let mut run = String::new();
+                let mut run_start = 0u16;
+                let mut run_fg = theme::TERM_FG;
+                for col in 0..cols {
+                    let Some(cell) = screen.cell(row, col) else {
+                        continue;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let mut foreground = vt_color(cell.fgcolor(), theme::TERM_FG);
+                    let mut background = vt_color(cell.bgcolor(), theme::TERM_BG);
+                    if cell.inverse() {
+                        std::mem::swap(&mut foreground, &mut background);
+                    }
+                    if background != theme::TERM_BG {
+                        let cell_rect = Rect::from_min_size(
+                            Pos2::new(origin.x + f32::from(col) * char_width, y),
+                            Vec2::new(char_width, row_height),
+                        );
+                        painter.rect_filled(cell_rect, CornerRadius::same(0), background);
+                    }
+                    if foreground != run_fg {
+                        if !run.is_empty() {
+                            painter.text(
+                                Pos2::new(origin.x + f32::from(run_start) * char_width, y),
+                                Align2::LEFT_TOP,
+                                &run,
+                                font.clone(),
+                                run_fg,
+                            );
+                        }
+                        run.clear();
+                        run_start = col;
+                        run_fg = foreground;
+                    }
+                    let contents = cell.contents();
+                    if contents.is_empty() {
+                        run.push(' ');
+                    } else {
+                        run.push_str(contents);
+                    }
+                }
+                if !run.is_empty() {
+                    painter.text(
+                        Pos2::new(origin.x + f32::from(run_start) * char_width, y),
+                        Align2::LEFT_TOP,
+                        &run,
+                        font.clone(),
+                        run_fg,
+                    );
+                }
+            }
+            let (row, col) = screen.cursor_position();
+            (row, col, !screen.hide_cursor())
+        };
+
+        if cursor_visible && response.has_focus() {
+            let cursor = Rect::from_min_size(
+                Pos2::new(
+                    origin.x + f32::from(cursor_col) * char_width,
+                    origin.y + f32::from(cursor_row) * row_height,
+                ),
+                Vec2::new(char_width, row_height),
+            );
+            painter.rect_filled(
+                cursor,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
+            );
+        }
+
+        if response.has_focus() {
+            let application_cursor = self.parser.screen().application_cursor();
+            let events = ui.input(|input| input.events.clone());
+            for event in events {
+                match event {
+                    Event::Text(text) => self.send_bytes(app, text.as_bytes()),
+                    Event::Paste(text) => self.send_bytes(app, text.as_bytes()),
+                    Event::Key { key, pressed: true, modifiers, .. } => {
+                        if let Some(bytes) = key_bytes(key, modifiers, application_cursor) {
+                            self.send_bytes(app, &bytes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn render_metrics(&mut self, ui: &mut Ui, accent: Color32) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("MÉTRICAS").small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("cada 2 s").small().color(theme::MUTED));
+            });
+        });
+        ui.label(RichText::new(&self.title).strong().size(17.0));
+        ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
+        ui.add_space(8.0);
+
+        if let Some(error) = &self.metrics.error {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    theme::RED.r(),
+                    theme::RED.g(),
+                    theme::RED.b(),
+                    28,
+                ))
+                .corner_radius(8)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(metrics) = self.metrics.latest.clone() {
+            metric_card(
+                ui,
+                "CPU",
+                &format!("{:.0}%", metrics.cpu_percent()),
+                "uso de procesador",
+                theme::load_color(metrics.cpu_percent()),
+            );
+            ui.add(
+                egui::ProgressBar::new(metrics.cpu_percent() / 100.0)
+                    .desired_width(ui.available_width())
+                    .text(format!("{:.1}%", metrics.cpu_percent())),
+            );
+            ui.add_space(6.0);
+
+            metric_card(
+                ui,
+                "RAM",
+                &format!("{} / {}", metrics.memory_used_human(), metrics.memory_total_human()),
+                &format!("{:.0}% en uso", metrics.memory_percent()),
+                theme::load_color(metrics.memory_percent()),
+            );
+            ui.add(
+                egui::ProgressBar::new(metrics.memory_percent() / 100.0)
+                    .desired_width(ui.available_width())
+                    .text(format!("{:.0}%", metrics.memory_percent())),
+            );
+            ui.add_space(6.0);
+
+            metric_card(
+                ui,
+                "LATENCIA",
+                &format_latency(metrics.latency_ms()),
+                latency_quality(metrics.latency_ms()),
+                latency_color(metrics.latency_ms()),
+            );
+            ui.add_space(6.0);
+
+            if let Some(load) = metrics.load_average() {
+                egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new("CARGA MEDIA").small().color(theme::MUTED));
+                        ui.horizontal(|ui| {
+                            for (label, value) in
+                                [("1m", load[0]), ("5m", load[1]), ("15m", load[2])]
+                            {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(label).small().color(theme::MUTED));
+                                    ui.label(
+                                        RichText::new(format!("{value:.2}")).strong().size(16.0),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                    },
+                );
+                ui.add_space(6.0);
+            }
+
+            egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+                ui,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("UPTIME").small().color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(metrics.uptime_human()).strong());
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("MUESTRA").small().color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(
+                                    metrics
+                                        .captured_at()
+                                        .with_timezone(&chrono::Local)
+                                        .format("%H:%M:%S")
+                                        .to_string(),
+                                )
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                        });
+                    });
+                },
+            );
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("CPU (últimas muestras)").small().color(theme::MUTED));
+            sparkline(ui, &self.metrics.history, accent);
+        } else if self.metrics.pending {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new("Midiendo el servidor…").color(theme::MUTED));
+            });
+        } else {
+            ui.label(
+                RichText::new("Aún no hay métricas. Abre una sesión activa.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        }
+
+        ui.add_space(8.0);
+        if ui.button("Actualizar ahora").clicked() {
+            if !self.metrics.pending {
+                self.metrics.mark_due();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn render_message(
+    ui: &mut Ui,
+    message: &ChatMessage,
+    profile: Option<&ProfileView>,
+    accent: Color32,
+) {
+    match message.role {
+        ChatRole::System => {
+            ui.add_space(2.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(&message.text).small().italics().color(theme::MUTED));
+            });
+            ui.add_space(2.0);
+        }
+        ChatRole::You => {
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let (url, initials) = match profile {
+                    Some(profile) => (profile.avatar_url.as_deref(), profile.initials.as_str()),
+                    None => (None, "Tú"),
+                };
+                theme::avatar(ui, url, initials, accent, 26.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_max_width((ui.available_width() * 0.72).max(160.0));
+                        ui.label(
+                            RichText::new(&message.text).monospace().size(13.0).color(theme::TEXT),
+                        );
+                    });
+            });
+        }
+        ChatRole::Terminal => {
+            ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+                theme::avatar(ui, None, ">_", Color32::from_rgb(43, 51, 64), 26.0);
+                egui::Frame::new()
+                    .fill(theme::CARD)
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_max_width((ui.available_width() * 0.82).max(200.0));
+                        ui.label(
+                            RichText::new(&message.text).monospace().size(13.0).color(theme::TEXT),
+                        );
+                    });
+            });
+        }
+    }
+    ui.add_space(4.0);
+}
+
+fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32) {
+    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(hint).small().color(theme::MUTED));
+            });
+        });
+        ui.label(RichText::new(value).strong().size(24.0).color(color));
+    });
+}
+
+fn sparkline(ui: &mut Ui, values: &[f32], color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), theme::TERM_BG);
+    if values.len() < 2 {
+        return;
+    }
+    let last_index = (values.len() - 1) as f32;
+    let points: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = rect.left() + rect.width() * (index as f32 / last_index);
+            let ratio = (value / 100.0).clamp(0.0, 1.0);
+            let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * ratio;
+            Pos2::new(x, y)
+        })
+        .collect();
+    painter.add(Shape::line(points, Stroke::new(1.6, color)));
+}
+
+#[must_use]
+pub fn format_latency(milliseconds: f64) -> String {
+    if milliseconds < 1_000.0 {
+        format!("{milliseconds:.0} ms")
+    } else {
+        format!("{:.2} s", milliseconds / 1_000.0)
+    }
+}
+
+#[must_use]
+pub fn latency_quality(milliseconds: f64) -> &'static str {
+    if milliseconds < 50.0 {
+        "excelente"
+    } else if milliseconds < 120.0 {
+        "buena"
+    } else if milliseconds < 250.0 {
+        "aceptable"
+    } else {
+        "alta"
+    }
+}
+
+#[must_use]
+pub fn latency_color(milliseconds: f64) -> Color32 {
+    if milliseconds < 80.0 {
+        theme::GREEN
+    } else if milliseconds < 200.0 {
+        theme::AMBER
+    } else {
+        theme::RED
+    }
+}
+
+fn vt_color(color: VtColor, default: Color32) -> Color32 {
+    match color {
+        VtColor::Default => default,
+        VtColor::Idx(index) => xterm_color(index),
+        VtColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn xterm_color(index: u8) -> Color32 {
+    const BASE: [Color32; 16] = [
+        Color32::from_rgb(0x1b, 0x1d, 0x23),
+        Color32::from_rgb(0xcc, 0x66, 0x66),
+        Color32::from_rgb(0x8f, 0xc1, 0x7a),
+        Color32::from_rgb(0xe5, 0xc0, 0x7b),
+        Color32::from_rgb(0x6c, 0x99, 0xbb),
+        Color32::from_rgb(0xb2, 0x94, 0xbb),
+        Color32::from_rgb(0x66, 0xbb, 0xb0),
+        Color32::from_rgb(0xbf, 0xbf, 0xbf),
+        Color32::from_rgb(0x50, 0x55, 0x60),
+        Color32::from_rgb(0xf2, 0x7f, 0x7f),
+        Color32::from_rgb(0xa8, 0xe6, 0x8f),
+        Color32::from_rgb(0xff, 0xd4, 0x8f),
+        Color32::from_rgb(0x8f, 0xbf, 0xff),
+        Color32::from_rgb(0xd4, 0xad, 0xe6),
+        Color32::from_rgb(0x8f, 0xe6, 0xdc),
+        Color32::from_rgb(0xff, 0xff, 0xff),
+    ];
+    if let Some(color) = BASE.get(index as usize) {
+        return *color;
+    }
+    if index < 232 {
+        let value = index - 16;
+        let r = value / 36;
+        let g = (value % 36) / 6;
+        let b = value % 6;
+        let channel = |level: u8| {
+            if level == 0 {
+                0
+            } else {
+                55 + level * 40
+            }
+        };
+        return Color32::from_rgb(channel(r), channel(g), channel(b));
+    }
+    let gray = 8 + (index - 232) * 10;
+    Color32::from_gray(gray)
+}
+
+fn key_bytes(key: Key, modifiers: Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+    if modifiers.ctrl && !modifiers.alt {
+        if let Some(letter) = letter_byte(key) {
+            return Some(vec![letter & 0x1f]);
+        }
+        if key == Key::Space {
+            return Some(vec![0]);
+        }
+    }
+
+    let bytes: &[u8] = match key {
+        Key::Enter => {
+            return Some(if modifiers.shift { b"\n".to_vec() } else { b"\r".to_vec() });
+        }
+        Key::Backspace => return Some(vec![0x7f]),
+        Key::Tab => {
+            return Some(if modifiers.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() });
+        }
+        Key::Escape => return Some(vec![0x1b]),
+        Key::ArrowUp if application_cursor => b"\x1bOA",
+        Key::ArrowDown if application_cursor => b"\x1bOB",
+        Key::ArrowRight if application_cursor => b"\x1bOC",
+        Key::ArrowLeft if application_cursor => b"\x1bOD",
+        Key::ArrowUp => b"\x1b[A",
+        Key::ArrowDown => b"\x1b[B",
+        Key::ArrowRight => b"\x1b[C",
+        Key::ArrowLeft => b"\x1b[D",
+        Key::Home => b"\x1b[H",
+        Key::End => b"\x1b[F",
+        Key::Delete => b"\x1b[3~",
+        Key::PageUp => b"\x1b[5~",
+        Key::PageDown => b"\x1b[6~",
+        _ => return None,
+    };
+    Some(bytes.to_vec())
+}
+
+fn letter_byte(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::A => b'a',
+        Key::B => b'b',
+        Key::C => b'c',
+        Key::D => b'd',
+        Key::E => b'e',
+        Key::F => b'f',
+        Key::G => b'g',
+        Key::H => b'h',
+        Key::I => b'i',
+        Key::J => b'j',
+        Key::K => b'k',
+        Key::L => b'l',
+        Key::M => b'm',
+        Key::N => b'n',
+        Key::O => b'o',
+        Key::P => b'p',
+        Key::Q => b'q',
+        Key::R => b'r',
+        Key::S => b's',
+        Key::T => b't',
+        Key::U => b'u',
+        Key::V => b'v',
+        Key::W => b'w',
+        Key::X => b'x',
+        Key::Y => b'y',
+        Key::Z => b'z',
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_c_sends_etx() {
+        let modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert_eq!(key_bytes(Key::C, modifiers, false), Some(vec![0x03]));
+    }
+
+    #[test]
+    fn arrows_follow_cursor_mode() {
+        assert_eq!(key_bytes(Key::ArrowUp, Modifiers::default(), false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_bytes(Key::ArrowUp, Modifiers::default(), true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[test]
+    fn enter_and_backspace_are_terminal_codes() {
+        assert_eq!(key_bytes(Key::Enter, Modifiers::default(), false), Some(b"\r".to_vec()));
+        assert_eq!(key_bytes(Key::Backspace, Modifiers::default(), false), Some(vec![0x7f]));
+    }
+
+    #[test]
+    fn formats_latency_and_quality() {
+        assert_eq!(format_latency(42.4), "42 ms");
+        assert_eq!(format_latency(1_250.0), "1.25 s");
+        assert_eq!(latency_quality(30.0), "excelente");
+        assert_eq!(latency_quality(300.0), "alta");
+    }
+
+    #[test]
+    fn xterm_palette_maps_basic_colors() {
+        assert_eq!(xterm_color(1), Color32::from_rgb(0xcc, 0x66, 0x66));
+        assert_eq!(xterm_color(232), Color32::from_gray(8));
+    }
+}

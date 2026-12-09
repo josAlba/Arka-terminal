@@ -1,0 +1,21 @@
+[package]
+name = "arka-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native egui desktop UI for Arka"
+
+[[bin]]
+name = "arka"
+path = "src/main.rs"
+
+[dependencies]
+arka-domain.workspace = true
+arka-application.workspace = true
+arka-infrastructure.workspace = true
+eframe = "0.38"
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["http", "image"] }
+vt100 = "0.18"
+chrono.workspace = true

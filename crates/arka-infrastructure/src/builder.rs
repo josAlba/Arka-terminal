@@ -1,0 +1,150 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{mpsc::Receiver, Arc, Mutex},
+};
+
+use arka_application::{
+    Application, Dependencies, MetricsProbe, ProbeError, RepositoryError, SecretError,
+    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, WorkspaceInspector,
+};
+use arka_domain::SessionId;
+use thiserror::Error;
+
+use crate::{
+    clock::{SystemClock, UuidIds},
+    local_terminal::LocalPtyBackend,
+    metrics::SystemMetricsProbe,
+    paths::{database_path, ensure_data_dir, secrets_path},
+    secrets::FileSecretStore,
+    sqlite::SqliteStore,
+    ssh_terminal::SshTerminalBackend,
+    workspace::GitCliInspector,
+};
+
+#[derive(Debug, Error)]
+pub enum BootstrapError {
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+    #[error(transparent)]
+    Probe(#[from] ProbeError),
+    #[error(transparent)]
+    Terminal(#[from] TerminalError),
+    #[error("error de E/S al preparar el directorio de datos: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Fully wired application plus the data directory it uses.
+pub struct ArkaRuntime {
+    pub application: Arc<Application>,
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BackendRoute {
+    Local,
+    Ssh,
+}
+
+/// Routes each session to the local PTY or the SSH runtime.
+struct TerminalRouter {
+    local: Arc<LocalPtyBackend>,
+    ssh: Arc<SshTerminalBackend>,
+    routes: Mutex<HashMap<SessionId, BackendRoute>>,
+}
+
+impl TerminalRouter {
+    fn new(local: Arc<LocalPtyBackend>, ssh: Arc<SshTerminalBackend>) -> Self {
+        Self { local, ssh, routes: Mutex::new(HashMap::new()) }
+    }
+
+    fn route(&self, session_id: SessionId) -> Result<BackendRoute, TerminalError> {
+        self.routes
+            .lock()
+            .map_err(|_| TerminalError::new("router de terminales bloqueado"))?
+            .get(&session_id)
+            .copied()
+            .ok_or_else(|| TerminalError::not_found(session_id))
+    }
+
+    fn forget(&self, session_id: SessionId) {
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.remove(&session_id);
+        }
+    }
+}
+
+impl TerminalBackend for TerminalRouter {
+    fn open(
+        &self,
+        session_id: SessionId,
+        spec: TerminalSpec,
+    ) -> Result<Receiver<TerminalEvent>, TerminalError> {
+        let route = match &spec {
+            TerminalSpec::Local { .. } => BackendRoute::Local,
+            TerminalSpec::Remote { .. } => BackendRoute::Ssh,
+        };
+        let events = match route {
+            BackendRoute::Local => self.local.open(session_id, spec)?,
+            BackendRoute::Ssh => self.ssh.open(session_id, spec)?,
+        };
+        self.routes
+            .lock()
+            .map_err(|_| TerminalError::new("router de terminales bloqueado"))?
+            .insert(session_id, route);
+        Ok(events)
+    }
+
+    fn write(&self, session_id: SessionId, data: &[u8]) -> Result<(), TerminalError> {
+        match self.route(session_id)? {
+            BackendRoute::Local => self.local.write(session_id, data),
+            BackendRoute::Ssh => self.ssh.write(session_id, data),
+        }
+    }
+
+    fn resize(&self, session_id: SessionId, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        match self.route(session_id)? {
+            BackendRoute::Local => self.local.resize(session_id, cols, rows),
+            BackendRoute::Ssh => self.ssh.resize(session_id, cols, rows),
+        }
+    }
+
+    fn close(&self, session_id: SessionId) -> Result<(), TerminalError> {
+        let result = match self.route(session_id)? {
+            BackendRoute::Local => self.local.close(session_id),
+            BackendRoute::Ssh => self.ssh.close(session_id),
+        };
+        self.forget(session_id);
+        result
+    }
+}
+
+/// Composition root: opens storage, builds adapters and the CQRS application.
+pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
+    let data_dir = ensure_data_dir()?;
+    let store = Arc::new(SqliteStore::open(&database_path())?);
+    let secrets = Arc::new(FileSecretStore::open(secrets_path())?);
+
+    let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
+        Arc::new(LocalPtyBackend::new()),
+        Arc::new(SshTerminalBackend::new()?),
+    ));
+    let metrics: Arc<dyn MetricsProbe> = Arc::new(SystemMetricsProbe::new()?);
+    let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);
+
+    let application = Application::new(Dependencies {
+        hosts: store.clone(),
+        profiles: store.clone(),
+        sessions: store,
+        secrets,
+        clock: Arc::new(SystemClock),
+        ids: Arc::new(UuidIds),
+        terminal,
+        metrics,
+        inspector,
+    });
+
+    Ok(ArkaRuntime { application: Arc::new(application), data_dir })
+}

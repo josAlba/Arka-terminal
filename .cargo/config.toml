@@ -1,0 +1,5 @@
+[alias]
+xt = "test --workspace"
+xci = "clippy --workspace --all-targets -- -D warnings"
+xf = "fmt --all"
+xr = "run -p arka-ui"

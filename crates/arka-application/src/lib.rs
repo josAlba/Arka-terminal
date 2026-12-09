@@ -1,0 +1,27 @@
+//! Arka application layer.
+//!
+//! Implements a CQRS split: commands mutate state and return a result, queries
+//! read state and never mutate it. Ports are defined as traits so the
+//! infrastructure layer (SSH, SQLite, PTY, egui) can be replaced in tests.
+
+pub mod application;
+pub mod commands;
+pub mod cqrs;
+pub mod error;
+pub mod osc7;
+pub mod ports;
+pub mod queries;
+pub mod views;
+
+pub use application::{Application, Dependencies};
+pub use commands::*;
+pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
+pub use error::ApplicationError;
+pub use osc7::{CwdUpdate, Osc7Parser};
+pub use ports::{
+    Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProbeError, ProfileRepository,
+    RemoteAuth, RepositoryError, SecretError, SecretStore, SessionRepository, TerminalBackend,
+    TerminalError, TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
+};
+pub use queries::*;
+pub use views::{HostView, ProfileView, SessionView};

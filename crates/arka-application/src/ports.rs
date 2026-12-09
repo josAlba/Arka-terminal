@@ -1,0 +1,204 @@
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+};
+
+use arka_domain::{
+    Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId, WorkspaceContext,
+};
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+/// Persistence failure. Adapters map their native errors into this type.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error de persistencia: {0}")]
+pub struct RepositoryError(pub String);
+
+impl RepositoryError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Failure while reading or writing a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error del almacén de secretos: {0}")]
+pub struct SecretError(pub String);
+
+impl SecretError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error de terminal: {0}")]
+pub struct TerminalError(pub String);
+
+impl TerminalError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    #[must_use]
+    pub fn not_found(session: SessionId) -> Self {
+        Self(format!("no existe la sesión {session}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error de métricas: {0}")]
+pub struct ProbeError(pub String);
+
+impl ProbeError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error al inspeccionar el workspace: {0}")]
+pub struct WorkspaceError(pub String);
+
+impl WorkspaceError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Time source, injected to keep handlers deterministic in tests.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Identity generator, injected so tests can be deterministic.
+pub trait IdGenerator: Send + Sync {
+    fn host_id(&self) -> HostId;
+    fn session_id(&self) -> SessionId;
+    fn profile_id(&self) -> ProfileId;
+}
+
+/// Persistence port for the host aggregate.
+pub trait HostRepository: Send + Sync {
+    fn save(&self, host: &Host) -> Result<(), RepositoryError>;
+    fn find_by_id(&self, id: HostId) -> Result<Option<Host>, RepositoryError>;
+    fn list(&self) -> Result<Vec<Host>, RepositoryError>;
+    fn delete(&self, id: HostId) -> Result<(), RepositoryError>;
+}
+
+/// Persistence port for the single local profile.
+pub trait ProfileRepository: Send + Sync {
+    fn save(&self, profile: &Profile) -> Result<(), RepositoryError>;
+    fn find(&self) -> Result<Option<Profile>, RepositoryError>;
+}
+
+/// Persistence port for live terminal sessions.
+pub trait SessionRepository: Send + Sync {
+    fn save(&self, session: &Session) -> Result<(), RepositoryError>;
+    fn find(&self, id: SessionId) -> Result<Option<Session>, RepositoryError>;
+    fn list(&self) -> Result<Vec<Session>, RepositoryError>;
+    fn remove(&self, id: SessionId) -> Result<(), RepositoryError>;
+}
+
+/// Secret storage port (passwords, passphrases).
+pub trait SecretStore: Send + Sync {
+    fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError>;
+    fn get_password(&self, host: HostId) -> Result<Option<String>, SecretError>;
+    fn delete_password(&self, host: HostId) -> Result<(), SecretError>;
+}
+
+/// Authentication material resolved for a remote session.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RemoteAuth {
+    Password(String),
+    PrivateKey { path: PathBuf },
+    Agent,
+}
+
+impl fmt::Debug for RemoteAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(***)"),
+            Self::PrivateKey { path } => f.debug_tuple("PrivateKey").field(path).finish(),
+            Self::Agent => f.write_str("Agent"),
+        }
+    }
+}
+
+impl RemoteAuth {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Password(_) => "password",
+            Self::PrivateKey { .. } => "private_key",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Everything a terminal backend needs to start a shell.
+// Local and remote variants intentionally carry connection data inline; this is
+// constructed once per session, not in a hot path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSpec {
+    Local {
+        shell: String,
+        cwd: Option<PathBuf>,
+        cols: u16,
+        rows: u16,
+    },
+    Remote {
+        host_id: HostId,
+        hostname: String,
+        port: u16,
+        username: String,
+        auth: RemoteAuth,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+/// Events streamed from a terminal backend to the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalEvent {
+    Connected,
+    Data(Vec<u8>),
+    Disconnected { reason: Option<String> },
+    Error(String),
+}
+
+/// Port implemented by the local PTY and the SSH adapters.
+pub trait TerminalBackend: Send + Sync {
+    fn open(
+        &self,
+        session_id: SessionId,
+        spec: TerminalSpec,
+    ) -> Result<Receiver<TerminalEvent>, TerminalError>;
+    fn write(&self, session_id: SessionId, data: &[u8]) -> Result<(), TerminalError>;
+    fn resize(&self, session_id: SessionId, cols: u16, rows: u16) -> Result<(), TerminalError>;
+    fn close(&self, session_id: SessionId) -> Result<(), TerminalError>;
+}
+
+/// What to probe.
+#[derive(Debug, Clone)]
+pub enum MetricsTarget {
+    Local,
+    Remote { host: Box<Host>, password: Option<String> },
+}
+
+/// Port implemented by local (`sysinfo`) and remote (`/proc` over SSH) probes.
+pub trait MetricsProbe: Send + Sync {
+    fn probe(&self, target: &MetricsTarget) -> Result<ServerMetrics, ProbeError>;
+}
+
+/// Git / workspace detection port.
+pub trait WorkspaceInspector: Send + Sync {
+    fn inspect(&self, path: &Path) -> Result<WorkspaceContext, WorkspaceError>;
+}

@@ -1,0 +1,131 @@
+# Arka Terminal
+
+Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
+
+- **Terminal local** con PTY real (como iTerm2 / Terminal.app).
+- **Cliente SSH** con gestor de hosts al estilo Termius.
+- **Vista de chat** para el día a día: tus comandos aparecen como «Tú» y la
+  salida como «Terminal», con un toggle a la **terminal real** para `vim`,
+  `htop`, `tmux` y cualquier TUI.
+- **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
+- **Contexto git**: detecta si el directorio está dentro de un repositorio y
+  muestra rama, estado sucio y commits adelante/atrás.
+- **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
+
+> Estado: scaffold funcional. La app compila y los tests pasan, pero varias
+> piezas de seguridad y producto están en el backlog local (`ISSUES.local.md`).
+
+## Arranque rápido
+
+```bash
+cargo run -p arka-ui
+```
+
+La primera vez se abre el asistente de perfil (nombre → email/Gravatar → color →
+resumen). Los datos viven en:
+
+- Linux: `~/.local/share/arka/`
+- Base de datos: `arka.db` (SQLite)
+- Secretos: `secrets.json` con permisos `0600`
+- Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`
+
+## Comandos
+
+```bash
+cargo test --workspace          # dominio + aplicación + infra + UI
+cargo fmt --all                 # formato
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p arka-ui            # app de escritorio
+```
+
+Alias:
+
+```bash
+cargo xt   # test --workspace
+cargo xci  # clippy estricto
+```
+
+## Arquitectura
+
+Workspace con cuatro crates y una regla de dependencias estricta:
+
+```
+arka-ui ─────────────► arka-infrastructure ─────► arka-application ─────► arka-domain
+   │                          │                          │
+   └──────────────► arka-application ◄───────────────────┘
+```
+
+| Crate | Responsabilidad |
+| --- | --- |
+| `arka-domain` | Agregados, value objects e invariantes. Cero I/O. `Host`, `Session`, `ServerMetrics`, `Profile`, `GitContext`. |
+| `arka-application` | CQRS: comandos, queries, buses, puertos (traits) y casos de uso. Tests con dobles en memoria. |
+| `arka-infrastructure` | Adaptadores: SQLite, PTY local (`portable-pty`), SSH (`russh`), métricas (`sysinfo` + `/proc` por SSH), secretos, git CLI. |
+| `arka-ui` | App nativa `egui`/`eframe`: onboarding, hosts, pestañas, chat/terminal, panel de métricas y barra git. |
+
+Detalle completo en [`docs/architecture.md`](docs/architecture.md).
+
+### Flujo CQRS
+
+```
+UI ──dispatch(CreateHost)──► CommandBus ──► CreateHostHandler ──► HostRepository (SQLite)
+                                              └───────────────► SecretStore (0600)
+
+UI ──query(ListHosts)─────► QueryBus ────► ListHostsHandler ───► HostView (read model)
+```
+
+- **Comandos**: mutan estado y devuelven un resultado (`HostId`, `TerminalOpened`…).
+- **Queries**: solo leen y devuelven *views* serializables para la UI.
+- Los handlers dependen de **puertos**, nunca de implementaciones concretas (SOLID/ISP).
+- La UI no habla con SQLite, SSH ni PTY: solo con `Application`.
+
+## Terminal local y SSH
+
+- **Local**: `portable-pty` abre un PTY real, lanza `$SHELL` y conserva resize,
+  colores y aplicaciones interactivas.
+- **SSH**: `russh` (Rust puro) abre un canal con PTY y shell. Password y clave
+  privada OpenSSH soportadas. Agente SSH y verificación estricta de host key
+  están en el backlog.
+- **Chat**: la app conserva además un `vt100::Parser` para la vista real. En
+  modo chat se limpian secuencias ANSI y se agrupa la salida por comando.
+
+## Métricas
+
+- **Local**: `sysinfo` (CPU global, RAM usada/total, load average, uptime).
+- **Remoto**: un script POSIX sobre un canal `exec` de SSH lee `/proc/stat`,
+  `/proc/meminfo`, `/proc/loadavg` y `/proc/uptime`; la latencia es el tiempo
+  total del sondeo. La UI refresca cada 2 s y dibuja una sparkline de CPU.
+
+## Git
+
+`GitCliInspector` ejecuta `git -C <cwd>` para obtener raíz, rama, HEAD corto,
+estado sucio y `ahead/behind`. También se escucha **OSC 7** para actualizar el
+cwd cuando el shell lo reporta. La detección remota está pendiente (issue).
+
+## Perfil y Gravatar
+
+El perfil se guarda en SQLite. Con email se calcula el hash MD5 canónico y se
+usa `https://www.gravatar.com/avatar/<hash>?d=identicon&s=200`; sin email se
+dibujan iniciales con el color de acento elegido.
+
+## Seguridad (importante)
+
+- Las contraseñas se guardan en `secrets.json` (`0600`), **no cifradas**. Migrar
+  al keyring del sistema es prioridad alta del backlog.
+- La verificación de host key de SSH está **permisiva** en este scaffold. No lo
+  uses contra servidores no confiables hasta implementar `known_hosts`.
+- No se registran secretos en logs.
+
+## Documentación y SDD
+
+- [`docs/architecture.md`](docs/architecture.md)
+- [`docs/ux.md`](docs/ux.md) — inspiración iTerm2/Termius y decisiones de chat.
+- [`docs/testing.md`](docs/testing.md) — TDD y test doubles.
+- [`docs/adr/`](docs/adr/) — decisiones de arquitectura.
+- [`specs/`](specs/) — especificaciones por feature (`spec.md`, `design.md`, `tasks.md`).
+- [`AGENTS.md`](AGENTS.md) — reglas para agentes de IA.
+- `.opencode/agents/` y `.opencode/commands/` — agentes y comandos `/spec`,
+  `/plan`, `/tasks`, `/tdd`.
+
+## Licencia
+
+MIT. Ver [`LICENSE`](LICENSE).

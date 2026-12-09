@@ -1,0 +1,590 @@
+use std::{
+    path::PathBuf,
+    sync::{mpsc::Receiver, Arc},
+};
+
+use arka_domain::{
+    AuthMethod, Host, HostId, HostUpdate, NewHost, ServerMetrics, Session, SessionError, SessionId,
+    SessionTarget, WorkspaceContext,
+};
+
+use crate::{
+    error::ApplicationError,
+    ports::{
+        Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
+        RemoteAuth, SecretStore, SessionRepository, TerminalBackend, TerminalEvent, TerminalSpec,
+        WorkspaceInspector,
+    },
+    views::HostView,
+};
+
+use super::cqrs::{Command, CommandHandler};
+
+// ---------------------------------------------------------------------------
+// Hosts
+// ---------------------------------------------------------------------------
+
+/// Saves a new SSH endpoint.
+#[derive(Debug, Clone)]
+pub struct CreateHost {
+    pub name: String,
+    pub hostname: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub auth: AuthMethod,
+    pub tags: Vec<String>,
+    pub group: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Command for CreateHost {
+    type Output = HostId;
+}
+
+pub struct CreateHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl CreateHostHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        secrets: Arc<dyn SecretStore>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { hosts, secrets, clock, ids }
+    }
+}
+
+impl CommandHandler<CreateHost> for CreateHostHandler {
+    fn handle(&self, command: CreateHost) -> Result<HostId, ApplicationError> {
+        if command.auth.requires_password()
+            && command.password.as_deref().is_none_or(|password| password.is_empty())
+        {
+            return Err(ApplicationError::PasswordRequired);
+        }
+
+        let id = self.ids.host_id();
+        let host = Host::create(
+            id,
+            NewHost {
+                name: command.name,
+                hostname: command.hostname,
+                port: command.port,
+                username: command.username,
+                auth: command.auth,
+                tags: command.tags,
+                group: command.group,
+            },
+            self.clock.now(),
+        )?;
+        self.hosts.save(&host)?;
+
+        if let Some(password) = command.password {
+            if !password.is_empty() {
+                self.secrets.set_password(id, &password)?;
+            }
+        }
+        Ok(id)
+    }
+}
+
+/// Updates an existing endpoint.
+#[derive(Debug, Clone)]
+pub struct UpdateHost {
+    pub id: HostId,
+    pub name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
+    pub tags: Vec<String>,
+    pub group: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Command for UpdateHost {
+    type Output = ();
+}
+
+pub struct UpdateHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<dyn Clock>,
+}
+
+impl UpdateHostHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        secrets: Arc<dyn SecretStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { hosts, secrets, clock }
+    }
+}
+
+impl CommandHandler<UpdateHost> for UpdateHostHandler {
+    fn handle(&self, command: UpdateHost) -> Result<(), ApplicationError> {
+        let mut host =
+            self.hosts.find_by_id(command.id)?.ok_or(ApplicationError::HostNotFound(command.id))?;
+
+        if command.auth.requires_password() {
+            let has_existing = self.secrets.get_password(command.id)?.is_some();
+            match command.password.as_deref() {
+                Some(password) if !password.is_empty() => {
+                    self.secrets.set_password(command.id, password)?;
+                }
+                _ if !has_existing => return Err(ApplicationError::PasswordRequired),
+                _ => {}
+            }
+        } else {
+            self.secrets.delete_password(command.id)?;
+        }
+
+        host.apply_update(
+            HostUpdate {
+                name: command.name,
+                hostname: command.hostname,
+                port: command.port,
+                username: command.username,
+                auth: command.auth,
+                tags: command.tags,
+                group: command.group,
+            },
+            self.clock.now(),
+        )?;
+        self.hosts.save(&host)?;
+        Ok(())
+    }
+}
+
+/// Deletes a host and its stored secret.
+#[derive(Debug, Clone)]
+pub struct DeleteHost {
+    pub id: HostId,
+}
+
+impl Command for DeleteHost {
+    type Output = ();
+}
+
+pub struct DeleteHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl DeleteHostHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, secrets: Arc<dyn SecretStore>) -> Self {
+        Self { hosts, secrets }
+    }
+}
+
+impl CommandHandler<DeleteHost> for DeleteHostHandler {
+    fn handle(&self, command: DeleteHost) -> Result<(), ApplicationError> {
+        self.hosts.delete(command.id)?;
+        self.secrets.delete_password(command.id)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profile (onboarding)
+// ---------------------------------------------------------------------------
+
+/// Creates or updates the single local profile.
+#[derive(Debug, Clone)]
+pub struct SaveProfile {
+    pub name: String,
+    pub email: Option<String>,
+    pub accent_hex: Option<String>,
+}
+
+impl Command for SaveProfile {
+    type Output = arka_domain::ProfileId;
+}
+
+pub struct SaveProfileHandler {
+    profiles: Arc<dyn ProfileRepository>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl SaveProfileHandler {
+    pub fn new(
+        profiles: Arc<dyn ProfileRepository>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { profiles, clock, ids }
+    }
+}
+
+impl CommandHandler<SaveProfile> for SaveProfileHandler {
+    fn handle(&self, command: SaveProfile) -> Result<arka_domain::ProfileId, ApplicationError> {
+        let now = self.clock.now();
+        let profile = match self.profiles.find()? {
+            Some(mut profile) => {
+                profile.update(command.name, command.email, command.accent_hex, now)?;
+                profile
+            }
+            None => arka_domain::Profile::new(
+                self.ids.profile_id(),
+                command.name,
+                command.email,
+                command.accent_hex,
+                now,
+            )?,
+        };
+        self.profiles.save(&profile)?;
+        Ok(profile.id())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal sessions
+// ---------------------------------------------------------------------------
+
+/// A freshly opened terminal.
+pub struct TerminalOpened {
+    pub session_id: SessionId,
+    pub events: Receiver<TerminalEvent>,
+}
+
+impl std::fmt::Debug for TerminalOpened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalOpened")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens an SSH shell for a saved host.
+#[derive(Debug, Clone)]
+pub struct ConnectHost {
+    pub host_id: HostId,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Command for ConnectHost {
+    type Output = TerminalOpened;
+}
+
+pub struct ConnectHostHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+    sessions: Arc<dyn SessionRepository>,
+    terminal: Arc<dyn TerminalBackend>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl ConnectHostHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        secrets: Arc<dyn SecretStore>,
+        sessions: Arc<dyn SessionRepository>,
+        terminal: Arc<dyn TerminalBackend>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { hosts, secrets, sessions, terminal, clock, ids }
+    }
+}
+
+impl CommandHandler<ConnectHost> for ConnectHostHandler {
+    fn handle(&self, command: ConnectHost) -> Result<TerminalOpened, ApplicationError> {
+        let host = self
+            .hosts
+            .find_by_id(command.host_id)?
+            .ok_or(ApplicationError::HostNotFound(command.host_id))?;
+
+        let auth = match host.auth() {
+            AuthMethod::Agent => RemoteAuth::Agent,
+            AuthMethod::Password => RemoteAuth::Password(
+                self.secrets
+                    .get_password(command.host_id)?
+                    .ok_or(ApplicationError::PasswordRequired)?,
+            ),
+            AuthMethod::PrivateKey { path } => RemoteAuth::PrivateKey { path: PathBuf::from(path) },
+        };
+
+        let session_id = self.ids.session_id();
+        let now = self.clock.now();
+        let mut session =
+            Session::open(session_id, SessionTarget::Remote { host_id: command.host_id }, now);
+        self.sessions.save(&session)?;
+
+        let spec = TerminalSpec::Remote {
+            host_id: command.host_id,
+            hostname: host.hostname().to_owned(),
+            port: host.port(),
+            username: host.username().to_owned(),
+            auth,
+            cols: command.cols.max(1),
+            rows: command.rows.max(1),
+        };
+
+        match self.terminal.open(session_id, spec) {
+            Ok(events) => Ok(TerminalOpened { session_id, events }),
+            Err(error) => {
+                session.mark_failed(self.clock.now());
+                let _ = self.sessions.save(&session);
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Opens a local shell (the same terminal experience, no SSH).
+#[derive(Debug, Clone)]
+pub struct OpenLocalTerminal {
+    pub cols: u16,
+    pub rows: u16,
+    pub shell: Option<String>,
+}
+
+impl Command for OpenLocalTerminal {
+    type Output = TerminalOpened;
+}
+
+pub struct OpenLocalTerminalHandler {
+    sessions: Arc<dyn SessionRepository>,
+    terminal: Arc<dyn TerminalBackend>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl OpenLocalTerminalHandler {
+    pub fn new(
+        sessions: Arc<dyn SessionRepository>,
+        terminal: Arc<dyn TerminalBackend>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { sessions, terminal, clock, ids }
+    }
+}
+
+impl CommandHandler<OpenLocalTerminal> for OpenLocalTerminalHandler {
+    fn handle(&self, command: OpenLocalTerminal) -> Result<TerminalOpened, ApplicationError> {
+        let session_id = self.ids.session_id();
+        let mut session = Session::open(session_id, SessionTarget::Local, self.clock.now());
+        self.sessions.save(&session)?;
+
+        let shell = command
+            .shell
+            .filter(|shell| !shell.trim().is_empty())
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/bash".to_owned());
+        let spec = TerminalSpec::Local {
+            shell,
+            cwd: std::env::current_dir().ok(),
+            cols: command.cols.max(1),
+            rows: command.rows.max(1),
+        };
+
+        match self.terminal.open(session_id, spec) {
+            Ok(events) => Ok(TerminalOpened { session_id, events }),
+            Err(error) => {
+                session.mark_failed(self.clock.now());
+                let _ = self.sessions.save(&session);
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Sends bytes (keystrokes, paste) to a running session.
+#[derive(Debug, Clone)]
+pub struct WriteToSession {
+    pub session_id: SessionId,
+    pub data: Vec<u8>,
+}
+
+impl Command for WriteToSession {
+    type Output = ();
+}
+
+pub struct WriteToSessionHandler {
+    terminal: Arc<dyn TerminalBackend>,
+}
+
+impl WriteToSessionHandler {
+    pub fn new(terminal: Arc<dyn TerminalBackend>) -> Self {
+        Self { terminal }
+    }
+}
+
+impl CommandHandler<WriteToSession> for WriteToSessionHandler {
+    fn handle(&self, command: WriteToSession) -> Result<(), ApplicationError> {
+        self.terminal.write(command.session_id, &command.data)?;
+        Ok(())
+    }
+}
+
+/// Resizes the PTY of a running session.
+#[derive(Debug, Clone)]
+pub struct ResizeSession {
+    pub session_id: SessionId,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Command for ResizeSession {
+    type Output = ();
+}
+
+pub struct ResizeSessionHandler {
+    terminal: Arc<dyn TerminalBackend>,
+}
+
+impl ResizeSessionHandler {
+    pub fn new(terminal: Arc<dyn TerminalBackend>) -> Self {
+        Self { terminal }
+    }
+}
+
+impl CommandHandler<ResizeSession> for ResizeSessionHandler {
+    fn handle(&self, command: ResizeSession) -> Result<(), ApplicationError> {
+        self.terminal.resize(command.session_id, command.cols.max(1), command.rows.max(1))?;
+        Ok(())
+    }
+}
+
+/// Closes a session and updates its persisted state.
+#[derive(Debug, Clone)]
+pub struct CloseSession {
+    pub session_id: SessionId,
+}
+
+impl Command for CloseSession {
+    type Output = ();
+}
+
+pub struct CloseSessionHandler {
+    sessions: Arc<dyn SessionRepository>,
+    terminal: Arc<dyn TerminalBackend>,
+    clock: Arc<dyn Clock>,
+}
+
+impl CloseSessionHandler {
+    pub fn new(
+        sessions: Arc<dyn SessionRepository>,
+        terminal: Arc<dyn TerminalBackend>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { sessions, terminal, clock }
+    }
+}
+
+impl CommandHandler<CloseSession> for CloseSessionHandler {
+    fn handle(&self, command: CloseSession) -> Result<(), ApplicationError> {
+        self.terminal.close(command.session_id)?;
+        let mut session = self
+            .sessions
+            .find(command.session_id)?
+            .ok_or(ApplicationError::SessionNotFound(command.session_id))?;
+        match session.close(self.clock.now()) {
+            Ok(()) => {
+                self.sessions.save(&session)?;
+                Ok(())
+            }
+            Err(SessionError::AlreadyClosed) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metrics and workspace
+// ---------------------------------------------------------------------------
+
+/// Probes CPU/RAM/latency, locally or over SSH.
+#[derive(Debug, Clone)]
+pub struct CollectMetrics {
+    pub host_id: Option<HostId>,
+}
+
+impl Command for CollectMetrics {
+    type Output = ServerMetrics;
+}
+
+pub struct CollectMetricsHandler {
+    hosts: Arc<dyn HostRepository>,
+    secrets: Arc<dyn SecretStore>,
+    probe: Arc<dyn MetricsProbe>,
+}
+
+impl CollectMetricsHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        secrets: Arc<dyn SecretStore>,
+        probe: Arc<dyn MetricsProbe>,
+    ) -> Self {
+        Self { hosts, secrets, probe }
+    }
+}
+
+impl CommandHandler<CollectMetrics> for CollectMetricsHandler {
+    fn handle(&self, command: CollectMetrics) -> Result<ServerMetrics, ApplicationError> {
+        let target = match command.host_id {
+            None => MetricsTarget::Local,
+            Some(host_id) => {
+                let host = self
+                    .hosts
+                    .find_by_id(host_id)?
+                    .ok_or(ApplicationError::HostNotFound(host_id))?;
+                let password = if host.auth().requires_password() {
+                    Some(
+                        self.secrets
+                            .get_password(host_id)?
+                            .ok_or(ApplicationError::PasswordRequired)?,
+                    )
+                } else {
+                    None
+                };
+                MetricsTarget::Remote { host: Box::new(host), password }
+            }
+        };
+        self.probe.probe(&target).map_err(Into::into)
+    }
+}
+
+/// Detects whether a directory is inside a git repository.
+#[derive(Debug, Clone)]
+pub struct InspectWorkspace {
+    pub path: String,
+}
+
+impl Command for InspectWorkspace {
+    type Output = WorkspaceContext;
+}
+
+pub struct InspectWorkspaceHandler {
+    inspector: Arc<dyn WorkspaceInspector>,
+}
+
+impl InspectWorkspaceHandler {
+    pub fn new(inspector: Arc<dyn WorkspaceInspector>) -> Self {
+        Self { inspector }
+    }
+}
+
+impl CommandHandler<InspectWorkspace> for InspectWorkspaceHandler {
+    fn handle(&self, command: InspectWorkspace) -> Result<WorkspaceContext, ApplicationError> {
+        self.inspector.inspect(std::path::Path::new(&command.path)).map_err(Into::into)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helper used by the UI
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn host_view(host: &Host, has_password: bool) -> HostView {
+    HostView::from_host(host, has_password)
+}
