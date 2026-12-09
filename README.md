@@ -25,7 +25,8 @@ La primera vez se abre el asistente de perfil (nombre → email/Gravatar → col
 resumen). Los datos viven en:
 
 - Linux: `~/.local/share/arka/`
-- Base de datos: `arka.db` (SQLite)
+- Base de datos: `arka.db` (SQLite). Si está corrupta, se conserva un backup
+  `arka.db.corrupt-<timestamp>` y se crea una base nueva.
 - Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
   `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`

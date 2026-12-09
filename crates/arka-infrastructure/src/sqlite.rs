@@ -64,6 +64,7 @@ const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    recovered_from: Option<PathBuf>,
 }
 
 impl SqliteStore {
@@ -72,38 +73,115 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)
                 .map_err(|error| RepositoryError::new(error.to_string()))?;
         }
-        let conn = Connection::open(path).map_err(db_error)?;
-        let store = Self { conn: Mutex::new(conn) };
+        match Self::build(path, None) {
+            Ok(store) => Ok(store),
+            Err(failure) if failure.corrupt => Self::recover(path, failure.error),
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    pub fn in_memory() -> Result<Self, RepositoryError> {
+        let conn = Connection::open_in_memory().map_err(db_error)?;
+        let store = Self { conn: Mutex::new(conn), recovered_from: None };
+        store.init().map_err(OpenFailure::into_error)?;
+        Ok(store)
+    }
+
+    /// Path of the backup moved aside during a corruption recovery, if any.
+    /// `None` for a normal open.
+    #[must_use]
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
+    }
+
+    fn build(path: &Path, recovered_from: Option<PathBuf>) -> Result<Self, OpenFailure> {
+        let conn = Connection::open(path).map_err(OpenFailure::from_rusqlite)?;
+        let store = Self { conn: Mutex::new(conn), recovered_from };
         // The database may contain host metadata and secrets references, so it
         // is only readable by the owner.
-        restrict_permissions(path, 0o600)?;
+        restrict_permissions(path, 0o600).map_err(OpenFailure::other)?;
         store.init()?;
         // WAL mode creates `<db>-wal` and `<db>-shm`; harden them when SQLite
         // materialised them during schema setup.
         for suffix in ["-wal", "-shm"] {
             let sidecar = sidecar_path(path, suffix);
             if sidecar.exists() {
-                restrict_permissions(&sidecar, 0o600)?;
+                restrict_permissions(&sidecar, 0o600).map_err(OpenFailure::other)?;
             }
         }
         Ok(store)
     }
 
-    pub fn in_memory() -> Result<Self, RepositoryError> {
-        let conn = Connection::open_in_memory().map_err(db_error)?;
-        let store = Self { conn: Mutex::new(conn) };
-        store.init()?;
-        Ok(store)
+    /// Moves the corrupt database and its sidecars aside, then creates a fresh
+    /// database at the original path. The failed connection is already dropped
+    /// before this runs, so the files can be renamed.
+    fn recover(path: &Path, cause: RepositoryError) -> Result<Self, RepositoryError> {
+        let backup = unique_backup_path(path)?;
+        std::fs::rename(path, &backup).map_err(|error| {
+            RepositoryError::new(format!(
+                "no se pudo conservar la base de datos dañada en {}: {error}",
+                backup.display()
+            ))
+        })?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sidecar_path(path, suffix);
+            if sidecar.exists() {
+                let destination = sidecar_path(&backup, suffix);
+                std::fs::rename(&sidecar, &destination).map_err(|error| {
+                    RepositoryError::new(format!(
+                        "no se pudo conservar {} en {}: {error}",
+                        sidecar.display(),
+                        destination.display()
+                    ))
+                })?;
+            }
+        }
+        eprintln!(
+            "Aviso: la base de datos {} no se pudo abrir ({}). Se conservó un respaldo en {} y se \
+             creó una base de datos nueva.",
+            path.display(),
+            cause.0,
+            backup.display()
+        );
+        Self::build(path, Some(backup)).map_err(OpenFailure::into_error)
     }
 
-    fn init(&self) -> Result<(), RepositoryError> {
-        let conn = self.connection()?;
-        conn.execute_batch(PRAGMAS).map_err(db_error)?;
+    fn init(&self) -> Result<(), OpenFailure> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| OpenFailure::other(RepositoryError::new("conexión SQLite bloqueada")))?;
+        conn.execute_batch(PRAGMAS).map_err(OpenFailure::from_rusqlite)?;
         migrate(&conn)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
         self.conn.lock().map_err(|_| RepositoryError::new("conexión SQLite bloqueada"))
+    }
+}
+
+/// Open-time error tagged with whether it signals corruption that recovery can
+/// repair by moving the file aside.
+struct OpenFailure {
+    error: RepositoryError,
+    corrupt: bool,
+}
+
+impl OpenFailure {
+    fn from_rusqlite(error: rusqlite::Error) -> Self {
+        let corrupt = matches!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        ) || error.to_string().contains("file is not a database");
+        Self { error: RepositoryError::new(error.to_string()), corrupt }
+    }
+
+    fn other(error: RepositoryError) -> Self {
+        Self { error, corrupt: false }
+    }
+
+    fn into_error(self) -> RepositoryError {
+        self.error
     }
 }
 
@@ -113,38 +191,72 @@ impl SqliteStore {
 /// contain the tables; the first migration only runs `CREATE TABLE IF NOT
 /// EXISTS`, so their rows are preserved. A file from a newer build is refused
 /// instead of being silently downgraded.
-fn migrate(conn: &Connection) -> Result<(), RepositoryError> {
-    let version: u32 =
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(db_error)?;
+fn migrate(conn: &Connection) -> Result<(), OpenFailure> {
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(OpenFailure::from_rusqlite)?;
 
     if version > CURRENT_SCHEMA_VERSION {
-        return Err(RepositoryError::new(format!(
+        return Err(OpenFailure::other(RepositoryError::new(format!(
             "la base de datos usa la versión de esquema {version}, más reciente que la soportada \
              ({CURRENT_SCHEMA_VERSION}); actualiza Arka para abrirla"
-        )));
+        ))));
     }
 
     let mut current = version;
     while current < CURRENT_SCHEMA_VERSION {
         let target = current + 1;
         let script = MIGRATIONS.get(target as usize - 1).ok_or_else(|| {
-            RepositoryError::new(format!("falta la migración de esquema a la versión {target}"))
+            OpenFailure::other(RepositoryError::new(format!(
+                "falta la migración de esquema a la versión {target}"
+            )))
         })?;
-        conn.execute_batch(script).map_err(db_error)?;
+        conn.execute_batch(script).map_err(OpenFailure::from_rusqlite)?;
         current = target;
     }
 
     if current != version {
-        conn.execute_batch(&format!("PRAGMA user_version = {current}")).map_err(db_error)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {current}"))
+            .map_err(OpenFailure::from_rusqlite)?;
     }
     Ok(())
 }
 
 /// Appends a SQLite sidecar suffix (`-wal`, `-shm`) to the database path.
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    with_suffix(path, suffix)
+}
+
+/// Appends a raw suffix to a path without touching its extension.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Picks a free backup path of the form `<db>.corrupt-<unix-seconds>`,
+/// disambiguating with `-<n>` when a previous backup is already there.
+fn unique_backup_path(path: &Path) -> Result<PathBuf, RepositoryError> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let base = with_suffix(path, &format!(".corrupt-{seconds}"));
+    if !backup_taken(&base) {
+        return Ok(base);
+    }
+    for attempt in 1..=999u32 {
+        let candidate = with_suffix(&base, &format!("-{attempt}"));
+        if !backup_taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(RepositoryError::new("no se encontró un nombre libre para el respaldo de la base de datos"))
+}
+
+/// Whether a backup path (or any of its sidecars) is already in use.
+fn backup_taken(path: &Path) -> bool {
+    path.exists() || sidecar_path(path, "-wal").exists() || sidecar_path(path, "-shm").exists()
 }
 
 /// Restricts a file to owner-only access on Unix. A no-op elsewhere.
@@ -712,6 +824,34 @@ mod tests {
         }
     }
 
+    /// Backups left by recovery that match `path`, excluding their sidecars.
+    fn backups_of(path: &Path) -> Vec<PathBuf> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Vec::new();
+        };
+        let prefix = format!("{name}.corrupt-");
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .filter(|candidate| {
+                candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+            })
+            .collect()
+    }
+
     fn schema_version(store: &SqliteStore) -> u32 {
         store.connection().unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
     }
@@ -735,9 +875,37 @@ mod tests {
         }
         {
             let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(store.recovered_from(), None);
             assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
             let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
             assert_eq!(loaded.name(), "Prod");
+        }
+        assert!(backups_of(&path).is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn recovers_corrupt_database_and_preserves_backup() {
+        let path = temp_path("corrupt");
+        cleanup(&path);
+        let original = b"not a sqlite database";
+        std::fs::write(&path, original).unwrap();
+
+        let store = SqliteStore::open(&path).expect("la base de datos debería recuperarse");
+        let backup = store.recovered_from().expect("debe registrar el respaldo").to_path_buf();
+        assert!(backup.exists(), "el respaldo debe conservarse");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(backups_of(&path).contains(&backup));
+
+        // The recovered database is fully usable.
+        let saved = host();
+        HostRepository::save(&store, &saved).unwrap();
+        let loaded = HostRepository::find_by_id(&store, saved.id()).unwrap().unwrap();
+        assert_eq!(loaded.name(), "Prod");
+        drop(store);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(sidecar(&backup, suffix));
         }
         cleanup(&path);
     }
@@ -754,6 +922,10 @@ mod tests {
             panic!("se esperaba rechazo de una base de datos más nueva");
         };
         assert!(error.to_string().contains("99"), "mensaje inesperado: {error}");
+        assert!(
+            backups_of(&path).is_empty(),
+            "una versión futura no es corrupción: no debe crearse respaldo"
+        );
         cleanup(&path);
     }
 

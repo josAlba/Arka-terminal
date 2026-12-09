@@ -171,10 +171,11 @@ Connected -> Disconnected -> Backoff { attempt, next_at } -> Reconnecting
 ## Cambios de puertos
 
 - `TerminalBackend` se mantiene como contrato de la UI (`open/write/resize/close`).
-- Nuevos puertos: `SshConnector` (handshake+auth) y `SshConnectionManager`
-  (pool + canales + reconexión). `SshTerminalBackend` y `SystemMetricsProbe`
-  consumen `SshConnectionManager`, no `ssh::connect`.
-- `Dependencies` gana un campo `ssh: Arc<dyn SshConnectionManager>`.
+- El puerto de aplicación es `SshConnectionManager` (transporte + canales).
+  `SshTerminalBackend` ya lo consume; `SystemMetricsProbe` lo hará en la
+  siguiente tarea (hoy aún abre una conexión corta por sondeo).
+- El gestor se construye en el composition root de infraestructura; no se añade
+  a `Dependencies` de la aplicación porque la UI no lo necesita (ISP).
 - Fakes: `FakeSshConnectionManager` (canales en memoria, script de fallos) y
   `FakeSshConnector` (identidades de agente y resultados de auth) para tests de
   aplicación sin red.

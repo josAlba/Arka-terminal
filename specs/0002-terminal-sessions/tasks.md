@@ -43,4 +43,8 @@
 - [x] T21a (ARK-218/301) puerto de aplicación `SshConnectionManager` con
   `SshConnectionKey`, `SshChannelRequest::{Shell, Exec}`, eventos por canal,
   estados de transporte, suscripción y fake object-safe. Adaptador real en T21b.
+- [x] T21b (ARK-218) adaptador `russh` con un `Arc<Handle>` por clave, canales
+  shell/exec independientes, resolución de auth desde repositorios y
+  `SshTerminalBackend` fino. Pendiente: reconexión/keepalive (T19) y métricas
+  sobre canal compartido (T20/ARK-301).
 

@@ -134,6 +134,11 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 ### SQLite (`SqliteStore`)
 
 - `PRAGMA journal_mode=WAL`, tablas `hosts`, `profile`, `sessions`.
+- Migraciones con `PRAGMA user_version`; una DB de versión futura se rechaza.
+- DB y sidecars `-wal`/`-shm` a `0600`; directorio `0700`.
+- Si el archivo no es una DB válida, se renombra a `<db>.corrupt-<ts>` (con sus
+  sidecars) y se crea una DB nueva; `recovered_from()` conserva la ruta del
+  backup para un aviso futuro en UI.
 - Upsert de hosts, `DELETE+INSERT` transaccional para el perfil único.
 - Tags y auth se serializan; timestamps RFC 3339.
 - Una sola conexión protegida por `Mutex`; suficiente para la app monousuario.
@@ -156,17 +161,19 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Hilo lector → `mpsc<TerminalEvent>`; el escritor se usa desde la UI.
 - `resize` propaga `PtySize`; `close` mata el hijo y libera el PTY.
 
-### SSH (`SshTerminalBackend`)
+### SSH (`SshTerminalBackend` + `RusshConnectionManager`)
 
-- Runtime tokio multi-hilo propio.
-- `russh::client::connect` + password o clave privada OpenSSH.
-- `channel_open_session` → `request_pty` → `request_shell`.
-- Bucle `select!` entre `ChannelMsg` y un `UnboundedReceiver<SshInput>`.
-- Eventos al UI por `std::sync::mpsc`; `russh` nunca bloquea el hilo de egui.
-- Pendiente: prompt interactivo de host key, keyboard-interactive, keepalive.
-  La verificación contra `known_hosts` ya existe (TOFU por defecto, `strict`
-  opcional) y el motivo de rechazo se propaga a la UI. La autenticación con
-  agente SSH (`AgentClient`) ya está implementada.
+- `RusshConnectionManager` (infra) posee un runtime tokio y un `Arc<Handle>` por
+  `SshConnectionKey`; `RepositoryAuthResolver` resuelve password/clave/agente
+  desde host + secret store.
+- `SshTerminalBackend` es un adaptador fino: `open/write/resize/close` se mapean
+  a `SshChannelId`; los eventos se traducen a `TerminalEvent` en un hilo.
+- `open_channel` no bloquea: registra el canal y lanza la tarea de conexión.
+- Canales shell/exec independientes; un fallo de canal no derriba el transporte.
+- Pendiente: reconexión con backoff, keepalive, fan-out de caída a todos los
+  canales y reutilización del transporte por el probe de métricas.
+- `known_hosts` con TOFU/strict e auth por agente ya implementados; falta el
+  prompt interactivo y keyboard-interactive.
 
 ### Métricas (`SystemMetricsProbe`)
 

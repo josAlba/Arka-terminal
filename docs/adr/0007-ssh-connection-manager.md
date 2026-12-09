@@ -1,6 +1,7 @@
 # ADR 0007 — Gestor de conexiones SSH multiplexadas
 
-- Estado: propuesto
+- Estado: implementado parcialmente (transporte + canales; reconexión/keepalive
+  en la oleada siguiente)
 - Fecha: 2026-12-09
 - Supersede parcialmente: ADR 0003 (solo el ciclo de vida de la conexión)
 
@@ -39,7 +40,8 @@ pub struct SshConnectionKey {
 ```
 
 El gestor mantiene **un `russh::client::Handle<ClientHandler>` por clave**.
-`Handle` es clonable (Arc interno), así que los canales comparten transporte sin
+En `russh` 0.66.1 el `Handle` **no implementa `Clone`**; se comparte con
+`Arc<Handle>` (es `Send + Sync`), así que los canales reutilizan transporte sin
 duplicar handshake ni autenticación.
 
 ### Canales

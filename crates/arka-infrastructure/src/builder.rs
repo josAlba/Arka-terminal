@@ -6,7 +6,8 @@ use std::{
 
 use arka_application::{
     Application, Dependencies, MetricsProbe, ProbeError, RepositoryError, SecretError,
-    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, WorkspaceInspector,
+    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    WorkspaceInspector,
 };
 use arka_domain::SessionId;
 use thiserror::Error;
@@ -18,6 +19,7 @@ use crate::{
     paths::{database_path, ensure_data_dir, secrets_path},
     secrets::fallback_store,
     sqlite::SqliteStore,
+    ssh_manager::{RepositoryAuthResolver, RusshConnectionManager},
     ssh_terminal::SshTerminalBackend,
     workspace::GitCliInspector,
 };
@@ -127,9 +129,13 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let store = Arc::new(SqliteStore::open(&database_path())?);
     let secrets = Arc::new(fallback_store(secrets_path())?);
 
+    let auth_resolver = Arc::new(RepositoryAuthResolver::new(store.clone(), secrets.clone()));
+    let ssh_manager: Arc<dyn SshConnectionManager> =
+        Arc::new(RusshConnectionManager::new(auth_resolver)?);
+
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
         Arc::new(LocalPtyBackend::new()),
-        Arc::new(SshTerminalBackend::new()?),
+        Arc::new(SshTerminalBackend::new(ssh_manager)),
     ));
     let metrics: Arc<dyn MetricsProbe> = Arc::new(SystemMetricsProbe::new()?);
     let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);

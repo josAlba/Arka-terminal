@@ -5,6 +5,8 @@
 //! * `FallbackSecretStore` — OS keyring first, `0600` file as fallback.
 //! * `LocalPtyBackend` — local shell through a real PTY.
 //! * `SshTerminalBackend` — interactive SSH shell with `russh`.
+//! * `RusshConnectionManager` — one SSH transport per key, N channels, host
+//!   resolution through `RepositoryAuthResolver`.
 //! * `SystemMetricsProbe` — CPU/RAM/load/latency locally and over SSH.
 //! * `GitCliInspector` — repo/branch/dirty detection.
 
@@ -16,6 +18,7 @@ pub mod paths;
 pub mod secrets;
 pub mod sqlite;
 pub mod ssh;
+pub mod ssh_manager;
 pub mod ssh_terminal;
 pub mod workspace;
 
@@ -26,5 +29,6 @@ pub use metrics::SystemMetricsProbe;
 pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};
 pub use secrets::{FallbackSecretStore, FileSecretStore};
 pub use sqlite::SqliteStore;
+pub use ssh_manager::{RepositoryAuthResolver, RusshConnectionManager};
 pub use ssh_terminal::SshTerminalBackend;
 pub use workspace::GitCliInspector;
