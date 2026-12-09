@@ -26,7 +26,7 @@
   aplicación verifica que `SshAuthKind::Agent` autentica con la primera identidad
   aceptada y no toca disco. Salida: `agent_auth_uses_first_accepted_identity`
   (ARK-203).
-- [ ] T17 (verde) `AgentClient::connect_env` + `request_identities` +
+- [x] T17 (verde) `AgentClient::connect_env` + `request_identities` +
   `authenticate_publickey_with`; errores `AgentUnavailable`/`AuthRejected`.
   Salida: agente funciona con `ssh-agent`; sin agente, error de usuario en UI.
 - [ ] T18 (rojo) test de aplicación con `FakeSshConnection` que devuelve
@@ -35,10 +35,10 @@
   Salida: `reconnect_backoff_is_bounded_and_jittered` (ARK-202).
 - [x] T19 (verde) máquina `Connected -> Disconnected -> Backoff -> Reconnecting
   -> Connected|Failed` en el adaptador, con `sleep` en tokio y sin bloqueo de UI.
-  Núcleo implementado (backoff 500 ms–30 s, jitter, dedupe y `Reconnecting`);
-  el replay de canales y el estado visual quedan en T22.
-- [ ] T22 Replay de canales shell tras reconectar + `TabStatus::Reconnecting` y
-  mensaje «Reconectando (intento N)» en UI (ARK-202).
+  Backoff 500 ms–30 s, jitter, dedupe y supervisor implementados.
+- [x] T22 Replay de canales shell tras reconectar + `TabStatus::Reconnecting` y
+  mensaje «Reconectando (intento N)» en UI (ARK-202). El replay abre una shell
+  nueva; el estado del proceso remoto no se preserva.
 - [ ] T20 (rojo) multiplexación: un `SshConnection` abre dos canales (shell +
   exec); cerrar/fallar el exec deja el shell vivo y viceversa.
   Salida: `channel_failure_is_isolated` (ARK-218/301).

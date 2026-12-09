@@ -24,14 +24,20 @@ use crate::{ansi, theme};
 pub enum TabStatus {
     Connecting,
     Connected,
+    Reconnecting,
     Closed,
     Failed,
 }
 
 impl TabStatus {
+    /// Whether the session may still produce output or recover on its own.
+    ///
+    /// `Reconnecting` counts as active on purpose: the tab stays open, so
+    /// metrics polling keeps running and the panel is current as soon as the
+    /// transport is back.
     #[must_use]
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Connecting | Self::Connected)
+        matches!(self, Self::Connecting | Self::Connected | Self::Reconnecting)
     }
 
     #[must_use]
@@ -39,6 +45,7 @@ impl TabStatus {
         match self {
             Self::Connecting => "conectando",
             Self::Connected => "conectada",
+            Self::Reconnecting => "reconectando",
             Self::Closed => "cerrada",
             Self::Failed => "error",
         }
@@ -49,9 +56,37 @@ impl TabStatus {
         match self {
             Self::Connecting => theme::AMBER,
             Self::Connected => theme::GREEN,
+            Self::Reconnecting => theme::AMBER,
             Self::Closed => theme::MUTED,
             Self::Failed => theme::RED,
         }
+    }
+}
+
+/// Status transition caused by a lifecycle event, plus the system message to
+/// append to the chat.
+///
+/// Pure on purpose: the tab rendering only has to apply the result. `Data`
+/// events are not lifecycle transitions and yield `None`.
+#[must_use]
+pub fn apply_lifecycle(status: TabStatus, event: &TerminalEvent) -> Option<(TabStatus, String)> {
+    match event {
+        TerminalEvent::Connected => match status {
+            TabStatus::Connecting => Some((TabStatus::Connected, "Sesión conectada.".to_owned())),
+            // A replayed shell announces `Connected` again after a reconnect.
+            TabStatus::Reconnecting => Some((TabStatus::Connected, "Reconectado.".to_owned())),
+            // Duplicate `Connected`: keep the tab quiet.
+            TabStatus::Connected | TabStatus::Closed | TabStatus::Failed => None,
+        },
+        TerminalEvent::Reconnecting { attempt, .. } => {
+            Some((TabStatus::Reconnecting, format!("Reconectando (intento {attempt})…")))
+        }
+        TerminalEvent::Error(message) => Some((TabStatus::Failed, format!("Error: {message}"))),
+        TerminalEvent::Disconnected { reason } => Some((
+            TabStatus::Closed,
+            reason.clone().unwrap_or_else(|| "La sesión se ha cerrado.".to_owned()),
+        )),
+        TerminalEvent::Data(_) => None,
     }
 }
 
@@ -180,12 +215,6 @@ impl SessionTab {
         let mut cwds = Vec::new();
         loop {
             match self.events.try_recv() {
-                Ok(TerminalEvent::Connected) => {
-                    if self.status == TabStatus::Connecting {
-                        self.status = TabStatus::Connected;
-                        self.push_system("Sesión conectada.");
-                    }
-                }
                 Ok(TerminalEvent::Data(data)) => {
                     self.parser.process(&data);
                     self.append_output(&data);
@@ -198,15 +227,11 @@ impl SessionTab {
                         cwds.push(update.path);
                     }
                 }
-                Ok(TerminalEvent::Error(message)) => {
-                    self.status = TabStatus::Failed;
-                    self.push_system(format!("Error: {message}"));
-                }
-                Ok(TerminalEvent::Disconnected { reason }) => {
-                    self.status = TabStatus::Closed;
-                    self.push_system(
-                        reason.unwrap_or_else(|| "La sesión se ha cerrado.".to_owned()),
-                    );
+                Ok(event) => {
+                    if let Some((status, message)) = apply_lifecycle(self.status, &event) {
+                        self.status = status;
+                        self.push_system(message);
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -1111,5 +1136,62 @@ mod tests {
     #[test]
     fn transcript_of_an_empty_chat_is_empty() {
         assert_eq!(transcript(&[]), "");
+    }
+
+    #[test]
+    fn reconnecting_sets_the_tab_status_and_message() {
+        let (status, message) = apply_lifecycle(
+            TabStatus::Connected,
+            &TerminalEvent::Reconnecting { attempt: 3, retry_in_ms: 750 },
+        )
+        .expect("la reconexión cambia el estado");
+
+        assert_eq!(status, TabStatus::Reconnecting);
+        assert_eq!(message, "Reconectando (intento 3)…");
+        assert_eq!(status.label(), "reconectando");
+        assert_eq!(status.color(), theme::AMBER);
+        assert!(status.is_active(), "una pestaña que reconecta sigue viva");
+    }
+
+    #[test]
+    fn connected_after_reconnecting_reports_it_restored() {
+        let (status, message) = apply_lifecycle(TabStatus::Reconnecting, &TerminalEvent::Connected)
+            .expect("la reconexión debe terminar");
+
+        assert_eq!(status, TabStatus::Connected);
+        assert_eq!(message, "Reconectado.");
+    }
+
+    #[test]
+    fn a_duplicate_connected_keeps_the_tab_quiet() {
+        assert_eq!(apply_lifecycle(TabStatus::Connected, &TerminalEvent::Connected), None);
+        assert_eq!(apply_lifecycle(TabStatus::Closed, &TerminalEvent::Connected), None);
+    }
+
+    #[test]
+    fn first_connection_and_terminal_end_keep_their_messages() {
+        assert_eq!(
+            apply_lifecycle(TabStatus::Connecting, &TerminalEvent::Connected),
+            Some((TabStatus::Connected, "Sesión conectada.".to_owned()))
+        );
+        assert_eq!(
+            apply_lifecycle(TabStatus::Connected, &TerminalEvent::Disconnected { reason: None }),
+            Some((TabStatus::Closed, "La sesión se ha cerrado.".to_owned()))
+        );
+        assert_eq!(
+            apply_lifecycle(
+                TabStatus::Connected,
+                &TerminalEvent::Disconnected { reason: Some("timeout".to_owned()) }
+            ),
+            Some((TabStatus::Closed, "timeout".to_owned()))
+        );
+    }
+
+    #[test]
+    fn data_events_are_not_lifecycle_transitions() {
+        assert_eq!(
+            apply_lifecycle(TabStatus::Connected, &TerminalEvent::Data(b"ls\n".to_vec())),
+            None
+        );
     }
 }

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Arka Terminal
+GenericName=Terminal Emulator
+Comment=Native terminal and SSH client written in Rust
+Comment[es]=Terminal local y cliente SSH nativo escrito en Rust
+Exec=arka-terminal
+Icon=arka-terminal
+Terminal=false
+Categories=Utility;TerminalEmulator;
+Keywords=terminal;ssh;shell;console;
+StartupWMClass=arka-terminal
+StartupNotify=true

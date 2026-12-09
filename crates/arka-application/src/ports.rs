@@ -169,8 +169,16 @@ pub enum TerminalSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     Connected,
+    /// The transport behind the session died and the manager is retrying it.
+    /// The tab stays open and keeps its state until `Connected` or `Error`.
+    Reconnecting {
+        attempt: u32,
+        retry_in_ms: u64,
+    },
     Data(Vec<u8>),
-    Disconnected { reason: Option<String> },
+    Disconnected {
+        reason: Option<String>,
+    },
     Error(String),
 }
 

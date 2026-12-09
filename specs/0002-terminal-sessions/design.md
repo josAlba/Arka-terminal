@@ -197,5 +197,6 @@ ruta por `SessionId` y enruta `write/resize/close`.
 - `russh` es 0.x: cambios de API entre versiones.
 - Verificación de host key: `known_hosts` con TOFU/strict; falta el prompt
   interactivo y el manejo visual de clave cambiada.
-- Falta reconexión y keepalive.
+- Replay de shell y reconexión con backoff ya implementados; el estado del
+  proceso remoto no se preserva.
 - Windows/ConPTY sin probar.

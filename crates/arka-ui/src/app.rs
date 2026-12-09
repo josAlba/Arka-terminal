@@ -524,7 +524,7 @@ impl ArkaApp {
                 for (index, tab) in self.tabs.iter().enumerate() {
                     let marker = match tab.status {
                         TabStatus::Connected => "●",
-                        TabStatus::Connecting => "◐",
+                        TabStatus::Connecting | TabStatus::Reconnecting => "◐",
                         TabStatus::Failed => "×",
                         TabStatus::Closed => "○",
                     };

@@ -172,9 +172,9 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Canales shell/exec independientes; un fallo de canal no derriba el transporte.
 - `SystemMetricsProbe` ya usa el canal `exec` del gestor; si no hay transporte
   vivo, cae a una conexión corta acotada por timeout.
-- Keepalive y supervisor de reconexión con backoff/jitter ya implementados; el
-  replay de canales shell tras reconectar y el estado visual «Reconectando»
-  quedan pendientes (T22).
+- Keepalive, supervisor de reconexión con backoff/jitter y replay de shells con
+  estado «Reconectando» ya implementados. El replay abre una shell nueva: el
+  proceso remoto anterior no se conserva.
 - `known_hosts` con TOFU/strict e auth por agente ya implementados; falta el
   prompt interactivo y keyboard-interactive.
 

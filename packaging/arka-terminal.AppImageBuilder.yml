@@ -1,0 +1,65 @@
+# Receta best-effort para AppImageBuilder (https://appimage-builder.readthedocs.io).
+#
+# Uso:
+#   cargo build --release -p arka-ui
+#   appimage-builder --recipe packaging/arka-terminal.AppImageBuilder.yml
+#
+# El binario release se llama `arka`; dentro del AppDir se renombra a
+# `arka-terminal` para que coincida con la entrada de escritorio y el icono.
+# Las dependencias empaquetadas (`apt.include`) son las habituales de eframe,
+# X11/Wayland y fuentes; ajústalas a la distro usada para construir.
+version: 1
+
+script:
+  - rm -rf AppDir
+  - mkdir -p AppDir/usr/bin AppDir/usr/share/applications
+  - mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
+  - cp target/release/arka AppDir/usr/bin/arka-terminal
+  - cp packaging/arka-terminal.desktop AppDir/arka-terminal.desktop
+  - cp packaging/arka-terminal.desktop AppDir/usr/share/applications/arka-terminal.desktop
+  - cp packaging/arka-terminal.svg AppDir/arka-terminal.svg
+  - cp packaging/arka-terminal.svg AppDir/usr/share/icons/hicolor/scalable/apps/arka-terminal.svg
+
+AppDir:
+  path: ./AppDir
+  app_info:
+    id: dev.arka.terminal
+    name: Arka Terminal
+    icon: arka-terminal
+    version: 0.1.0
+    exec: usr/bin/arka-terminal
+    exec_args: $@
+  apt:
+    arch: amd64
+    sources:
+      - sourceline: deb [arch=amd64] http://archive.ubuntu.com/ubuntu/ noble main universe
+    include:
+      - libc6
+      - libgcc-s1
+      - libx11-6
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+      - libxkbcommon0
+      - libwayland-client0
+      - libwayland-cursor0
+      - libgl1
+      - libegl1
+      - libfontconfig1
+      - libfreetype6
+  files:
+    include:
+      - usr/bin/arka-terminal
+      - arka-terminal.desktop
+      - arka-terminal.svg
+      - usr/share/applications/*
+      - usr/share/icons/*
+  runtime:
+    env:
+      APPDIR_LIBRARY_PATH: $APPDIR/usr/lib/x86_64-linux-gnu:$APPDIR/usr/lib
+
+AppImage:
+  arch: x86_64
+  file_name: arka-terminal-x86_64.AppImage
+  update-information: None
+  sign-key: None

@@ -5,7 +5,8 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 - **Terminal local** con PTY real (como iTerm2 / Terminal.app).
 - **Cliente SSH** con gestor de hosts al estilo Termius: búsqueda, tags,
   grupos, favoritos, duplicado y detección de endpoints repetidos.
-- **Un solo transporte SSH por host**: shell y métricas comparten canales.
+- **Un solo transporte SSH por host**: shell y métricas comparten canales, con
+  keepalive y reconexión automática que reabre las pestañas.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
 - **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
   local como en el host remoto.
@@ -30,6 +31,21 @@ resumen). Los datos viven en:
 - Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
   `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`
+
+## Instalación
+
+Para instalar Arka Terminal en el sistema (binario, entrada de escritorio e
+icono):
+
+```bash
+sudo ./packaging/install-linux.sh
+```
+
+El script compila en release si hace falta y copia el binario como
+`arka-terminal` en `/usr/local` (prefijo configurable con `DESTDIR`). Es
+idempotente y no llama a `sudo` por su cuenta; también acepta la ruta de un
+binario ya compilado. Requisitos, build de release, AppImage, variables de
+entorno y desinstalación en [`docs/installation.md`](docs/installation.md).
 
 ## Comandos
 
@@ -134,6 +150,8 @@ dibujan iniciales con el color de acento elegido.
 ## Documentación y SDD
 
 - [`docs/architecture.md`](docs/architecture.md)
+- [`docs/installation.md`](docs/installation.md) — compilar, instalar y
+  desinstalar en Linux.
 - [`docs/ux.md`](docs/ux.md) — inspiración iTerm2/Termius y decisiones de chat.
 - [`docs/testing.md`](docs/testing.md) — TDD y test doubles.
 - [`docs/adr/`](docs/adr/) — decisiones de arquitectura.
