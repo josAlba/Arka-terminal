@@ -8,7 +8,7 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView,
+    Application, ConnectHost, DeleteHost, DuplicateHost, GetProfile, HostView, ImportSshConfig,
     InspectRemoteWorkspace, InspectWorkspace, ListHosts, OpenLocalTerminal, ProfileView,
     SetFavoriteHost,
 };
@@ -224,6 +224,24 @@ impl ArkaApp {
         }
     }
 
+    /// Imports `~/.ssh/config`. It is a small local file read, so doing it on
+    /// the UI thread keeps the code simple and the feedback immediate.
+    fn import_ssh_config(&mut self) {
+        match self.application.dispatch(ImportSshConfig { path: None }) {
+            Ok(report) => {
+                self.reload_hosts();
+                let summary =
+                    format!("{} hosts importados, {} omitidos", report.imported, report.skipped);
+                if let Some(error) = report.errors.first() {
+                    self.error(format!("{summary} — primer error: {error}"));
+                } else {
+                    self.info(summary);
+                }
+            }
+            Err(error) => self.error(format!("No se pudo importar la configuración SSH: {error}")),
+        }
+    }
+
     fn open_local(&mut self) {
         match self.application.dispatch(OpenLocalTerminal { cols: 120, rows: 32, shell: None }) {
             Ok(opened) => {
@@ -403,6 +421,13 @@ impl ArkaApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("+ Añadir").clicked() {
                     self.draft = Some(HostDraft::new());
+                }
+                if ui
+                    .small_button("Importar SSH config")
+                    .on_hover_text("Añade los hosts de ~/.ssh/config que aún no estén guardados")
+                    .clicked()
+                {
+                    self.import_ssh_config();
                 }
             });
         });

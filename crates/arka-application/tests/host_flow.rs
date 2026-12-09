@@ -10,11 +10,12 @@ use std::{
 
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
-    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator,
-    InspectRemoteWorkspace, ListHosts, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError,
-    ProfileRepository, RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
-    SecretError, SecretStore, SessionRepository, SetFavoriteHost, TerminalBackend, TerminalError,
-    TerminalEvent, TerminalSpec, UpdateHost, WorkspaceError, WorkspaceInspector,
+    DuplicateHost, GetHost, GetProfile, GetSession, HostRepository, IdGenerator, ImportReport,
+    ImportSshConfig, ImportedHost, InspectRemoteWorkspace, ListHosts, MetricsProbe, MetricsTarget,
+    OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
+    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost,
+    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    UpdateHost, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -225,6 +226,32 @@ impl RemoteWorkspaceInspector for FakeRemoteInspector {
     }
 }
 
+/// In-memory `~/.ssh/config` importer. Tests seed it with parsed hosts.
+#[derive(Default)]
+struct FakeSshConfig {
+    hosts: Mutex<Vec<ImportedHost>>,
+    error: Mutex<Option<SshConfigError>>,
+}
+
+impl FakeSshConfig {
+    fn set_hosts(&self, hosts: Vec<ImportedHost>) {
+        *self.hosts.lock().unwrap() = hosts;
+    }
+
+    fn fail_with(&self, error: SshConfigError) {
+        *self.error.lock().unwrap() = Some(error);
+    }
+}
+
+impl SshConfigImporter for FakeSshConfig {
+    fn load(&self, _path: Option<&Path>) -> Result<Vec<ImportedHost>, SshConfigError> {
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(self.hosts.lock().unwrap().clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -236,6 +263,7 @@ struct Fixture {
     secrets: Arc<MemorySecrets>,
     terminal: Arc<FakeTerminal>,
     remote: Arc<FakeRemoteInspector>,
+    ssh_config: Arc<FakeSshConfig>,
 }
 
 fn fixture() -> Fixture {
@@ -245,6 +273,7 @@ fn fixture() -> Fixture {
     let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::new())));
     let terminal = Arc::new(FakeTerminal::default());
     let remote = Arc::new(FakeRemoteInspector::default());
+    let ssh_config = Arc::new(FakeSshConfig::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -259,9 +288,10 @@ fn fixture() -> Fixture {
         metrics: Arc::new(FakeProbe),
         inspector: Arc::new(FakeInspector),
         remote_inspector: remote.clone(),
+        ssh_config: ssh_config.clone(),
     });
 
-    Fixture { app, hosts, profiles, secrets, terminal, remote }
+    Fixture { app, hosts, profiles, secrets, terminal, remote, ssh_config }
 }
 
 fn create_host_command(hostname: &str) -> CreateHost {
@@ -634,6 +664,104 @@ fn inspect_remote_workspace_propagates_inspector_errors() {
         }
         other => panic!("expected Workspace error, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// SSH config import (ARK-104)
+// ---------------------------------------------------------------------------
+
+fn imported(name: &str, hostname: &str, port: u16, username: &str) -> ImportedHost {
+    ImportedHost {
+        name: name.into(),
+        hostname: hostname.into(),
+        port,
+        username: username.into(),
+        auth: AuthMethod::Agent,
+    }
+}
+
+#[test]
+fn import_ssh_config_creates_tagged_hosts() {
+    let fixture = fixture();
+    fixture.ssh_config.set_hosts(vec![
+        imported("prod", "prod.example.com", 22, "deploy"),
+        ImportedHost {
+            name: "bastion".into(),
+            hostname: "bastion.example.com".into(),
+            port: 2222,
+            username: "ops".into(),
+            auth: AuthMethod::PrivateKey { path: "~/.ssh/id_ed25519".into() },
+        },
+    ]);
+
+    let report = fixture.app.dispatch(ImportSshConfig { path: None }).unwrap();
+    assert_eq!(report, ImportReport { imported: 2, skipped: 0, errors: Vec::new() });
+
+    let hosts = fixture.app.query(ListHosts).unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert!(hosts.iter().all(|host| host.tags == vec!["ssh-config"]));
+    assert!(hosts.iter().all(|host| host.group.is_none()));
+    assert!(hosts.iter().all(|host| !host.has_password));
+
+    let bastion = hosts.iter().find(|host| host.name == "bastion").unwrap();
+    assert_eq!(bastion.hostname, "bastion.example.com");
+    assert_eq!(bastion.port, 2222);
+    assert_eq!(bastion.username, "ops");
+    assert_eq!(bastion.auth_kind, "private_key");
+    assert_eq!(bastion.key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+}
+
+#[test]
+fn import_ssh_config_skips_endpoints_already_saved() {
+    let fixture = fixture();
+    fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    // Same endpoint written with different case: the domain normalizes it.
+    fixture.ssh_config.set_hosts(vec![
+        imported("Producción repetida", "PROD.example.com", 2222, "deploy"),
+        imported("staging", "staging.example.com", 22, "deploy"),
+    ]);
+
+    let report = fixture.app.dispatch(ImportSshConfig { path: None }).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 1);
+    assert!(report.errors.is_empty());
+    assert_eq!(fixture.app.query(ListHosts).unwrap().len(), 2);
+}
+
+#[test]
+fn import_ssh_config_reports_invalid_hosts_and_keeps_going() {
+    let fixture = fixture();
+    fixture.ssh_config.set_hosts(vec![
+        imported("malo", "bad host", 22, "deploy"),
+        imported("bueno", "good.example.com", 22, "deploy"),
+    ]);
+
+    let report = fixture.app.dispatch(ImportSshConfig { path: None }).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("malo"), "mensaje inesperado: {}", report.errors[0]);
+
+    let hosts = fixture.app.query(ListHosts).unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].name, "bueno");
+}
+
+#[test]
+fn import_ssh_config_surfaces_load_errors() {
+    let fixture = fixture();
+    fixture
+        .ssh_config
+        .fail_with(SshConfigError::new("no se encontró el archivo de configuración SSH"));
+
+    let error =
+        fixture.app.dispatch(ImportSshConfig { path: Some("/no/existe".into()) }).unwrap_err();
+
+    assert!(
+        matches!(&error, arka_application::ApplicationError::InvalidInput(message) if message.contains("no se encontró")),
+        "error inesperado: {error:?}"
+    );
 }
 
 // Small convenience used by one test.

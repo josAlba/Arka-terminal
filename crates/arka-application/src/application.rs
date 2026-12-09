@@ -4,9 +4,10 @@ use crate::{
     commands::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
-        DuplicateHost, DuplicateHostHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
-        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
-        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
+        DuplicateHost, DuplicateHostHandler, ImportSshConfig, ImportSshConfigHandler,
+        InspectRemoteWorkspace, InspectRemoteWorkspaceHandler, InspectWorkspace,
+        InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession,
+        ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
         SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, WriteToSession,
         WriteToSessionHandler,
     },
@@ -14,8 +15,8 @@ use crate::{
     error::ApplicationError,
     ports::{
         Clock, HostRepository, IdGenerator, MetricsProbe, ProfileRepository,
-        RemoteWorkspaceInspector, SecretStore, SessionRepository, TerminalBackend,
-        WorkspaceInspector,
+        RemoteWorkspaceInspector, SecretStore, SessionRepository, SshConfigImporter,
+        TerminalBackend, WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetProfile, GetProfileHandler, GetSession, GetSessionHandler,
@@ -35,6 +36,7 @@ pub struct Dependencies {
     pub metrics: Arc<dyn MetricsProbe>,
     pub inspector: Arc<dyn WorkspaceInspector>,
     pub remote_inspector: Arc<dyn RemoteWorkspaceInspector>,
+    pub ssh_config: Arc<dyn SshConfigImporter>,
 }
 
 /// Composition root for the CQRS buses.
@@ -72,6 +74,12 @@ impl Application {
         commands.register::<DuplicateHost, _>(DuplicateHostHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.secrets),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<ImportSshConfig, _>(ImportSshConfigHandler::new(
+            Arc::clone(&deps.ssh_config),
+            Arc::clone(&deps.hosts),
             Arc::clone(&deps.clock),
             Arc::clone(&deps.ids),
         ));

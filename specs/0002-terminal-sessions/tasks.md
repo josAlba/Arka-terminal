@@ -39,12 +39,14 @@
 - [x] T22 Replay de canales shell tras reconectar + `TabStatus::Reconnecting` y
   mensaje «Reconectando (intento N)» en UI (ARK-202). El replay abre una shell
   nueva; el estado del proceso remoto no se preserva.
-- [ ] T20 (rojo) multiplexación: un `SshConnection` abre dos canales (shell +
-  exec); cerrar/fallar el exec deja el shell vivo y viceversa.
+- [x] T20 (rojo) multiplexación: un `SshConnection` abre dos canales (shell +
+  exec); cerrar/fallar el exec deja el shell vivo y viceversa. Cubierto por los
+  tests del manager y del probe de métricas.
   Salida: `channel_failure_is_isolated` (ARK-218/301).
-- [ ] T21 (verde) `SshConnectionManager` con refcount por `SshConnectionKey`,
-  `open_shell`/`open_exec`/`close_channel` y un owner de keepalive.
-  Salida: dos consumidores comparten un solo handshake (contador en fake).
+- [x] T21 (verde) `SshConnectionManager` con ciclo de vida por
+  `SshConnectionKey`, `open_shell`/`open_exec`/`close_channel` y un owner de
+  keepalive. Al cerrar el último canal se libera el transporte y el keepalive.
+  Salida: dos consumidores comparten un solo handshake.
 - [x] T21a (ARK-218/301) puerto de aplicación `SshConnectionManager` con
   `SshConnectionKey`, `SshChannelRequest::{Shell, Exec}`, eventos por canal,
   estados de transporte, suscripción y fake object-safe. Adaptador real en T21b.

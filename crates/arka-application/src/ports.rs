@@ -5,7 +5,8 @@ use std::{
 };
 
 use arka_domain::{
-    Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId, WorkspaceContext,
+    AuthMethod, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
+    WorkspaceContext,
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -70,6 +71,31 @@ impl WorkspaceError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
+}
+
+/// Failure while reading an OpenSSH client configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error al leer la configuración SSH: {0}")]
+pub struct SshConfigError(pub String);
+
+impl SshConfigError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// A host discovered in `~/.ssh/config`, before domain validation.
+///
+/// The importer never resolves secrets: it only maps `User`, `Port`,
+/// `HostName` and `IdentityFile` into an auth *method*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedHost {
+    pub name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
 }
 
 /// Time source, injected to keep handlers deterministic in tests.
@@ -217,4 +243,12 @@ pub trait WorkspaceInspector: Send + Sync {
 /// (ADR 0007); the host carries no secret material.
 pub trait RemoteWorkspaceInspector: Send + Sync {
     fn inspect(&self, host: &Host, path: &str) -> Result<WorkspaceContext, WorkspaceError>;
+}
+
+/// Reads candidate hosts from an OpenSSH client configuration.
+///
+/// `path` is an explicit file (used by tests and future "import other file"
+/// flows); `None` means the default `~/.ssh/config`.
+pub trait SshConfigImporter: Send + Sync {
+    fn load(&self, path: Option<&Path>) -> Result<Vec<ImportedHost>, SshConfigError>;
 }

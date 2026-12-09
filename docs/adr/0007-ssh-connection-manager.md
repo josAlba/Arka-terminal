@@ -74,8 +74,9 @@ Connected -> Disconnected -> Backoff { attempt, next_at } -> Reconnecting
 
 - `Backoff` usa exponencial acotada (base 500 ms, techo 30 s) **con jitter**
   (±20 %) para evitar sincronización de reintentos.
-- Es **bounded en el intervalo**, no en el número de intentos: reintenta hasta
-  que el usuario cierre la pestaña (que fija `Failed`/`Closed`).
+- Es **bounded en el intervalo y en intentos**: base 500 ms, techo 30 s, jitter
+  ±20 %, máximo 8 intentos (≈2 min) y parada inmediata si no quedan canales. Al
+  agotarse publica `Failed`; el usuario puede reconectar manualmente.
 - El adaptador **duerme en su runtime** y publica eventos; nunca bloquea el hilo
   egui. La UI drena `try_recv` como hoy.
 - Al reconectar se reabren los canales vivos: shell por pestaña (nueva shell, el

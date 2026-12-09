@@ -4,7 +4,8 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 
 - **Terminal local** con PTY real (como iTerm2 / Terminal.app).
 - **Cliente SSH** con gestor de hosts al estilo Termius: búsqueda, tags,
-  grupos, favoritos, duplicado y detección de endpoints repetidos.
+  grupos, favoritos, duplicado, detección de endpoints repetidos e importación
+  de `~/.ssh/config`.
 - **Un solo transporte SSH por host**: shell y métricas comparten canales, con
   keepalive y reconexión automática que reabre las pestañas.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.

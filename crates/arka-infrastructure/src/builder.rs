@@ -6,8 +6,8 @@ use std::{
 
 use arka_application::{
     Application, Dependencies, MetricsProbe, ProbeError, RemoteWorkspaceInspector, RepositoryError,
-    SecretError, SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
-    WorkspaceInspector,
+    SecretError, SshConfigImporter, SshConnectionManager, TerminalBackend, TerminalError,
+    TerminalEvent, TerminalSpec, WorkspaceInspector,
 };
 use arka_domain::SessionId;
 use thiserror::Error;
@@ -20,6 +20,7 @@ use crate::{
     remote_git::SshRemoteGitInspector,
     secrets::fallback_store,
     sqlite::SqliteStore,
+    ssh_config::FileSshConfigImporter,
     ssh_manager::{RepositoryAuthResolver, RusshConnectionManager},
     ssh_terminal::SshTerminalBackend,
     workspace::GitCliInspector,
@@ -147,6 +148,8 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // inspection (ARK-601).
     let remote_inspector: Arc<dyn RemoteWorkspaceInspector> =
         Arc::new(SshRemoteGitInspector::new(Arc::clone(&ssh_manager)));
+    // Reads only host/port/user/key-path from `~/.ssh/config`; no secrets.
+    let ssh_config: Arc<dyn SshConfigImporter> = Arc::new(FileSshConfigImporter::new());
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -159,6 +162,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         metrics,
         inspector,
         remote_inspector,
+        ssh_config,
     });
 
     Ok(ArkaRuntime { application: Arc::new(application), data_dir })

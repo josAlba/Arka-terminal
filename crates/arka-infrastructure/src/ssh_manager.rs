@@ -39,8 +39,8 @@ use std::{
 };
 
 use arka_application::{
-    HostRepository, RemoteAuth, SecretStore, SshChannelEvent, SshChannelId, SshChannelRequest,
-    SshConnectionKey, SshConnectionManager, SshManagerError, SshTransportState,
+    HostRepository, RemoteAuth, SecretStore, SshAuthKind, SshChannelEvent, SshChannelId,
+    SshChannelRequest, SshConnectionKey, SshConnectionManager, SshManagerError, SshTransportState,
 };
 use arka_domain::AuthMethod;
 use russh::ChannelMsg;
@@ -99,6 +99,15 @@ impl RepositoryAuthResolver {
             || host.port() != key.port
             || host.username() != key.username
         {
+            return Err(SshManagerError::Unavailable);
+        }
+
+        let auth_kind = match host.auth() {
+            AuthMethod::Password => SshAuthKind::Password,
+            AuthMethod::PrivateKey { .. } => SshAuthKind::PrivateKey,
+            AuthMethod::Agent => SshAuthKind::Agent,
+        };
+        if auth_kind != key.auth_kind {
             return Err(SshManagerError::Unavailable);
         }
 
@@ -210,11 +219,38 @@ struct Transport {
     session: AsyncMutex<Option<Arc<ClientSession>>>,
     /// Guarantees a single keepalive owner per transport.
     keepalive_started: AtomicBool,
+    /// Set when the last channel closes so the keepalive owner stops.
+    keepalive_stop: AtomicBool,
+    /// Incremented on every fresh handle so a stale channel/keepalive task
+    /// cannot invalidate a replacement session created on the same `Transport`.
+    session_epoch: AtomicU64,
 }
 
 impl Transport {
     fn new(key: SshConnectionKey) -> Self {
-        Self { key, session: AsyncMutex::new(None), keepalive_started: AtomicBool::new(false) }
+        Self {
+            key,
+            session: AsyncMutex::new(None),
+            keepalive_started: AtomicBool::new(false),
+            keepalive_stop: AtomicBool::new(false),
+            session_epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::Acquire)
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.session_epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    fn request_keepalive_stop(&self) {
+        self.keepalive_stop.store(true, Ordering::Release);
+    }
+
+    fn keepalive_should_stop(&self) -> bool {
+        self.keepalive_stop.load(Ordering::Acquire)
     }
 
     /// Claims the keepalive owner slot. Only the first caller wins.
@@ -248,6 +284,7 @@ enum ChannelInput {
 
 /// Registry entry for an open channel.
 struct ChannelHandle {
+    key: SshConnectionKey,
     input: UnboundedSender<ChannelInput>,
     is_shell: bool,
 }
@@ -306,11 +343,11 @@ impl ManagerInner {
     async fn establish_session(
         &self,
         transport: &Arc<Transport>,
-    ) -> Result<(Arc<ClientSession>, bool), SshManagerError> {
+    ) -> Result<(Arc<ClientSession>, u64, bool), SshManagerError> {
         let mut slot = transport.session.lock().await;
         if let Some(session) = slot.as_ref() {
             if !session.is_closed() {
-                return Ok((Arc::clone(session), false));
+                return Ok((Arc::clone(session), transport.epoch(), false));
             }
         }
         *slot = None;
@@ -322,8 +359,9 @@ impl ManagerInner {
             .map_err(|error| SshManagerError::TransportLost(format!("{error:#}")))?;
 
         let session = Arc::new(session);
+        let epoch = transport.next_epoch();
         *slot = Some(Arc::clone(&session));
-        Ok((session, true))
+        Ok((session, epoch, true))
     }
 
     /// Ensures there is a live, authenticated handle for `transport`.
@@ -335,13 +373,13 @@ impl ManagerInner {
     async fn ensure_session(
         &self,
         transport: &Arc<Transport>,
-    ) -> Result<Arc<ClientSession>, SshManagerError> {
+    ) -> Result<(Arc<ClientSession>, u64), SshManagerError> {
         match self.establish_session(transport).await {
-            Ok((session, created)) => {
+            Ok((session, epoch, created)) => {
                 if created {
                     self.publish(&transport.key, SshTransportState::Connected);
                 }
-                Ok(session)
+                Ok((session, epoch))
             }
             Err(error) => {
                 self.publish(&transport.key, SshTransportState::Failed(error.to_string()));
@@ -402,8 +440,13 @@ impl ManagerInner {
     ///
     /// A failure reported by an already-replaced transport is ignored so a
     /// stale task cannot flap the newer connection.
-    fn fail_keepalive(self: &Arc<Self>, transport: &Arc<Transport>, error: &russh::Error) {
-        if !self.remove_transport(transport) {
+    fn fail_keepalive(
+        self: &Arc<Self>,
+        transport: &Arc<Transport>,
+        epoch: u64,
+        error: &russh::Error,
+    ) {
+        if transport.epoch() != epoch || !self.remove_transport(transport) {
             return;
         }
         self.publish(&transport.key, keepalive_failure_state(error));
@@ -411,10 +454,19 @@ impl ManagerInner {
     }
 
     /// A channel task ended: only a dead handle invalidates the transport.
-    fn note_channel_end(self: &Arc<Self>, transport: &Arc<Transport>, session: &ClientSession) {
-        if session.is_closed() {
+    fn note_channel_end(
+        self: &Arc<Self>,
+        transport: &Arc<Transport>,
+        session: &ClientSession,
+        epoch: u64,
+    ) {
+        if transport.epoch() == epoch && session.is_closed() {
             self.invalidate_transport(transport);
         }
+    }
+
+    fn has_channels_for(&self, key: &SshConnectionKey) -> bool {
+        lock(&self.channels).values().any(|handle| handle.key == *key)
     }
 
     /// Claims the reconnect slot for `key`. Returns `false` when a supervisor is
@@ -493,9 +545,14 @@ async fn run_reconnect(inner: &Arc<ManagerInner>, key: &SshConnectionKey) {
             return;
         }
 
+        // Nobody is listening anymore (all tabs closed): stop retrying.
+        if !inner.has_channels_for(key) {
+            return;
+        }
+
         let transport = inner.transport_entry(key);
         match inner.establish_session(&transport).await {
-            Ok((_session, _created)) => {
+            Ok((_session, _epoch, _created)) => {
                 // `establish_session` publishes nothing; this is the single
                 // `Connected` event of the reconnect cycle.
                 inner.publish(key, SshTransportState::Connected);
@@ -600,7 +657,8 @@ impl SshConnectionManager for RusshConnectionManager {
         let (input_tx, input_rx) = unbounded_channel();
 
         let transport = self.inner.transport_entry(key);
-        lock(&self.inner.channels).insert(id, ChannelHandle { input: input_tx, is_shell });
+        lock(&self.inner.channels)
+            .insert(id, ChannelHandle { key: key.clone(), input: input_tx, is_shell });
 
         let inner = Arc::clone(&self.inner);
         self.runtime.spawn(async move {
@@ -642,6 +700,14 @@ impl SshConnectionManager for RusshConnectionManager {
             .remove(&channel)
             .ok_or(SshManagerError::ChannelClosed(channel))?;
         let _ = handle.input.send(ChannelInput::Close);
+
+        if !self.inner.has_channels_for(&handle.key) {
+            let transport = lock(&self.inner.transports).remove(&handle.key);
+            if let Some(transport) = transport {
+                transport.request_keepalive_stop();
+                self.inner.publish(&handle.key, SshTransportState::Disconnected);
+            }
+        }
         Ok(())
     }
 
@@ -665,8 +731,8 @@ async fn run_channel(
     mut input: UnboundedReceiver<ChannelInput>,
     events: Sender<SshChannelEvent>,
 ) {
-    let session = match inner.ensure_session(&transport).await {
-        Ok(session) => session,
+    let (session, epoch) = match inner.ensure_session(&transport).await {
+        Ok(result) => result,
         Err(error) => {
             let _ = events.send(SshChannelEvent::Error(error.to_string()));
             let _ = events.send(SshChannelEvent::Eof);
@@ -676,21 +742,22 @@ async fn run_channel(
     };
 
     // Exactly one keepalive owner per transport, not per channel.
-    spawn_keepalive(&inner, &transport, Arc::clone(&session));
+    spawn_keepalive(&inner, &transport, Arc::clone(&session), epoch);
 
     let mut channel = match session.channel_open_session().await {
         Ok(channel) => channel,
         Err(error) => {
+            inner.note_channel_end(&transport, &session, epoch);
             let _ = events
                 .send(SshChannelEvent::Error(format!("no se pudo abrir el canal SSH: {error}")));
             let _ = events.send(SshChannelEvent::Eof);
-            inner.note_channel_end(&transport, &session);
             inner.remove_channel(id);
             return;
         }
     };
 
     if let Err(message) = setup_channel(&channel, &request).await {
+        inner.note_channel_end(&transport, &session, epoch);
         let _ = events.send(SshChannelEvent::Error(message));
         let _ = events.send(SshChannelEvent::Eof);
         let _ = channel.close().await;
@@ -755,9 +822,9 @@ async fn run_channel(
         }
     }
 
-    let _ = events.send(SshChannelEvent::Eof);
     let _ = channel.close().await;
-    inner.note_channel_end(&transport, &session);
+    inner.note_channel_end(&transport, &session, epoch);
+    let _ = events.send(SshChannelEvent::Eof);
     inner.remove_channel(id);
 }
 
@@ -776,6 +843,7 @@ fn spawn_keepalive(
     inner: &Arc<ManagerInner>,
     transport: &Arc<Transport>,
     session: Arc<ClientSession>,
+    epoch: u64,
 ) {
     if !transport.claim_keepalive() {
         return;
@@ -784,7 +852,7 @@ fn spawn_keepalive(
     let inner = Arc::clone(inner);
     let transport = Arc::clone(transport);
     tokio::spawn(async move {
-        run_keepalive(inner, transport, session).await;
+        run_keepalive(inner, transport, session, epoch).await;
     });
 }
 
@@ -801,17 +869,21 @@ async fn run_keepalive(
     inner: Arc<ManagerInner>,
     transport: Arc<Transport>,
     session: Arc<ClientSession>,
+    epoch: u64,
 ) {
     let interval = inner.keepalive_interval;
     loop {
         tokio::time::sleep(interval).await;
+        if transport.keepalive_should_stop() {
+            break;
+        }
         if !should_keepalive(session.is_closed()) {
             // The handle died without a keepalive error: still reconnect.
-            inner.invalidate_transport(&transport);
+            inner.note_channel_end(&transport, &session, epoch);
             break;
         }
         if let Err(error) = session.send_keepalive(true).await {
-            inner.fail_keepalive(&transport, &error);
+            inner.fail_keepalive(&transport, epoch, &error);
             break;
         }
     }
@@ -1146,7 +1218,7 @@ mod tests {
         let subscriber = manager.subscribe_transport();
         let transport = manager.inner.transport_entry(&key);
 
-        manager.inner.fail_keepalive(&transport, &russh::Error::SendError);
+        manager.inner.fail_keepalive(&transport, transport.epoch(), &russh::Error::SendError);
 
         let (_key, state) = subscriber
             .recv_timeout(Duration::from_secs(1))
@@ -1200,7 +1272,7 @@ mod tests {
         lock(&manager.inner.transports).insert(key.clone(), Arc::clone(&replacement));
         let subscriber = manager.subscribe_transport();
 
-        manager.inner.fail_keepalive(&stale, &russh::Error::SendError);
+        manager.inner.fail_keepalive(&stale, stale.epoch(), &russh::Error::SendError);
 
         assert_eq!(
             manager.transport_state(&key),
@@ -1280,8 +1352,14 @@ mod tests {
                 .expect("runtime");
         let subscriber = manager.subscribe_transport();
         let transport = manager.inner.transport_entry(&key);
+        // The supervisor must have a live channel to keep retrying.
+        let (input, _rx) = unbounded_channel();
+        lock(&manager.inner.channels).insert(
+            SshChannelId::new(999),
+            ChannelHandle { key: key.clone(), input, is_shell: true },
+        );
 
-        manager.inner.fail_keepalive(&transport, &russh::Error::SendError);
+        manager.inner.fail_keepalive(&transport, transport.epoch(), &russh::Error::SendError);
         assert!(manager.inner.reconnect_running(&key), "el fallo debe arrancar el supervisor");
 
         let mut states = Vec::new();

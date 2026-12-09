@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{mpsc::Receiver, Arc},
 };
 
@@ -12,8 +12,8 @@ use crate::{
     error::ApplicationError,
     ports::{
         Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
-        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, TerminalBackend,
-        TerminalEvent, TerminalSpec, WorkspaceInspector,
+        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, SshConfigImporter,
+        TerminalBackend, TerminalEvent, TerminalSpec, WorkspaceInspector,
     },
     views::HostView,
 };
@@ -278,6 +278,101 @@ impl CommandHandler<SetFavoriteHost> for SetFavoriteHostHandler {
         host.set_favorite(command.favorite, self.clock.now());
         self.hosts.save(&host)?;
         Ok(())
+    }
+}
+
+/// Outcome of an SSH config import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Imports the hosts declared in an OpenSSH client configuration.
+///
+/// Imported hosts get the `ssh-config` tag, no group and no secret: only the
+/// auth *method* (`Agent` or `PrivateKey`) is carried over.
+#[derive(Debug, Clone)]
+pub struct ImportSshConfig {
+    pub path: Option<String>,
+}
+
+impl Command for ImportSshConfig {
+    type Output = ImportReport;
+}
+
+pub struct ImportSshConfigHandler {
+    ssh_config: Arc<dyn SshConfigImporter>,
+    hosts: Arc<dyn HostRepository>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl ImportSshConfigHandler {
+    pub fn new(
+        ssh_config: Arc<dyn SshConfigImporter>,
+        hosts: Arc<dyn HostRepository>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { ssh_config, hosts, clock, ids }
+    }
+}
+
+impl CommandHandler<ImportSshConfig> for ImportSshConfigHandler {
+    fn handle(&self, command: ImportSshConfig) -> Result<ImportReport, ApplicationError> {
+        let path = command.path.as_deref().filter(|path| !path.trim().is_empty()).map(Path::new);
+        let candidates = self
+            .ssh_config
+            .load(path)
+            .map_err(|error| ApplicationError::InvalidInput(error.to_string()))?;
+
+        let now = self.clock.now();
+        let mut existing = self.hosts.list()?;
+        let mut report = ImportReport::default();
+
+        for candidate in candidates {
+            let host = match Host::create(
+                self.ids.host_id(),
+                NewHost {
+                    name: candidate.name.clone(),
+                    hostname: candidate.hostname,
+                    port: Some(candidate.port),
+                    username: candidate.username,
+                    auth: candidate.auth,
+                    tags: vec!["ssh-config".to_owned()],
+                    group: None,
+                },
+                now,
+            ) {
+                Ok(host) => host,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error}", candidate.name));
+                    continue;
+                }
+            };
+
+            let duplicated = existing.iter().any(|saved| {
+                saved.hostname() == host.hostname()
+                    && saved.port() == host.port()
+                    && saved.username() == host.username()
+            });
+            if duplicated {
+                report.skipped += 1;
+                continue;
+            }
+
+            match self.hosts.save(&host) {
+                Ok(()) => {
+                    report.imported += 1;
+                    existing.push(host);
+                }
+                Err(error) => report.errors.push(format!("{}: {error}", candidate.name)),
+            }
+        }
+
+        Ok(report)
     }
 }
 

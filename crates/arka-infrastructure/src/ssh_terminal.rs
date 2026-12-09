@@ -104,7 +104,15 @@ impl TerminalBackend for SshTerminalBackend {
             },
         );
 
-        if let Err(error) = spawn_forwarder(Arc::clone(&self.manager), key, channel_rx, events_tx) {
+        if let Err(error) = spawn_forwarder(
+            Arc::clone(&self.manager),
+            Arc::clone(&self.sessions),
+            session_id,
+            key,
+            channel,
+            channel_rx,
+            events_tx,
+        ) {
             lock_sessions(&self.sessions).remove(&session_id);
             let _ = self.manager.close_channel(channel);
             return Err(TerminalError::new(format!(
@@ -122,9 +130,9 @@ impl TerminalBackend for SshTerminalBackend {
                 .get_mut(&session_id)
                 .ok_or_else(|| TerminalError::not_found(session_id))?;
             if entry.reconnecting {
-                // The transport is down: input would only fail. The user keeps
-                // typing into the tab and the replayed shell starts empty.
-                return Ok(());
+                // The transport is down: fail loudly instead of silently
+                // dropping a command the chat already displayed.
+                return Err(TerminalError::new("sin conexión SSH: el comando no se envió"));
             }
             entry.channel
         };
@@ -185,14 +193,17 @@ fn lock_sessions(
 /// Spawns the event forwarder for one channel.
 fn spawn_forwarder(
     manager: Arc<dyn SshConnectionManager>,
+    sessions: Sessions,
+    session_id: SessionId,
     key: SshConnectionKey,
+    channel_id: SshChannelId,
     channel: Receiver<SshChannelEvent>,
     events: Sender<TerminalEvent>,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("arka-ssh-events".to_string())
-        .spawn(move || forward(manager, key, channel, events))
-        .map(|_| ())
+    std::thread::Builder::new().name("arka-ssh-events".to_string()).spawn(move || {
+        forward(manager, sessions, session_id, key, channel_id, channel, events);
+    })?;
+    Ok(())
 }
 
 /// Watches transport states and replays live shells after a reconnect.
@@ -255,7 +266,7 @@ fn fail_sessions(
 /// opening is skipped and its fresh channel is closed again.
 fn replay_sessions(
     manager: &Arc<dyn SshConnectionManager>,
-    sessions: &Mutex<HashMap<SessionId, SessionEntry>>,
+    sessions: &Sessions,
     key: &SshConnectionKey,
 ) {
     let pending: Vec<(SessionId, SshChannelRequest, Sender<TerminalEvent>)> =
@@ -268,25 +279,41 @@ fn replay_sessions(
     for (session_id, request, events) in pending {
         match manager.open_channel(key, request) {
             Ok((channel, receiver)) => {
-                let stored = {
+                let previous = {
                     let mut entries = lock_sessions(sessions);
                     match entries.get_mut(&session_id) {
                         Some(entry) if entry.key == *key && !entry.closed => {
+                            let previous = entry.channel;
                             entry.channel = channel;
                             entry.reconnecting = false;
-                            true
+                            Some(previous)
                         }
-                        _ => false,
+                        _ => None,
                     }
                 };
-                if !stored {
+                let Some(previous) = previous else {
                     // Closed while replaying: the new channel has no consumer.
                     let _ = manager.close_channel(channel);
                     continue;
+                };
+                if previous != channel {
+                    let _ = manager.close_channel(previous);
                 }
-                if spawn_forwarder(Arc::clone(manager), key.clone(), receiver, events.clone())
-                    .is_err()
+                if spawn_forwarder(
+                    Arc::clone(manager),
+                    Arc::clone(sessions),
+                    session_id,
+                    key.clone(),
+                    channel,
+                    receiver,
+                    events.clone(),
+                )
+                .is_err()
                 {
+                    let _ = manager.close_channel(channel);
+                    if let Some(entry) = lock_sessions(sessions).get_mut(&session_id) {
+                        entry.reconnecting = true;
+                    }
                     let _ = events.send(TerminalEvent::Error(
                         "no se pudo iniciar el hilo de eventos SSH".to_string(),
                     ));
@@ -328,11 +355,24 @@ fn transport_owns_disconnect(manager: &dyn SshConnectionManager, key: &SshConnec
 /// Maps manager events to terminal events until the channel ends.
 fn forward(
     manager: Arc<dyn SshConnectionManager>,
+    sessions: Sessions,
+    session_id: SessionId,
     key: SshConnectionKey,
+    channel_id: SshChannelId,
     channel: Receiver<SshChannelEvent>,
     events: Sender<TerminalEvent>,
 ) {
+    let is_current = || {
+        lock_sessions(&sessions)
+            .get(&session_id)
+            .is_some_and(|entry| entry.channel == channel_id && !entry.closed)
+    };
+
     for event in channel {
+        if !is_current() {
+            // A replayed channel replaced this one: ignore its late events.
+            return;
+        }
         let mapped = match event {
             SshChannelEvent::Connected => TerminalEvent::Connected,
             SshChannelEvent::Data(data) => TerminalEvent::Data(data),
@@ -350,7 +390,7 @@ fn forward(
 
     // The channel ended without an exit status. During a transport failure the
     // watcher owns the tab status; otherwise this was a normal shell exit.
-    if !transport_owns_disconnect(manager.as_ref(), &key) {
+    if is_current() && !transport_owns_disconnect(manager.as_ref(), &key) {
         let _ = events.send(TerminalEvent::Disconnected { reason: None });
     }
 }
@@ -641,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_and_resizes_are_buffered_while_reconnecting() {
+    fn writes_fail_and_resize_is_buffered_while_reconnecting() {
         let (fake, backend) = backend();
         let session = SessionId::new();
         let events = backend.open(session, remote_spec(HostId::new())).expect("abrir sesión");
@@ -653,7 +693,8 @@ mod tests {
             TerminalEvent::Reconnecting { attempt: 1, retry_in_ms: 500 }
         );
 
-        backend.write(session, b"noop\n").expect("escribir sin transporte");
+        let error = backend.write(session, b"noop\n").expect_err("escribir sin transporte");
+        assert!(error.to_string().contains("sin conexión"), "error inesperado: {error}");
         backend.resize(session, 120, 40).expect("redimensionar sin transporte");
         assert!(fake.writes().is_empty(), "un transporte caído no recibe datos");
         assert!(fake.resizes().is_empty(), "un canal muerto no se redimensiona");

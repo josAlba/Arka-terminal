@@ -13,7 +13,9 @@
 - [x] T11 SQLite: esquema, upsert, list ordenado, roundtrip.
 - [x] T12 Secretos: JSON atómico, `0600`, roundtrip y borrado.
 - [x] T13 UI: sidebar, búsqueda, tarjetas, modal y confirmación de borrado.
-- [ ] T14 Importar `~/.ssh/config` (ARK-104).
+- [x] T14 Importar `~/.ssh/config` (ARK-104). Parser `FileSshConfigImporter`
+  (Host/HostName/User/Port/IdentityFile, wildcards omitidos), comando
+  `ImportSshConfig` con reporte y botón en UI.
 - [ ] T15 Carpetas/grupos como entidades jerárquicas (backlog).
 - [x] T16 (ARK-101) duplicar host: dominio `Host::duplicate`, comando
   `DuplicateHost` con copia de secreto y acción «Duplicar» en UI.

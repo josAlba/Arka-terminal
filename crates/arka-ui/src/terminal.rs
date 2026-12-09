@@ -79,13 +79,24 @@ pub fn apply_lifecycle(status: TabStatus, event: &TerminalEvent) -> Option<(TabS
             TabStatus::Connected | TabStatus::Closed | TabStatus::Failed => None,
         },
         TerminalEvent::Reconnecting { attempt, .. } => {
-            Some((TabStatus::Reconnecting, format!("Reconectando (intento {attempt})…")))
+            if status.is_active() {
+                Some((TabStatus::Reconnecting, format!("Reconectando (intento {attempt})…")))
+            } else {
+                // A closed or failed tab must not be resurrected by a stale
+                // transport event.
+                None
+            }
         }
         TerminalEvent::Error(message) => Some((TabStatus::Failed, format!("Error: {message}"))),
-        TerminalEvent::Disconnected { reason } => Some((
-            TabStatus::Closed,
-            reason.clone().unwrap_or_else(|| "La sesión se ha cerrado.".to_owned()),
-        )),
+        TerminalEvent::Disconnected { reason } => match status {
+            // A fatal error is more informative than the generic close that the
+            // backend sends right after it.
+            TabStatus::Failed => None,
+            _ => Some((
+                TabStatus::Closed,
+                reason.clone().unwrap_or_else(|| "La sesión se ha cerrado.".to_owned()),
+            )),
+        },
         TerminalEvent::Data(_) => None,
     }
 }

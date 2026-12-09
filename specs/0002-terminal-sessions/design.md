@@ -137,13 +137,15 @@ Connected -> Disconnected -> Backoff { attempt, next_at } -> Reconnecting
                                                             -> Failed
 ```
 
-- Backoff exponencial acotado: base 500 ms, techo 30 s, jitter ±20 %.
-- `next_at: DateTime<Utc>` permite a la UI mostrar la cuenta atrás sin dormir.
+- Backoff exponencial acotado: base 500 ms, techo 30 s, jitter ±20 %, máximo 8
+  intentos; se detiene antes si no quedan canales.
+- `retry_in_ms` permite a la UI mostrar el próximo intento sin dormir.
 - El `sleep` ocurre en el runtime tokio del adaptador, nunca en el hilo egui.
-- Reintenta hasta `release`/cierre de la pestaña; entonces `Failed`/`Closed`.
-- `TerminalEvent` añade `Reconnecting { attempt, next_at }`; `TabStatus` añade
-  `Reconnecting`. `SessionStatus` de dominio **no** cambia: la reconexión es
-  estado de UI y no se persiste.
+- Reintenta hasta el presupuesto o el cierre de la pestaña; entonces
+  `Failed`/`Closed`.
+- `TerminalEvent` añade `Reconnecting { attempt, retry_in_ms }`; `TabStatus`
+  añade `Reconnecting`. `SessionStatus` de dominio **no** cambia: la reconexión
+  es estado de UI y no se persiste.
 - Al reconectar se reabren shell (proceso remoto nuevo, no se conserva estado) y
   los exec se reintentan en el siguiente sondeo.
 
