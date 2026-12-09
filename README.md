@@ -168,4 +168,4 @@ dibujan iniciales con el color de acento elegido.
 
 ## Licencia
 
-MIT. Ver [`LICENSE`](LICENSE).
+GPL-3.0-or-later. Ver [`LICENSE`](LICENSE).
