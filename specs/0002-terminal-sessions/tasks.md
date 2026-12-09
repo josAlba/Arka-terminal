@@ -14,8 +14,9 @@
 - [ ] T12 (rojo) reconexión con backoff (ARK-202).
 - [x] T13 Agente SSH (ARK-203). Implementado con `AgentClient`; pendiente test
   end-to-end (ARK-901).
-- [x] T14 `known_hosts` estricto (ARK-204). Implementado con TOFU/strict/strict
-  configurable; pendiente prompt interactivo.
+- [x] T14 `known_hosts` estricto (ARK-204). Implementado con TOFU/strict
+  configurable; el rechazo incluye la huella `SHA256:…`. Pendiente prompt
+  interactivo.
 - [x] T15 Keepalive y detección de red caída (ARK-205). Owner único por
   transporte, `send_keepalive(true)` cada 30 s y `Failed` + retirada al fallar.
   La reconexión automática queda en T19.

@@ -138,7 +138,9 @@ dibujan iniciales con el color de acento elegido.
   - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;
   - `strict`: exige que el host ya esté en `known_hosts`;
   - `insecure`: acepta cualquier clave (solo desarrollo).
-  Aún **no hay prompt interactivo** para confirmar una clave nueva o cambiada.
+  Aún **no hay prompt interactivo** para confirmar una clave nueva o cambiada,
+  pero los errores de rechazo muestran la huella `SHA256:…` de la clave ofrecida
+  para que puedas verificarla y editar `known_hosts`.
 - No se registran secretos en logs.
 
 ### Variables de entorno

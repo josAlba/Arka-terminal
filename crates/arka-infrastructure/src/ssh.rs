@@ -9,7 +9,7 @@ use arka_application::RemoteAuth;
 use russh::keys::{
     agent::client::{AgentClient, AgentStream},
     known_hosts::{check_known_hosts_path, learn_known_hosts_path},
-    PublicKey, PublicKeyOrCertificate,
+    HashAlg, PublicKey, PublicKeyOrCertificate,
 };
 
 /// Environment variable that selects how server host keys are verified.
@@ -68,6 +68,14 @@ fn default_known_hosts_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ssh").join("known_hosts"))
 }
 
+/// SHA-256 fingerprint of an offered host key, formatted as `SHA256:<base64>`.
+///
+/// A fingerprint is public information: unlike key material it is safe to show
+/// so the user can compare the offered key with their own records.
+fn host_key_fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
 /// Applies `policy` to `key`, learning it for TOFU when appropriate.
 ///
 /// `known_hosts` is the path to the `known_hosts` file. This is a separate
@@ -86,27 +94,29 @@ fn verify_host_key(
         return HostKeyOutcome::AcceptedInsecure;
     }
 
+    let fingerprint = host_key_fingerprint(key);
+
     let Some(path) = known_hosts else {
         return HostKeyOutcome::Rejected(format!(
-            "no se pudo localizar ~/.ssh/known_hosts (falta HOME): no se puede verificar la host key de {host}:{port}; defina HOME o use {HOST_KEY_POLICY_ENV}=insecure solo en desarrollo"
+            "no se pudo localizar ~/.ssh/known_hosts (falta HOME): no se puede verificar la host key de {host}:{port} (huella {fingerprint}); defina HOME o use {HOST_KEY_POLICY_ENV}=insecure solo en desarrollo"
         ));
     };
 
     match check_known_hosts_path(host, port, key, path) {
         Ok(true) => HostKeyOutcome::Accepted,
         Ok(false) if policy == HostKeyPolicy::Strict => HostKeyOutcome::Rejected(format!(
-            "host key desconocida para {host}:{port} (política strict): no está en {}",
+            "host key desconocida para {host}:{port} (política strict, huella {fingerprint}): no está en {}",
             path.display()
         )),
         Ok(false) => match learn_known_hosts_path(host, port, key, path) {
             Ok(()) => HostKeyOutcome::Accepted,
             Err(error) => HostKeyOutcome::Rejected(format!(
-                "no se pudo guardar la host key de {host}:{port} en {}: {error}",
+                "no se pudo guardar la host key de {host}:{port} (huella {fingerprint}) en {}: {error}",
                 path.display()
             )),
         },
         Err(error) => HostKeyOutcome::Rejected(format!(
-            "la host key de {host}:{port} no coincide con {}: {error}",
+            "la host key de {host}:{port} (huella {fingerprint}) no coincide con {}: {error}",
             path.display()
         )),
     }
@@ -332,6 +342,11 @@ mod tests {
         russh::keys::parse_public_key_base64(base64).expect("fixture must be a valid public key")
     }
 
+    /// SHA-256 fingerprint as `SHA256:<base64>`, computed from the fixture key.
+    fn sha256_fingerprint(key: &PublicKey) -> String {
+        key.fingerprint(HashAlg::Sha256).to_string()
+    }
+
     /// Temporary directory removed on drop.
     struct TempDir(PathBuf);
 
@@ -391,7 +406,14 @@ mod tests {
             &key,
             Some(&dir.known_hosts()),
         ) {
-            HostKeyOutcome::Rejected(reason) => assert!(reason.contains("strict")),
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("strict"));
+                assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
+                assert!(
+                    reason.contains(&sha256_fingerprint(&key)),
+                    "fingerprint does not match offered key: {reason}"
+                );
+            }
             other => panic!("expected rejection, got {other:?}"),
         }
     }
@@ -413,18 +435,24 @@ mod tests {
     fn strict_rejects_changed_key() {
         let dir = TempDir::new("strict-changed");
         let path = dir.known_hosts();
-        learn_known_hosts_path("example.com", 2222, &test_key(KEY_A), &path).expect("learn key");
+        let stored = test_key(KEY_A);
+        let offered = test_key(KEY_B);
+        learn_known_hosts_path("example.com", 2222, &stored, &path).expect("learn key");
 
-        assert!(matches!(
-            verify_host_key(
-                HostKeyPolicy::Strict,
-                "example.com",
-                2222,
-                &test_key(KEY_B),
-                Some(&path)
-            ),
-            HostKeyOutcome::Rejected(_)
-        ));
+        match verify_host_key(HostKeyPolicy::Strict, "example.com", 2222, &offered, Some(&path)) {
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
+                assert!(
+                    reason.contains(&sha256_fingerprint(&offered)),
+                    "fingerprint does not match offered key: {reason}"
+                );
+                assert!(
+                    !reason.contains(&sha256_fingerprint(&stored)),
+                    "reason must not show the stored key's fingerprint: {reason}"
+                );
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
     }
 
     #[test]
@@ -449,11 +477,41 @@ mod tests {
             HostKeyOutcome::Accepted
         );
 
-        // A different key for the same host is a changed key: reject.
-        assert!(matches!(
-            verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key_b, Some(&path)),
-            HostKeyOutcome::Rejected(_)
-        ));
+        // A different key for the same host is a changed key: reject with the
+        // fingerprint so the user can compare it out of band.
+        match verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key_b, Some(&path)) {
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
+                assert!(
+                    reason.contains(&sha256_fingerprint(&key_b)),
+                    "fingerprint does not match offered key: {reason}"
+                );
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tofu_reports_fingerprint_when_learning_fails() {
+        let dir = TempDir::new("tofu-learn-fail");
+        // A regular file where the parent directory should be makes both the
+        // lookup miss and `learn_known_hosts_path` fail.
+        let blocker = dir.0.join("blocker");
+        std::fs::write(&blocker, b"").expect("create blocker file");
+        let path = blocker.join("known_hosts");
+        let key = test_key(KEY_A);
+
+        match verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key, Some(&path)) {
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("no se pudo guardar"), "unexpected reason: {reason}");
+                assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
+                assert!(
+                    reason.contains(&sha256_fingerprint(&key)),
+                    "fingerprint does not match offered key: {reason}"
+                );
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
     }
 
     #[test]

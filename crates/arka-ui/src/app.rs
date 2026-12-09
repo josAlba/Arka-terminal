@@ -26,6 +26,7 @@ use crate::{
 pub struct ArkaApp {
     application: Arc<Application>,
     data_dir: PathBuf,
+    startup_warnings: Vec<String>,
     profile: Option<ProfileView>,
     onboarding: Option<ProfileDraft>,
     profile_editor: Option<ProfileDraft>,
@@ -170,6 +171,7 @@ fn tab_git_target(tab: &SessionTab) -> Option<GitTarget> {
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         theme::install(&cc.egui_ctx);
+        let startup_warnings = runtime.warnings;
         let application = runtime.application;
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
@@ -177,6 +179,7 @@ impl ArkaApp {
         let mut app = Self {
             application,
             data_dir: runtime.data_dir,
+            startup_warnings,
             profile,
             onboarding,
             profile_editor: None,
@@ -1178,6 +1181,13 @@ impl ArkaApp {
         }
     }
 
+    fn render_startup_warning(&mut self, ui: &mut Ui) {
+        if let Some(path) = startup_warning_banner(ui, &mut self.startup_warnings) {
+            ui.ctx().copy_text(path);
+            self.info("Ruta del respaldo copiada al portapapeles.");
+        }
+    }
+
     fn render_toast(&mut self, ctx: &egui::Context) {
         let Some(toast) = &self.toast else {
             return;
@@ -1223,6 +1233,8 @@ impl eframe::App for ArkaApp {
                 self.toast = None;
             }
         }
+
+        self.render_startup_warning(ui);
 
         if self.profile.is_none() {
             self.render_onboarding(ui);
@@ -1322,6 +1334,63 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));
 }
 
+/// Extracts the backup path from a database-recovery warning.
+#[must_use]
+fn warning_backup_path(warning: &str) -> Option<&str> {
+    warning
+        .split_once("se conservó en ")
+        .map(|(_, path)| path.trim().trim_end_matches('.').trim())
+        .filter(|path| !path.is_empty())
+}
+
+fn dismiss_startup_warning(warnings: &mut Vec<String>) {
+    if !warnings.is_empty() {
+        warnings.remove(0);
+    }
+}
+
+/// Renders the first startup warning and returns the backup path when the user
+/// asks to copy it. Returns `None` when there is nothing to show.
+fn startup_warning_banner(ui: &mut Ui, warnings: &mut Vec<String>) -> Option<String> {
+    let warning = warnings.first()?.clone();
+    let path = warning_backup_path(&warning).map(str::to_owned);
+    let mut copy = None;
+    let mut dismiss = false;
+
+    egui::Panel::top("startup-warning").show(ui, |ui| {
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(
+                theme::AMBER.r(),
+                theme::AMBER.g(),
+                theme::AMBER.b(),
+                30,
+            ))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Aviso").small().strong().color(theme::AMBER));
+                    ui.label(RichText::new(&warning).small().color(theme::TEXT));
+                    if let Some(path) = &path {
+                        ui.label(RichText::new(path).small().monospace().color(theme::MUTED));
+                        if ui.small_button("Ver copia").clicked() {
+                            copy = Some(path.clone());
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Entendido").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+    });
+
+    if dismiss {
+        dismiss_startup_warning(warnings);
+    }
+    copy
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::PathBuf, sync::mpsc};
@@ -1343,6 +1412,83 @@ mod tests {
         );
         tab.cwd = cwd.map(PathBuf::from);
         tab
+    }
+
+    fn flatten_shape(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten_shape(s, out)),
+            other => out.push(other),
+        }
+    }
+
+    /// Runs the startup banner headlessly for one frame and returns its shapes.
+    fn banner_shapes(warnings: &mut Vec<String>) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = startup_warning_banner(ui, warnings);
+        });
+        let mut shapes = Vec::new();
+        for clipped in std::mem::take(&mut output.shapes) {
+            flatten_shape(clipped.shape, &mut shapes);
+        }
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
+    fn has_text(shapes: &[egui::Shape], text: &str) -> bool {
+        shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t) if t.galley.text() == text))
+    }
+
+    #[test]
+    fn recovery_warning_exposes_the_backup_path() {
+        let warning = "Se recuperó una base de datos corrupta. El archivo original se conservó en \
+                       /tmp/arka.db.corrupt-1700000000.";
+        assert_eq!(
+            warning_backup_path(warning),
+            Some("/tmp/arka.db.corrupt-1700000000"),
+            "la ruta del respaldo debe poder mostrarse aparte"
+        );
+    }
+
+    #[test]
+    fn unrelated_warnings_have_no_backup_path() {
+        assert!(warning_backup_path("El keyring no está disponible.").is_none());
+        assert!(warning_backup_path("Se recuperó una base de datos corrupta.").is_none());
+    }
+
+    #[test]
+    fn banner_shows_the_first_warning_and_its_backup_path() {
+        let warning = "Se recuperó una base de datos corrupta. El archivo original se conservó en \
+                       /tmp/arka.db.corrupt-1700000000.";
+        let mut warnings = vec![warning.to_owned(), "otro aviso pendiente".to_owned()];
+
+        let shapes = banner_shapes(&mut warnings);
+
+        assert!(has_text(&shapes, warning), "el banner debe mostrar el primer aviso");
+        assert!(!has_text(&shapes, "otro aviso pendiente"), "solo se muestra un aviso a la vez");
+        assert!(has_text(&shapes, "/tmp/arka.db.corrupt-1700000000"));
+        assert!(has_text(&shapes, "Ver copia"));
+        assert!(has_text(&shapes, "Entendido"));
+    }
+
+    #[test]
+    fn banner_is_invisible_without_warnings() {
+        let mut warnings: Vec<String> = Vec::new();
+        let shapes = banner_shapes(&mut warnings);
+        assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(_))));
+    }
+
+    #[test]
+    fn dismissing_a_warning_advances_to_the_next_one() {
+        let mut warnings = vec!["primero".to_owned(), "segundo".to_owned()];
+        dismiss_startup_warning(&mut warnings);
+        assert_eq!(warnings, vec!["segundo".to_owned()]);
+
+        dismiss_startup_warning(&mut warnings);
+        assert!(warnings.is_empty(), "descartar el último aviso lo elimina");
+
+        dismiss_startup_warning(&mut warnings);
+        assert!(warnings.is_empty(), "descartar sin avisos es inocuo");
     }
 
     fn panel_with_context(target: GitTarget) -> GitPanel {

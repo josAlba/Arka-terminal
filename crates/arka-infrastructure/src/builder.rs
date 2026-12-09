@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{mpsc::Receiver, Arc, Mutex},
 };
 
@@ -44,6 +44,24 @@ pub enum BootstrapError {
 pub struct ArkaRuntime {
     pub application: Arc<Application>,
     pub data_dir: PathBuf,
+    /// Non-fatal problems found during startup, in Spanish, ready to display.
+    pub warnings: Vec<String>,
+}
+
+/// Spanish warning for a corrupt database that was moved aside and replaced by
+/// a fresh one. The original bytes are kept at `path`.
+#[must_use]
+pub fn recovery_warning(path: &Path) -> String {
+    format!(
+        "Se recuperó una base de datos corrupta. El archivo original se conservó en {}.",
+        path.display()
+    )
+}
+
+/// Startup warnings derived from the store state. Empty on a normal open.
+#[must_use]
+fn startup_warnings(recovered: Option<&Path>) -> Vec<String> {
+    recovered.map(recovery_warning).into_iter().collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +147,9 @@ impl TerminalBackend for TerminalRouter {
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let data_dir = ensure_data_dir()?;
     let store = Arc::new(SqliteStore::open(&database_path())?);
+    // Read the recovery marker before the store is moved into the application
+    // dependencies: the backup path is the only trace left of a corrupted file.
+    let warnings = startup_warnings(store.recovered_from());
     let secrets = Arc::new(fallback_store(secrets_path())?);
 
     let auth_resolver = Arc::new(RepositoryAuthResolver::new(store.clone(), secrets.clone()));
@@ -165,5 +186,39 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         ssh_config,
     });
 
-    Ok(ArkaRuntime { application: Arc::new(application), data_dir })
+    Ok(ArkaRuntime { application: Arc::new(application), data_dir, warnings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn recovery_warning_names_the_backup_path() {
+        let path = Path::new("/home/dev/.local/share/arka/arka.db.corrupt-1700000000");
+        let warning = recovery_warning(path);
+
+        assert!(warning.contains("recuper"), "el aviso debe explicar la recuperación: {warning}");
+        assert!(warning.contains("corrupta"), "el aviso debe nombrar la corrupción: {warning}");
+        assert!(
+            warning.contains(&path.display().to_string()),
+            "el aviso debe incluir la ruta del respaldo: {warning}"
+        );
+    }
+
+    #[test]
+    fn normal_startup_produces_no_warnings() {
+        assert!(startup_warnings(None).is_empty());
+    }
+
+    #[test]
+    fn recovery_startup_produces_a_single_warning() {
+        let path = Path::new("/tmp/arka.db.corrupt-1700000000");
+        let warnings = startup_warnings(Some(path));
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("recuper"));
+        assert!(warnings[0].contains(&path.display().to_string()));
+    }
 }
