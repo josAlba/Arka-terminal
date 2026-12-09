@@ -17,7 +17,7 @@ use chrono::Utc;
 use russh::ChannelMsg;
 use sysinfo::System;
 
-use crate::ssh;
+use crate::{host_key_prompt::HostKeyPrompter, ssh};
 
 /// Upper bound for one metrics probe over a shared exec channel. The remote
 /// script sleeps 0.25 s, so this only trips on a hung transport.
@@ -48,17 +48,34 @@ awk '{ printf "ARKA_UPTIME=%d\n", $1 }' /proc/uptime
 pub struct SystemMetricsProbe {
     manager: Arc<dyn SshConnectionManager>,
     runtime: tokio::runtime::Runtime,
+    /// Prompter used by the short-lived fallback; `None` keeps TOFU auto-learn.
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
 }
 
 impl SystemMetricsProbe {
     pub fn new(manager: Arc<dyn SshConnectionManager>) -> Result<Self, ProbeError> {
+        Self::build(manager, None)
+    }
+
+    /// Builds the probe with an interactive host-key prompter.
+    pub fn with_prompter(
+        manager: Arc<dyn SshConnectionManager>,
+        prompter: Arc<dyn HostKeyPrompter>,
+    ) -> Result<Self, ProbeError> {
+        Self::build(manager, Some(prompter))
+    }
+
+    fn build(
+        manager: Arc<dyn SshConnectionManager>,
+        prompter: Option<Arc<dyn HostKeyPrompter>>,
+    ) -> Result<Self, ProbeError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .thread_name("arka-metrics")
             .build()
             .map_err(|error| ProbeError::new(error.to_string()))?;
-        Ok(Self { manager, runtime })
+        Ok(Self { manager, runtime, prompter })
     }
 
     /// Probes the remote host over the shared transport, falling back to a
@@ -71,7 +88,7 @@ impl SystemMetricsProbe {
             Err(ProbeFailure::Output(error)) => Err(error),
             Err(ProbeFailure::Transport(shared_error)) => self
                 .runtime
-                .block_on(probe_short_connection(host, auth))
+                .block_on(probe_short_connection(host, auth, self.prompter.clone()))
                 .map_err(|error| {
                     ProbeError::new(format!(
                         "no se pudo reutilizar el transporte SSH ({shared_error}); conexión corta: {error:#}"
@@ -221,13 +238,17 @@ fn probe_local() -> Result<ServerMetrics, ProbeError> {
 /// channel failure or probe timeout) so a transient manager problem does not
 /// leave the metrics panel empty. It costs one handshake per probe, which is
 /// exactly what ARK-301 removes from the steady state.
-async fn probe_short_connection(host: &Host, auth: &RemoteAuth) -> Result<ServerMetrics> {
+async fn probe_short_connection(
+    host: &Host,
+    auth: &RemoteAuth,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
+) -> Result<ServerMetrics> {
     let started = Instant::now();
     // Bound the handshake too: the manager already caps it, but the fallback
     // path must not hang on a silent network either (ARK-010).
     let session = tokio::time::timeout(
         ssh::CONNECT_TIMEOUT,
-        ssh::connect(host.hostname(), host.port(), host.username(), auth),
+        ssh::connect(host.hostname(), host.port(), host.username(), auth, prompter),
     )
     .await
     .map_err(|_| {

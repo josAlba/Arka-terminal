@@ -14,6 +14,7 @@
 
 pub mod builder;
 pub mod clock;
+pub mod host_key_prompt;
 pub mod local_terminal;
 pub mod metrics;
 pub mod paths;
@@ -28,6 +29,10 @@ pub mod workspace;
 
 pub use builder::{bootstrap, ArkaRuntime, BootstrapError};
 pub use clock::{SystemClock, UuidIds};
+pub use host_key_prompt::{
+    prompt_channel, HostKeyChallenge, HostKeyDecision, HostKeyPromptRequest, HostKeyPrompter,
+    HostKeyStatus,
+};
 pub use local_terminal::LocalPtyBackend;
 pub use metrics::SystemMetricsProbe;
 pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};

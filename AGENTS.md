@@ -111,7 +111,7 @@ Alias: `cargo xt`, `cargo xci`.
   preferente (con fallback al archivo si no está disponible).
 - Verificación de host key SSH: `known_hosts` con `tofu` (default), `strict` o
   `insecure` vía `ARKA_SSH_HOST_KEY_POLICY`; los rechazos muestran `SHA256:…`.
-  No hay prompt interactivo todavía.
+  TOFU pide confirmación en un modal; `strict` no aprende nunca.
 - Reconnect/keepalive: un transporte por host, keepalive único y replay de
   shells; el estado del proceso remoto no se conserva.
 - No añadir telemetría, red no solicitada ni dependencias que llamen a casa.

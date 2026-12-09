@@ -53,7 +53,10 @@ use tokio::{
     time::error::Elapsed,
 };
 
-use crate::ssh::{self, ClientSession};
+use crate::{
+    host_key_prompt::HostKeyPrompter,
+    ssh::{self, ClientSession},
+};
 
 /// Locks a `std::sync::Mutex` without panicking on poisoning.
 ///
@@ -370,6 +373,8 @@ struct ManagerInner {
     reconnect: ReconnectPolicy,
     /// Keys with a live reconnect supervisor; prevents duplicate retries.
     reconnecting: Mutex<HashSet<SshConnectionKey>>,
+    /// Optional interactive host-key confirmation; `None` keeps TOFU auto-learn.
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
 }
 
 impl ManagerInner {
@@ -378,6 +383,7 @@ impl ManagerInner {
         keepalive_interval: Duration,
         reconnect: ReconnectPolicy,
         runtime: tokio::runtime::Handle,
+        prompter: Option<Arc<dyn HostKeyPrompter>>,
     ) -> Self {
         Self {
             resolver,
@@ -390,6 +396,7 @@ impl ManagerInner {
             keepalive_interval,
             reconnect,
             reconnecting: Mutex::new(HashSet::new()),
+            prompter,
         }
     }
 
@@ -424,7 +431,7 @@ impl ManagerInner {
         let session = map_connect_result(
             tokio::time::timeout(
                 ssh::CONNECT_TIMEOUT,
-                ssh::connect(&key.hostname, key.port, &key.username, &auth),
+                ssh::connect(&key.hostname, key.port, &key.username, &auth, self.prompter.clone()),
             )
             .await,
             &key.hostname,
@@ -662,7 +669,24 @@ impl RusshConnectionManager {
     ///
     /// Returns the runtime build error when the worker threads cannot start.
     pub fn new(resolver: Arc<RepositoryAuthResolver>) -> std::io::Result<Self> {
-        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL, ReconnectPolicy::default())
+        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL, ReconnectPolicy::default(), None)
+    }
+
+    /// Builds the manager with an interactive host-key prompter.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build error when the worker threads cannot start.
+    pub fn with_prompter(
+        resolver: Arc<RepositoryAuthResolver>,
+        prompter: Arc<dyn HostKeyPrompter>,
+    ) -> std::io::Result<Self> {
+        Self::build(
+            resolver,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            ReconnectPolicy::default(),
+            Some(prompter),
+        )
     }
 
     /// Builds the manager with a custom keepalive interval.
@@ -678,7 +702,7 @@ impl RusshConnectionManager {
         resolver: Arc<RepositoryAuthResolver>,
         interval: Duration,
     ) -> std::io::Result<Self> {
-        Self::build(resolver, interval, ReconnectPolicy::default())
+        Self::build(resolver, interval, ReconnectPolicy::default(), None)
     }
 
     /// Builds the manager with a custom keepalive interval and reconnect policy.
@@ -694,13 +718,14 @@ impl RusshConnectionManager {
         keepalive_interval: Duration,
         reconnect: ReconnectPolicy,
     ) -> std::io::Result<Self> {
-        Self::build(resolver, keepalive_interval, reconnect)
+        Self::build(resolver, keepalive_interval, reconnect, None)
     }
 
     fn build(
         resolver: Arc<RepositoryAuthResolver>,
         keepalive_interval: Duration,
         reconnect: ReconnectPolicy,
+        prompter: Option<Arc<dyn HostKeyPrompter>>,
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -710,7 +735,13 @@ impl RusshConnectionManager {
         let handle = runtime.handle().clone();
         Ok(Self {
             runtime,
-            inner: Arc::new(ManagerInner::new(resolver, keepalive_interval, reconnect, handle)),
+            inner: Arc::new(ManagerInner::new(
+                resolver,
+                keepalive_interval,
+                reconnect,
+                handle,
+                prompter,
+            )),
         })
     }
 }

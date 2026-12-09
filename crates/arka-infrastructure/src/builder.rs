@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::{
     clock::{SystemClock, UuidIds},
+    host_key_prompt::{prompt_channel, HostKeyPromptRequest},
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
     paths::{database_path, ensure_data_dir, secrets_path},
@@ -46,6 +47,8 @@ pub struct ArkaRuntime {
     pub data_dir: PathBuf,
     /// Non-fatal problems found during startup, in Spanish, ready to display.
     pub warnings: Vec<String>,
+    /// Pending SSH host-key confirmations the UI must answer (ARK-204P).
+    pub host_key_prompts: Receiver<HostKeyPromptRequest>,
 }
 
 /// Spanish warning for a corrupt database that was moved aside and replaced by
@@ -166,8 +169,12 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let warnings = startup_warnings(store.recovered_from(), secrets.keyring_available());
 
     let auth_resolver = Arc::new(RepositoryAuthResolver::new(store.clone(), secrets.clone()));
+    // One channel shared by every SSH transport: the UI drains it each frame.
+    // With no UI (tests, headless), dropping the receiver makes TOFU auto-learn
+    // because those transports are built without a prompter.
+    let (prompter, host_key_prompts) = prompt_channel();
     let ssh_manager: Arc<dyn SshConnectionManager> =
-        Arc::new(RusshConnectionManager::new(auth_resolver)?);
+        Arc::new(RusshConnectionManager::with_prompter(auth_resolver, Arc::clone(&prompter))?);
 
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
         Arc::new(LocalPtyBackend::new()),
@@ -176,7 +183,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // Metrics reuse the same connection manager as the terminal: one transport
     // per host, an exec channel per poll (ARK-301).
     let metrics: Arc<dyn MetricsProbe> =
-        Arc::new(SystemMetricsProbe::new(Arc::clone(&ssh_manager))?);
+        Arc::new(SystemMetricsProbe::with_prompter(Arc::clone(&ssh_manager), prompter)?);
     let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);
     // Remote git context reuses the same transport: an exec channel per
     // inspection (ARK-601).
@@ -199,7 +206,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         ssh_config,
     });
 
-    Ok(ArkaRuntime { application: Arc::new(application), data_dir, warnings })
+    Ok(ArkaRuntime { application: Arc::new(application), data_dir, warnings, host_key_prompts })
 }
 
 #[cfg(test)]

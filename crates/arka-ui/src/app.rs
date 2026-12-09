@@ -13,6 +13,7 @@ use arka_application::{
     SetFavoriteHost,
 };
 use arka_domain::{HostId, WorkspaceContext};
+use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
 use eframe::CreationContext;
 use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -27,6 +28,8 @@ pub struct ArkaApp {
     application: Arc<Application>,
     data_dir: PathBuf,
     startup_warnings: Vec<String>,
+    host_key_prompts: Receiver<HostKeyPromptRequest>,
+    pending_host_key: Option<HostKeyPromptRequest>,
     profile: Option<ProfileView>,
     onboarding: Option<ProfileDraft>,
     profile_editor: Option<ProfileDraft>,
@@ -172,6 +175,7 @@ impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         theme::install(&cc.egui_ctx);
         let startup_warnings = runtime.warnings;
+        let host_key_prompts = runtime.host_key_prompts;
         let application = runtime.application;
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
@@ -180,6 +184,8 @@ impl ArkaApp {
             application,
             data_dir: runtime.data_dir,
             startup_warnings,
+            host_key_prompts,
+            pending_host_key: None,
             profile,
             onboarding,
             profile_editor: None,
@@ -933,6 +939,93 @@ impl ArkaApp {
         self.render_host_editor(ctx);
         self.render_profile_editor(ctx);
         self.render_delete_confirm(ctx);
+        self.render_host_key_prompt(ctx);
+    }
+
+    fn poll_host_key_prompts(&mut self) {
+        loop {
+            match self.host_key_prompts.try_recv() {
+                Ok(request) => {
+                    if self.pending_host_key.is_none() {
+                        self.pending_host_key = Some(request);
+                    } else {
+                        // Only one confirmation at a time; fail closed for the
+                        // others instead of leaving their handshakes hanging.
+                        let _ = request.respond.send(HostKeyDecision::Reject);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn render_host_key_prompt(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.pending_host_key.take() else {
+            return;
+        };
+        let challenge = &request.challenge;
+        let (status, warning) = match challenge.status {
+            HostKeyStatus::Unknown => (
+                "clave nueva",
+                "Este host no estaba en known_hosts. Compara la huella con la que \
+                 conozcas del servidor antes de confiar.",
+            ),
+            HostKeyStatus::Changed => (
+                "la clave ha cambiado",
+                "La clave ofrecida no coincide con la guardada. Podría ser un \
+                 servidor reinstalado o un ataque; verifica la huella antes de \
+                 reemplazarla.",
+            ),
+        };
+        let mut decision = None;
+
+        egui::Window::new("Verificación de host key")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new(format!("{}:{}", challenge.host, challenge.port))
+                        .strong()
+                        .size(16.0),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Estado").small().color(theme::MUTED));
+                    theme::chip(ui, status, theme::AMBER);
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Huella SHA-256").small().color(theme::MUTED));
+                ui.label(RichText::new(&challenge.fingerprint).monospace().color(theme::TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Archivo").small().color(theme::MUTED));
+                ui.label(
+                    RichText::new(&challenge.known_hosts_path)
+                        .small()
+                        .monospace()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(warning).small().color(theme::AMBER));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Confiar y guardar").clicked() {
+                        decision = Some(HostKeyDecision::Accept);
+                    }
+                    if ui.button("Rechazar").clicked() {
+                        decision = Some(HostKeyDecision::Reject);
+                    }
+                });
+            });
+
+        match decision {
+            Some(decision) => {
+                let _ = request.respond.send(decision);
+            }
+            None => self.pending_host_key = Some(request),
+        }
     }
 
     fn render_host_editor(&mut self, ctx: &egui::Context) {
@@ -1214,6 +1307,7 @@ impl eframe::App for ArkaApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_host_key_prompts();
         let mut cwds = Vec::new();
         for tab in &mut self.tabs {
             cwds.extend(tab.poll_events());

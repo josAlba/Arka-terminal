@@ -8,9 +8,11 @@ use anyhow::{bail, Context, Result};
 use arka_application::RemoteAuth;
 use russh::keys::{
     agent::client::{AgentClient, AgentStream},
-    known_hosts::{check_known_hosts_path, learn_known_hosts_path},
+    known_hosts::{check_known_hosts_path, known_host_keys_path, learn_known_hosts_path},
     HashAlg, PublicKey, PublicKeyOrCertificate,
 };
+
+use crate::host_key_prompt::{HostKeyChallenge, HostKeyDecision, HostKeyPrompter, HostKeyStatus};
 
 /// Environment variable that selects how server host keys are verified.
 const HOST_KEY_POLICY_ENV: &str = "ARKA_SSH_HOST_KEY_POLICY";
@@ -87,12 +89,17 @@ fn host_key_fingerprint(key: &PublicKey) -> String {
 ///
 /// `known_hosts` is the path to the `known_hosts` file. This is a separate
 /// parameter so tests can use a temporary file instead of the real one.
+///
+/// When `prompter` is present, TOFU asks before learning an unknown key or
+/// replacing a changed one; without it, the historical auto-learn behaviour is
+/// preserved (unit tests, headless runs). `Strict` never prompts.
 fn verify_host_key(
     policy: HostKeyPolicy,
     host: &str,
     port: u16,
     key: &PublicKey,
     known_hosts: Option<&Path>,
+    prompter: Option<&dyn HostKeyPrompter>,
 ) -> HostKeyOutcome {
     if policy == HostKeyPolicy::Insecure {
         eprintln!(
@@ -108,25 +115,106 @@ fn verify_host_key(
             "no se pudo localizar ~/.ssh/known_hosts (falta HOME): no se puede verificar la host key de {host}:{port} (huella {fingerprint}); defina HOME o use {HOST_KEY_POLICY_ENV}=insecure solo en desarrollo"
         ));
     };
+    let path_label = path.display().to_string();
 
     match check_known_hosts_path(host, port, key, path) {
         Ok(true) => HostKeyOutcome::Accepted,
         Ok(false) if policy == HostKeyPolicy::Strict => HostKeyOutcome::Rejected(format!(
-            "host key desconocida para {host}:{port} (política strict, huella {fingerprint}): no está en {}",
-            path.display()
+            "host key desconocida para {host}:{port} (política strict, huella {fingerprint}): no está en {path_label}"
         )),
-        Ok(false) => match learn_known_hosts_path(host, port, key, path) {
-            Ok(()) => HostKeyOutcome::Accepted,
-            Err(error) => HostKeyOutcome::Rejected(format!(
-                "no se pudo guardar la host key de {host}:{port} (huella {fingerprint}) en {}: {error}",
-                path.display()
-            )),
-        },
+        Ok(false) => {
+            let Some(prompter) = prompter else {
+                return learn_unknown_host(host, port, key, &fingerprint, path);
+            };
+            let challenge = HostKeyChallenge {
+                host: host.to_string(),
+                port,
+                fingerprint: fingerprint.clone(),
+                status: HostKeyStatus::Unknown,
+                known_hosts_path: path_label.clone(),
+            };
+            match prompter.prompt(challenge) {
+                HostKeyDecision::Accept => learn_unknown_host(host, port, key, &fingerprint, path),
+                HostKeyDecision::Reject => HostKeyOutcome::Rejected(format!(
+                    "host key desconocida para {host}:{port} (huella {fingerprint}) y el usuario rechazó confiar en ella; no se modificó {path_label}"
+                )),
+            }
+        }
+        Err(error) => {
+            let changed = matches!(error, russh::keys::Error::KeyChanged { .. });
+            if changed && policy == HostKeyPolicy::Tofu {
+                if let Some(prompter) = prompter {
+                    let challenge = HostKeyChallenge {
+                        host: host.to_string(),
+                        port,
+                        fingerprint: fingerprint.clone(),
+                        status: HostKeyStatus::Changed,
+                        known_hosts_path: path_label.clone(),
+                    };
+                    return match prompter.prompt(challenge) {
+                        HostKeyDecision::Accept => {
+                            match replace_known_host_key(host, port, key, path) {
+                                Ok(()) => HostKeyOutcome::Accepted,
+                                Err(detail) => HostKeyOutcome::Rejected(format!(
+                                    "no se pudo actualizar la host key de {host}:{port} (huella {fingerprint}) en {path_label}: {detail}"
+                                )),
+                            }
+                        }
+                        HostKeyDecision::Reject => HostKeyOutcome::Rejected(format!(
+                            "la host key de {host}:{port} cambió (huella {fingerprint}) y el usuario rechazó actualizarla en {path_label}"
+                        )),
+                    };
+                }
+            }
+            HostKeyOutcome::Rejected(format!(
+                "la host key de {host}:{port} (huella {fingerprint}) no coincide con {path_label}: {error}"
+            ))
+        }
+    }
+}
+
+/// Learns a previously unknown key, reporting a Spanish reason on failure.
+fn learn_unknown_host(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    fingerprint: &str,
+    path: &Path,
+) -> HostKeyOutcome {
+    match learn_known_hosts_path(host, port, key, path) {
+        Ok(()) => HostKeyOutcome::Accepted,
         Err(error) => HostKeyOutcome::Rejected(format!(
-            "la host key de {host}:{port} (huella {fingerprint}) no coincide con {}: {error}",
+            "no se pudo guardar la host key de {host}:{port} (huella {fingerprint}) en {}: {error}",
             path.display()
         )),
     }
+}
+
+/// Rewrites `path` without the entries recorded for `host`, then learns `key`.
+///
+/// Only whole lines whose numbers came from [`known_host_keys_path`] are
+/// removed, so unrelated hosts, comments and other algorithms are preserved.
+fn replace_known_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    path: &Path,
+) -> Result<(), String> {
+    let recorded = known_host_keys_path(host, port, path).map_err(|error| error.to_string())?;
+    let stale: Vec<usize> = recorded.iter().map(|(line, _)| *line).collect();
+
+    if !stale.is_empty() {
+        let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let kept: String = content
+            .lines()
+            .enumerate()
+            .filter(|(index, _)| !stale.contains(&(index + 1)))
+            .map(|(_, line)| format!("{line}\n"))
+            .collect();
+        std::fs::write(path, kept).map_err(|error| error.to_string())?;
+    }
+
+    learn_known_hosts_path(host, port, key, path).map_err(|error| error.to_string())
 }
 
 /// Minimal russh client handler that enforces the host key policy and records
@@ -136,6 +224,7 @@ pub(crate) struct ClientHandler {
     port: u16,
     policy: HostKeyPolicy,
     rejection: Arc<Mutex<Option<String>>>,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
 }
 
 impl ClientHandler {
@@ -144,8 +233,9 @@ impl ClientHandler {
         port: u16,
         policy: HostKeyPolicy,
         rejection: Arc<Mutex<Option<String>>>,
+        prompter: Option<Arc<dyn HostKeyPrompter>>,
     ) -> Self {
-        Self { host: host.into(), port, policy, rejection }
+        Self { host: host.into(), port, policy, rejection, prompter }
     }
 
     fn reject(&self, reason: String) {
@@ -164,17 +254,36 @@ impl russh::client::Handler for ClientHandler {
     ) -> Result<bool, Self::Error> {
         let public_key = server_public_key.public_key();
         let known_hosts = default_known_hosts_path();
+        let host = self.host.clone();
+        let port = self.port;
+        let policy = self.policy;
+        let prompter = self.prompter.clone();
 
-        match verify_host_key(
-            self.policy,
-            &self.host,
-            self.port,
-            &public_key,
-            known_hosts.as_deref(),
-        ) {
-            HostKeyOutcome::Accepted | HostKeyOutcome::AcceptedInsecure => Ok(true),
-            HostKeyOutcome::Rejected(reason) => {
+        // The prompt blocks until the user (or the timeout) answers, so it must
+        // never run on a tokio worker thread.
+        let verified = tokio::task::spawn_blocking(move || {
+            verify_host_key(
+                policy,
+                &host,
+                port,
+                &public_key,
+                known_hosts.as_deref(),
+                prompter.as_deref(),
+            )
+        })
+        .await;
+
+        match verified {
+            Ok(HostKeyOutcome::Accepted | HostKeyOutcome::AcceptedInsecure) => Ok(true),
+            Ok(HostKeyOutcome::Rejected(reason)) => {
                 self.reject(reason);
+                Ok(false)
+            }
+            Err(_join_error) => {
+                self.reject(
+                    "la verificación de la host key terminó inesperadamente; conexión rechazada"
+                        .to_string(),
+                );
                 Ok(false)
             }
         }
@@ -281,6 +390,7 @@ pub(crate) async fn connect(
     port: u16,
     username: &str,
     auth: &RemoteAuth,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
 ) -> Result<ClientSession> {
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(90)),
@@ -288,8 +398,13 @@ pub(crate) async fn connect(
     });
 
     let rejection = Arc::new(Mutex::new(None));
-    let handler =
-        ClientHandler::new(hostname, port, HostKeyPolicy::from_env(), Arc::clone(&rejection));
+    let handler = ClientHandler::new(
+        hostname,
+        port,
+        HostKeyPolicy::from_env(),
+        Arc::clone(&rejection),
+        prompter,
+    );
 
     let mut session = match russh::client::connect(config, (hostname, port), handler).await {
         Ok(session) => session,
@@ -383,6 +498,17 @@ mod tests {
         }
     }
 
+    /// `verify_host_key` without a prompter, for the pre-existing TOFU tests.
+    fn verify(
+        policy: HostKeyPolicy,
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        known_hosts: Option<&Path>,
+    ) -> HostKeyOutcome {
+        verify_host_key(policy, host, port, key, known_hosts, None)
+    }
+
     #[test]
     fn parses_host_key_policy_values() {
         assert_eq!(HostKeyPolicy::parse("strict"), Ok(HostKeyPolicy::Strict));
@@ -406,13 +532,7 @@ mod tests {
         let dir = TempDir::new("strict-unknown");
         let key = test_key(KEY_A);
 
-        match verify_host_key(
-            HostKeyPolicy::Strict,
-            "example.com",
-            2222,
-            &key,
-            Some(&dir.known_hosts()),
-        ) {
+        match verify(HostKeyPolicy::Strict, "example.com", 2222, &key, Some(&dir.known_hosts())) {
             HostKeyOutcome::Rejected(reason) => {
                 assert!(reason.contains("strict"));
                 assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
@@ -433,7 +553,7 @@ mod tests {
         learn_known_hosts_path("example.com", 2222, &key, &path).expect("learn key");
 
         assert_eq!(
-            verify_host_key(HostKeyPolicy::Strict, "example.com", 2222, &key, Some(&path)),
+            verify(HostKeyPolicy::Strict, "example.com", 2222, &key, Some(&path)),
             HostKeyOutcome::Accepted
         );
     }
@@ -446,7 +566,7 @@ mod tests {
         let offered = test_key(KEY_B);
         learn_known_hosts_path("example.com", 2222, &stored, &path).expect("learn key");
 
-        match verify_host_key(HostKeyPolicy::Strict, "example.com", 2222, &offered, Some(&path)) {
+        match verify(HostKeyPolicy::Strict, "example.com", 2222, &offered, Some(&path)) {
             HostKeyOutcome::Rejected(reason) => {
                 assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
                 assert!(
@@ -471,7 +591,7 @@ mod tests {
 
         // Empty (missing) file behaves as an unknown host: TOFU learns it.
         assert_eq!(
-            verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key_a, Some(&path)),
+            verify(HostKeyPolicy::Tofu, "example.com", 2222, &key_a, Some(&path)),
             HostKeyOutcome::Accepted
         );
         assert!(
@@ -480,13 +600,13 @@ mod tests {
 
         // A subsequent connection with the same key is accepted.
         assert_eq!(
-            verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key_a, Some(&path)),
+            verify(HostKeyPolicy::Tofu, "example.com", 2222, &key_a, Some(&path)),
             HostKeyOutcome::Accepted
         );
 
         // A different key for the same host is a changed key: reject with the
         // fingerprint so the user can compare it out of band.
-        match verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key_b, Some(&path)) {
+        match verify(HostKeyPolicy::Tofu, "example.com", 2222, &key_b, Some(&path)) {
             HostKeyOutcome::Rejected(reason) => {
                 assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
                 assert!(
@@ -508,7 +628,7 @@ mod tests {
         let path = blocker.join("known_hosts");
         let key = test_key(KEY_A);
 
-        match verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key, Some(&path)) {
+        match verify(HostKeyPolicy::Tofu, "example.com", 2222, &key, Some(&path)) {
             HostKeyOutcome::Rejected(reason) => {
                 assert!(reason.contains("no se pudo guardar"), "unexpected reason: {reason}");
                 assert!(reason.contains("SHA256:"), "missing fingerprint: {reason}");
@@ -524,7 +644,7 @@ mod tests {
     #[test]
     fn insecure_accepts_unknown_host() {
         assert_eq!(
-            verify_host_key(HostKeyPolicy::Insecure, "example.com", 2222, &test_key(KEY_A), None),
+            verify(HostKeyPolicy::Insecure, "example.com", 2222, &test_key(KEY_A), None),
             HostKeyOutcome::AcceptedInsecure
         );
     }
@@ -532,7 +652,7 @@ mod tests {
     #[test]
     fn missing_known_hosts_location_rejects_when_not_insecure() {
         assert!(matches!(
-            verify_host_key(HostKeyPolicy::Strict, "example.com", 2222, &test_key(KEY_A), None),
+            verify(HostKeyPolicy::Strict, "example.com", 2222, &test_key(KEY_A), None),
             HostKeyOutcome::Rejected(reason) if reason.contains("HOME")
         ));
     }
@@ -565,5 +685,226 @@ mod tests {
         let message = describe_agent_rejection("example.com", "alice", 2, 1);
         assert!(message.contains("firmar"));
         assert!(message.contains("1 de 2"));
+    }
+
+    /// Test double that records every challenge and answers with a fixed
+    /// decision, so the tests can assert both the decision and the prompt copy.
+    struct FakePrompter {
+        decision: HostKeyDecision,
+        calls: Mutex<usize>,
+        seen: Mutex<Vec<HostKeyChallenge>>,
+    }
+
+    impl FakePrompter {
+        fn new(decision: HostKeyDecision) -> Self {
+            Self { decision, calls: Mutex::new(0), seen: Mutex::new(Vec::new()) }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().expect("contador del fake")
+        }
+
+        fn challenges(&self) -> Vec<HostKeyChallenge> {
+            self.seen.lock().expect("challenges del fake").clone()
+        }
+    }
+
+    impl HostKeyPrompter for FakePrompter {
+        fn prompt(&self, challenge: HostKeyChallenge) -> HostKeyDecision {
+            *self.calls.lock().expect("contador del fake") += 1;
+            self.seen.lock().expect("challenges del fake").push(challenge);
+            self.decision
+        }
+    }
+
+    #[test]
+    fn tofu_prompter_accepts_and_learns_an_unknown_key() {
+        let dir = TempDir::new("prompt-unknown-accept");
+        let path = dir.known_hosts();
+        let key = test_key(KEY_A);
+        let prompter = FakePrompter::new(HostKeyDecision::Accept);
+
+        assert_eq!(
+            verify_host_key(
+                HostKeyPolicy::Tofu,
+                "example.com",
+                2222,
+                &key,
+                Some(&path),
+                Some(&prompter),
+            ),
+            HostKeyOutcome::Accepted
+        );
+        assert!(check_known_hosts_path("example.com", 2222, &key, &path).expect("check"));
+
+        let challenges = prompter.challenges();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0].status, HostKeyStatus::Unknown);
+        assert_eq!(challenges[0].host, "example.com");
+        assert_eq!(challenges[0].port, 2222);
+        assert_eq!(challenges[0].fingerprint, sha256_fingerprint(&key));
+        assert_eq!(challenges[0].known_hosts_path, path.display().to_string());
+    }
+
+    #[test]
+    fn tofu_prompter_rejects_and_does_not_learn_an_unknown_key() {
+        let dir = TempDir::new("prompt-unknown-reject");
+        let path = dir.known_hosts();
+        let key = test_key(KEY_A);
+        let prompter = FakePrompter::new(HostKeyDecision::Reject);
+
+        match verify_host_key(
+            HostKeyPolicy::Tofu,
+            "example.com",
+            2222,
+            &key,
+            Some(&path),
+            Some(&prompter),
+        ) {
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("rechazó"), "motivo inesperado: {reason}");
+                assert!(reason.contains(&sha256_fingerprint(&key)), "falta la huella: {reason}");
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert!(
+            !check_known_hosts_path("example.com", 2222, &key, &path).expect("check"),
+            "rechazar no debe escribir known_hosts"
+        );
+    }
+
+    #[test]
+    fn tofu_prompter_accepts_and_replaces_a_changed_key() {
+        let dir = TempDir::new("prompt-changed-accept");
+        let path = dir.known_hosts();
+        let stored = test_key(KEY_A);
+        let offered = test_key(KEY_B);
+        learn_known_hosts_path("example.com", 2222, &stored, &path).expect("learn stored");
+        let prompter = FakePrompter::new(HostKeyDecision::Accept);
+
+        assert_eq!(
+            verify_host_key(
+                HostKeyPolicy::Tofu,
+                "example.com",
+                2222,
+                &offered,
+                Some(&path),
+                Some(&prompter),
+            ),
+            HostKeyOutcome::Accepted
+        );
+        assert!(
+            check_known_hosts_path("example.com", 2222, &offered, &path).expect("check"),
+            "la clave nueva debe quedar guardada"
+        );
+        assert_eq!(prompter.challenges()[0].status, HostKeyStatus::Changed);
+    }
+
+    #[test]
+    fn tofu_prompter_rejects_and_keeps_the_changed_key() {
+        let dir = TempDir::new("prompt-changed-reject");
+        let path = dir.known_hosts();
+        let stored = test_key(KEY_A);
+        let offered = test_key(KEY_B);
+        learn_known_hosts_path("example.com", 2222, &stored, &path).expect("learn stored");
+        let prompter = FakePrompter::new(HostKeyDecision::Reject);
+
+        match verify_host_key(
+            HostKeyPolicy::Tofu,
+            "example.com",
+            2222,
+            &offered,
+            Some(&path),
+            Some(&prompter),
+        ) {
+            HostKeyOutcome::Rejected(reason) => {
+                assert!(reason.contains("rechazó"), "motivo inesperado: {reason}");
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert!(
+            check_known_hosts_path("example.com", 2222, &stored, &path).expect("check"),
+            "rechazar no debe tocar known_hosts"
+        );
+    }
+
+    #[test]
+    fn strict_never_asks_the_prompter() {
+        let dir = TempDir::new("strict-no-prompt");
+        let path = dir.known_hosts();
+        let stored = test_key(KEY_A);
+        let offered = test_key(KEY_B);
+        let prompter = FakePrompter::new(HostKeyDecision::Accept);
+
+        // Unknown host: strict rejects without prompting.
+        assert!(matches!(
+            verify_host_key(
+                HostKeyPolicy::Strict,
+                "example.com",
+                2222,
+                &stored,
+                Some(&path),
+                Some(&prompter),
+            ),
+            HostKeyOutcome::Rejected(_)
+        ));
+
+        // Changed key: strict rejects without prompting too.
+        learn_known_hosts_path("example.com", 2222, &stored, &path).expect("learn stored");
+        assert!(matches!(
+            verify_host_key(
+                HostKeyPolicy::Strict,
+                "example.com",
+                2222,
+                &offered,
+                Some(&path),
+                Some(&prompter),
+            ),
+            HostKeyOutcome::Rejected(_)
+        ));
+
+        assert_eq!(prompter.calls(), 0, "strict no debe pedir confirmación");
+    }
+
+    #[test]
+    fn tofu_without_prompter_still_auto_learns_unknown_keys() {
+        let dir = TempDir::new("tofu-no-prompt");
+        let path = dir.known_hosts();
+        let key = test_key(KEY_A);
+
+        assert_eq!(
+            verify_host_key(HostKeyPolicy::Tofu, "example.com", 2222, &key, Some(&path), None),
+            HostKeyOutcome::Accepted
+        );
+        assert!(check_known_hosts_path("example.com", 2222, &key, &path).expect("check"));
+    }
+
+    #[test]
+    fn replace_known_host_key_removes_duplicates_and_preserves_other_hosts() {
+        let dir = TempDir::new("replace-known-hosts");
+        let path = dir.known_hosts();
+        let old = test_key(KEY_A);
+        let new = test_key(KEY_B);
+        let other = test_key(KEY_B);
+
+        learn_known_hosts_path("example.com", 2222, &old, &path).expect("learn old");
+        learn_known_hosts_path("example.com", 2222, &old, &path).expect("duplicate old");
+        learn_known_hosts_path("other.example.com", 22, &other, &path).expect("learn other");
+        let mut content = std::fs::read_to_string(&path).expect("read known_hosts");
+        content.push_str("# comentario conservado\n");
+        std::fs::write(&path, content).expect("write comment");
+
+        replace_known_host_key("example.com", 2222, &new, &path).expect("replace key");
+
+        let recorded =
+            known_host_keys_path("example.com", 2222, &path).expect("recorded example.com");
+        assert_eq!(recorded.len(), 1, "el host cambiado debe quedar en una sola línea");
+        assert_eq!(recorded[0].1, new);
+        assert!(
+            check_known_hosts_path("other.example.com", 22, &other, &path).expect("check other"),
+            "las claves de otros hosts no deben borrarse"
+        );
+        let content = std::fs::read_to_string(&path).expect("read known_hosts");
+        assert!(content.contains("# comentario conservado"), "los comentarios se conservan");
     }
 }

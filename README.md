@@ -17,7 +17,7 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 > Estado: **MVP funcional**. Incluye terminal local y SSH, chat/terminal real,
 > métricas en vivo, git local y remoto, perfil con Gravatar, keyring con fallback,
 > reconexión con replay y empaquetado Linux. Quedan features de producto (SFTP,
-> snippets, paneles divididos, prompt interactivo de host key, diff/commit) en el
+> snippets, paneles divididos, diff/commit) en el
 > backlog local `ISSUES.local.md`.
 
 ## Arranque rápido
@@ -106,7 +106,7 @@ UI ──query(ListHosts)─────► QueryBus ────► ListHostsHa
   colores y aplicaciones interactivas.
 - **SSH**: `russh` (Rust puro) abre un canal con PTY y shell. Password, clave
   privada OpenSSH y agente SSH (`SSH_AUTH_SOCK`) soportadas. La verificación de
-  host key existe con TOFU/strict; falta el prompt interactivo.
+  host key existe con TOFU/strict y confirmación interactiva.
 - **Chat**: la app conserva además un `vt100::Parser` para la vista real. En
   modo chat se limpian secuencias ANSI y se agrupa la salida por comando.
 
@@ -141,9 +141,9 @@ dibujan iniciales con el color de acento elegido.
   - `tofu` (por defecto): aprende hosts nuevos y rechaza un cambio de clave;
   - `strict`: exige que el host ya esté en `known_hosts`;
   - `insecure`: acepta cualquier clave (solo desarrollo).
-  Aún **no hay prompt interactivo** para confirmar una clave nueva o cambiada,
-  pero los errores de rechazo muestran la huella `SHA256:…` de la clave ofrecida
-  para que puedas verificarla y editar `known_hosts`.
+  La app muestra un modal con host/puerto, estado (nueva/cambiada), huella
+  `SHA256:…` y la ruta de `known_hosts`, y permite confiar o rechazar. Sin UI
+  (tests/headless) TOFU conserva el autoaprendizaje; `strict` nunca aprende.
 - No se registran secretos en logs.
 
 ### Variables de entorno

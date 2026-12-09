@@ -176,7 +176,7 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   estado «Reconectando» ya implementados. El replay abre una shell nueva: el
   proceso remoto anterior no se conserva.
 - `known_hosts` con TOFU/strict e auth por agente ya implementados; falta el
-  prompt interactivo y keyboard-interactive.
+  prompt interactivo de host key (TOFU) y keyboard-interactive.
 
 ### Métricas (`SystemMetricsProbe`)
 
@@ -246,6 +246,6 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 ## 9. Limitaciones conocidas
 
 Ver `ISSUES.local.md` (no versionado). Resumen: el fallback de secretos a archivo
-sigue sin cifrar si el keyring no está disponible; falta el prompt interactivo de
-host key y keyboard-interactive; el chat usa heurísticas de prompt; y quedan
+sigue sin cifrar si el keyring no está disponible; falta keyboard-interactive; el
+chat usa heurísticas de prompt; y quedan
 features grandes de producto (SFTP, snippets, splits, diff/commit).
