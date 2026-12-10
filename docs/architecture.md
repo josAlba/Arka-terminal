@@ -133,7 +133,7 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 
 ### SQLite (`SqliteStore`)
 
-- `PRAGMA journal_mode=WAL`, tablas `hosts`, `profile`, `sessions`.
+- `PRAGMA journal_mode=WAL`, tablas `hosts`, `profile`, `sessions`, `snippets`.
 - Migraciones con `PRAGMA user_version`; una DB de versión futura se rechaza.
 - Antes de migrar se copia la DB y sus sidecars a `<db>.bak-vN-<ts>` (0600); si
   el backup falla, no se migra.

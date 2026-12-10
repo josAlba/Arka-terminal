@@ -6,9 +6,9 @@ use crate::{
     error::ApplicationError,
     ports::{
         HostRepository, KnownHostKeyView, KnownHostsInspector, ProfileRepository, SecretStore,
-        SessionRepository,
+        SessionRepository, SnippetRepository,
     },
-    views::{HostView, ProfileView, SessionView},
+    views::{HostView, ProfileView, SessionView, SnippetView},
 };
 
 use super::cqrs::{Query, QueryHandler};
@@ -146,6 +146,30 @@ impl GetSessionHandler {
 impl QueryHandler<GetSession> for GetSessionHandler {
     fn handle(&self, query: GetSession) -> Result<Option<SessionView>, ApplicationError> {
         Ok(self.sessions.find(query.id)?.as_ref().map(SessionView::from_session))
+    }
+}
+
+/// Lists every saved command snippet, sorted by name by the adapter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListSnippets;
+
+impl Query for ListSnippets {
+    type Output = Vec<SnippetView>;
+}
+
+pub struct ListSnippetsHandler {
+    snippets: Arc<dyn SnippetRepository>,
+}
+
+impl ListSnippetsHandler {
+    pub fn new(snippets: Arc<dyn SnippetRepository>) -> Self {
+        Self { snippets }
+    }
+}
+
+impl QueryHandler<ListSnippets> for ListSnippetsHandler {
+    fn handle(&self, _query: ListSnippets) -> Result<Vec<SnippetView>, ApplicationError> {
+        Ok(self.snippets.list()?.iter().map(SnippetView::from_snippet).collect())
     }
 }
 

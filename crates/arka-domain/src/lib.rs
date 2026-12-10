@@ -10,6 +10,7 @@ pub mod host;
 pub mod metrics;
 pub mod profile;
 pub mod session;
+pub mod snippet;
 pub mod workspace;
 
 pub use host::{
@@ -21,4 +22,8 @@ pub use profile::{
     gravatar_hash, AccentColor, AvatarSource, Email, Profile, ProfileError, ProfileId, ProfileName,
 };
 pub use session::{Session, SessionError, SessionId, SessionStatus, SessionTarget};
+pub use snippet::{
+    Snippet, SnippetCommand, SnippetError, SnippetId, SnippetName, MAX_SNIPPET_COMMAND_LEN,
+    MAX_SNIPPET_NAME_LEN,
+};
 pub use workspace::{GitContext, WorkspaceContext};

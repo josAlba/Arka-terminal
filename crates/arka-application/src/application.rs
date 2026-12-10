@@ -3,25 +3,26 @@ use std::sync::Arc;
 use crate::{
     commands::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
-        ConnectHostHandler, CreateHost, CreateHostHandler, DeleteHost, DeleteHostHandler,
-        DuplicateHost, DuplicateHostHandler, ImportSshConfig, ImportSshConfigHandler,
-        InspectRemoteWorkspace, InspectRemoteWorkspaceHandler, InspectWorkspace,
-        InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession,
-        ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
-        SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, WriteToSession,
+        ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
+        DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
+        DuplicateHostHandler, ImportSshConfig, ImportSshConfigHandler, InspectRemoteWorkspace,
+        InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
+        OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession, ResizeSessionHandler,
+        SaveProfile, SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost,
+        UpdateHostHandler, UpdateSnippet, UpdateSnippetHandler, WriteToSession,
         WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
         Clock, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe, ProfileRepository,
-        RemoteWorkspaceInspector, SecretStore, SessionRepository, SshConfigImporter,
-        TerminalBackend, WorkspaceInspector,
+        RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
+        SshConfigImporter, TerminalBackend, WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
         GetProfileHandler, GetSession, GetSessionHandler, ListHosts, ListHostsHandler,
-        ListSessions, ListSessionsHandler,
+        ListSessions, ListSessionsHandler, ListSnippets, ListSnippetsHandler,
     },
 };
 
@@ -30,6 +31,7 @@ pub struct Dependencies {
     pub hosts: Arc<dyn HostRepository>,
     pub profiles: Arc<dyn ProfileRepository>,
     pub sessions: Arc<dyn SessionRepository>,
+    pub snippets: Arc<dyn SnippetRepository>,
     pub secrets: Arc<dyn SecretStore>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGenerator>,
@@ -125,6 +127,17 @@ impl Application {
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.remote_inspector),
         ));
+        commands.register::<CreateSnippet, _>(CreateSnippetHandler::new(
+            Arc::clone(&deps.snippets),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<UpdateSnippet, _>(UpdateSnippetHandler::new(
+            Arc::clone(&deps.snippets),
+            Arc::clone(&deps.clock),
+        ));
+        commands
+            .register::<DeleteSnippet, _>(DeleteSnippetHandler::new(Arc::clone(&deps.snippets)));
 
         let mut queries = QueryBus::new();
         queries.register::<ListHosts, _>(ListHostsHandler::new(
@@ -142,6 +155,7 @@ impl Application {
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.known_hosts),
         ));
+        queries.register::<ListSnippets, _>(ListSnippetsHandler::new(Arc::clone(&deps.snippets)));
 
         Self {
             commands,

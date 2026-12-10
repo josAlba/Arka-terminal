@@ -5,15 +5,15 @@ use std::{
 
 use arka_domain::{
     AuthMethod, Host, HostId, HostUpdate, NewHost, ServerMetrics, Session, SessionError, SessionId,
-    SessionTarget, WorkspaceContext,
+    SessionTarget, Snippet, SnippetId, WorkspaceContext,
 };
 
 use crate::{
     error::ApplicationError,
     ports::{
         Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
-        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, SshConfigImporter,
-        TerminalBackend, TerminalEvent, TerminalSpec, WorkspaceInspector,
+        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
+        SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, WorkspaceInspector,
     },
     views::HostView,
 };
@@ -802,6 +802,117 @@ impl CommandHandler<InspectRemoteWorkspace> for InspectRemoteWorkspaceHandler {
             .find_by_id(command.host_id)?
             .ok_or(ApplicationError::HostNotFound(command.host_id))?;
         self.inspector.inspect(&host, &command.path).map_err(Into::into)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable command snippets
+// ---------------------------------------------------------------------------
+
+/// Saves a new reusable command snippet.
+#[derive(Debug, Clone)]
+pub struct CreateSnippet {
+    pub name: String,
+    pub command: String,
+    pub tags: Vec<String>,
+}
+
+impl Command for CreateSnippet {
+    type Output = SnippetId;
+}
+
+pub struct CreateSnippetHandler {
+    snippets: Arc<dyn SnippetRepository>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl CreateSnippetHandler {
+    pub fn new(
+        snippets: Arc<dyn SnippetRepository>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { snippets, clock, ids }
+    }
+}
+
+impl CommandHandler<CreateSnippet> for CreateSnippetHandler {
+    fn handle(&self, command: CreateSnippet) -> Result<SnippetId, ApplicationError> {
+        let snippet = Snippet::create(
+            self.ids.snippet_id(),
+            command.name,
+            command.command,
+            command.tags,
+            self.clock.now(),
+        )
+        .map_err(|error| ApplicationError::InvalidInput(error.to_string()))?;
+        self.snippets.save(&snippet)?;
+        Ok(snippet.id())
+    }
+}
+
+/// Updates the name, command and tags of a saved snippet.
+#[derive(Debug, Clone)]
+pub struct UpdateSnippet {
+    pub id: SnippetId,
+    pub name: String,
+    pub command: String,
+    pub tags: Vec<String>,
+}
+
+impl Command for UpdateSnippet {
+    type Output = ();
+}
+
+pub struct UpdateSnippetHandler {
+    snippets: Arc<dyn SnippetRepository>,
+    clock: Arc<dyn Clock>,
+}
+
+impl UpdateSnippetHandler {
+    pub fn new(snippets: Arc<dyn SnippetRepository>, clock: Arc<dyn Clock>) -> Self {
+        Self { snippets, clock }
+    }
+}
+
+impl CommandHandler<UpdateSnippet> for UpdateSnippetHandler {
+    fn handle(&self, command: UpdateSnippet) -> Result<(), ApplicationError> {
+        let mut snippet = self.snippets.find_by_id(command.id)?.ok_or_else(|| {
+            ApplicationError::InvalidInput(format!("no existe el snippet {}", command.id))
+        })?;
+        snippet
+            .apply_update(command.name, command.command, command.tags, self.clock.now())
+            .map_err(|error| ApplicationError::InvalidInput(error.to_string()))?;
+        self.snippets.save(&snippet)?;
+        Ok(())
+    }
+}
+
+/// Deletes a reusable command snippet.
+#[derive(Debug, Clone, Copy)]
+pub struct DeleteSnippet {
+    pub id: SnippetId,
+}
+
+impl Command for DeleteSnippet {
+    type Output = ();
+}
+
+pub struct DeleteSnippetHandler {
+    snippets: Arc<dyn SnippetRepository>,
+}
+
+impl DeleteSnippetHandler {
+    pub fn new(snippets: Arc<dyn SnippetRepository>) -> Self {
+        Self { snippets }
+    }
+}
+
+impl CommandHandler<DeleteSnippet> for DeleteSnippetHandler {
+    fn handle(&self, command: DeleteSnippet) -> Result<(), ApplicationError> {
+        self.snippets.delete(command.id)?;
+        Ok(())
     }
 }
 

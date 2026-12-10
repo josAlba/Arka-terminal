@@ -9,18 +9,19 @@ use std::{
 };
 
 use arka_application::{
-    Application, Clock, CollectMetrics, ConnectHost, CreateHost, DeleteHost, Dependencies,
-    DuplicateHost, GetHost, GetKnownHostKeys, GetProfile, GetSession, HostRepository, IdGenerator,
-    ImportReport, ImportSshConfig, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView,
-    KnownHostsError, KnownHostsInspector, ListHosts, MetricsProbe, MetricsTarget,
-    OpenLocalTerminal, ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
-    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost,
-    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
-    UpdateHost, WorkspaceError, WorkspaceInspector,
+    Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
+    DeleteSnippet, Dependencies, DuplicateHost, GetHost, GetKnownHostKeys, GetProfile, GetSession,
+    HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportedHost,
+    InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
+    ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository,
+    RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
+    SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError, SshConfigImporter,
+    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet,
+    WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
-    WorkspaceContext,
+    Snippet, SnippetId, WorkspaceContext,
 };
 use chrono::{DateTime, Utc};
 
@@ -88,6 +89,30 @@ impl SessionRepository for MemorySessions {
 }
 
 struct MemorySecrets(Mutex<HashMap<HostId, String>>);
+
+struct MemorySnippets(Mutex<HashMap<SnippetId, Snippet>>);
+
+impl SnippetRepository for MemorySnippets {
+    fn save(&self, snippet: &Snippet) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().insert(snippet.id(), snippet.clone());
+        Ok(())
+    }
+
+    fn find_by_id(&self, id: SnippetId) -> Result<Option<Snippet>, RepositoryError> {
+        Ok(self.0.lock().unwrap().get(&id).cloned())
+    }
+
+    fn list(&self) -> Result<Vec<Snippet>, RepositoryError> {
+        let mut snippets: Vec<_> = self.0.lock().unwrap().values().cloned().collect();
+        snippets.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(snippets)
+    }
+
+    fn delete(&self, id: SnippetId) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
 
 impl SecretStore for MemorySecrets {
     fn set_password(&self, host: HostId, password: &str) -> Result<(), SecretError> {
@@ -295,6 +320,7 @@ struct Fixture {
     hosts: Arc<MemoryHosts>,
     profiles: Arc<MemoryProfiles>,
     secrets: Arc<MemorySecrets>,
+    snippets: Arc<MemorySnippets>,
     terminal: Arc<FakeTerminal>,
     remote: Arc<FakeRemoteInspector>,
     ssh_config: Arc<FakeSshConfig>,
@@ -306,6 +332,7 @@ fn fixture() -> Fixture {
     let profiles = Arc::new(MemoryProfiles(Mutex::new(None)));
     let sessions = Arc::new(MemorySessions(Mutex::new(HashMap::new())));
     let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::new())));
+    let snippets = Arc::new(MemorySnippets(Mutex::new(HashMap::new())));
     let terminal = Arc::new(FakeTerminal::default());
     let remote = Arc::new(FakeRemoteInspector::default());
     let ssh_config = Arc::new(FakeSshConfig::default());
@@ -317,6 +344,7 @@ fn fixture() -> Fixture {
         hosts: hosts.clone(),
         profiles: profiles.clone(),
         sessions,
+        snippets: snippets.clone(),
         secrets: secrets.clone(),
         clock,
         ids,
@@ -328,7 +356,7 @@ fn fixture() -> Fixture {
         known_hosts: known_hosts.clone(),
     });
 
-    Fixture { app, hosts, profiles, secrets, terminal, remote, ssh_config, known_hosts }
+    Fixture { app, hosts, profiles, secrets, snippets, terminal, remote, ssh_config, known_hosts }
 }
 
 fn create_host_command(hostname: &str) -> CreateHost {
@@ -861,6 +889,115 @@ fn import_ssh_config_surfaces_load_errors() {
         matches!(&error, arka_application::ApplicationError::InvalidInput(message) if message.contains("no se encontró")),
         "error inesperado: {error:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Reusable command snippets (ARK-112)
+// ---------------------------------------------------------------------------
+
+fn create_snippet_command(name: &str, command: &str) -> CreateSnippet {
+    CreateSnippet { name: name.into(), command: command.into(), tags: vec!["ops".into()] }
+}
+
+#[test]
+fn snippet_crud_roundtrip_is_visible_through_the_query() {
+    let fixture = fixture();
+    let first = fixture
+        .app
+        .dispatch(create_snippet_command("  Desplegar api ", "kubectl rollout restart deploy/api"))
+        .unwrap();
+    let second = fixture
+        .app
+        .dispatch(create_snippet_command("Ver logs", "kubectl logs -f deploy/api"))
+        .unwrap();
+
+    assert_ne!(first, second);
+    let saved = fixture.snippets.find_by_id(first).unwrap().unwrap();
+    assert_eq!(saved.name(), "Desplegar api");
+    assert_eq!(saved.command(), "kubectl rollout restart deploy/api");
+    assert_eq!(saved.tags(), &["ops".to_owned()]);
+
+    let views = fixture.app.query(ListSnippets).unwrap();
+    assert_eq!(views.len(), 2);
+    // The in-memory fake mirrors the adapter: sorted by name.
+    assert_eq!(views[0].name, "Desplegar api");
+    assert_eq!(views[1].name, "Ver logs");
+    assert_eq!(views[0].id, first.to_string());
+    assert_eq!(views[0].command, "kubectl rollout restart deploy/api");
+    assert_eq!(views[0].tags, vec!["ops".to_owned()]);
+    assert!(!views[0].updated_at.is_empty());
+
+    fixture
+        .app
+        .dispatch(UpdateSnippet {
+            id: first,
+            name: "Desplegar api (prod)".into(),
+            command: "kubectl rollout restart deploy/api -n prod".into(),
+            tags: vec!["#ops".into(), "k8s".into()],
+        })
+        .unwrap();
+    let updated = fixture.app.query(ListSnippets).unwrap();
+    let updated = updated.iter().find(|view| view.id == first.to_string()).unwrap();
+    assert_eq!(updated.name, "Desplegar api (prod)");
+    assert_eq!(updated.command, "kubectl rollout restart deploy/api -n prod");
+    assert_eq!(updated.tags, vec!["k8s".to_owned(), "ops".to_owned()]);
+
+    fixture.app.dispatch(DeleteSnippet { id: first }).unwrap();
+    assert!(fixture.snippets.find_by_id(first).unwrap().is_none());
+    assert_eq!(fixture.app.query(ListSnippets).unwrap().len(), 1);
+}
+
+#[test]
+fn create_snippet_propagates_domain_validation_errors() {
+    let fixture = fixture();
+
+    let error = fixture.app.dispatch(create_snippet_command("   ", "ls")).unwrap_err();
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("nombre"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let error = fixture.app.dispatch(create_snippet_command("Listar", "  \n ")).unwrap_err();
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("comando"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    assert!(fixture.snippets.list().unwrap().is_empty(), "no se guarda un snippet inválido");
+}
+
+#[test]
+fn update_snippet_on_unknown_id_fails_without_creating_it() {
+    let fixture = fixture();
+    let unknown = SnippetId::new();
+
+    let error = fixture
+        .app
+        .dispatch(UpdateSnippet {
+            id: unknown,
+            name: "Nuevo".into(),
+            command: "pwd".into(),
+            tags: vec![],
+        })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no existe"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(fixture.snippets.find_by_id(unknown).unwrap().is_none());
+}
+
+#[test]
+fn list_snippets_is_empty_on_a_fresh_application() {
+    let fixture = fixture();
+    assert!(fixture.app.query(ListSnippets).unwrap().is_empty());
 }
 
 // Small convenience used by one test.

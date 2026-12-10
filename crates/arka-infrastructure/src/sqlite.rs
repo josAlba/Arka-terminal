@@ -4,10 +4,12 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use arka_application::{HostRepository, ProfileRepository, RepositoryError, SessionRepository};
+use arka_application::{
+    HostRepository, ProfileRepository, RepositoryError, SessionRepository, SnippetRepository,
+};
 use arka_domain::{
     AuthMethod, AvatarSource, Host, HostId, Profile, ProfileId, Session, SessionId, SessionStatus,
-    SessionTarget,
+    SessionTarget, Snippet, SnippetId,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -61,10 +63,20 @@ CREATE TABLE IF NOT EXISTS sessions (
     r#"
 ALTER TABLE hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+CREATE TABLE IF NOT EXISTS snippets (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    command     TEXT NOT NULL,
+    tags        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+"#,
 ];
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -580,6 +592,70 @@ impl SessionRepository for SqliteStore {
     }
 }
 
+impl SnippetRepository for SqliteStore {
+    fn save(&self, snippet: &Snippet) -> Result<(), RepositoryError> {
+        let tags = serde_json::to_string(snippet.tags())
+            .map_err(|error| RepositoryError::new(error.to_string()))?;
+        self.connection()?
+            .execute(
+                "INSERT INTO snippets (id, name, command, tags, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    command = excluded.command,
+                    tags = excluded.tags,
+                    updated_at = excluded.updated_at",
+                params![
+                    snippet.id().to_string(),
+                    snippet.name(),
+                    snippet.command(),
+                    tags,
+                    snippet.created_at().to_rfc3339(),
+                    snippet.updated_at().to_rfc3339(),
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    fn find_by_id(&self, id: SnippetId) -> Result<Option<Snippet>, RepositoryError> {
+        let raw = self
+            .connection()?
+            .query_row(
+                "SELECT id, name, command, tags, created_at, updated_at
+                 FROM snippets WHERE id = ?1",
+                params![id.to_string()],
+                RawSnippet::from_row,
+            )
+            .optional()
+            .map_err(db_error)?;
+        raw.map(RawSnippet::into_snippet).transpose()
+    }
+
+    fn list(&self) -> Result<Vec<Snippet>, RepositoryError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, name, command, tags, created_at, updated_at
+                 FROM snippets ORDER BY name COLLATE NOCASE ASC",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], RawSnippet::from_row)
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        rows.into_iter().map(RawSnippet::into_snippet).collect()
+    }
+
+    fn delete(&self, id: SnippetId) -> Result<(), RepositoryError> {
+        self.connection()?
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id.to_string()])
+            .map_err(db_error)?;
+        Ok(())
+    }
+}
+
 fn db_error(error: rusqlite::Error) -> RepositoryError {
     RepositoryError::new(error.to_string())
 }
@@ -786,6 +862,43 @@ impl RawSession {
             parse_time(&self.last_activity_at)?,
             self.closed_at.as_deref().map(parse_time).transpose()?,
         ))
+    }
+}
+
+struct RawSnippet {
+    id: String,
+    name: String,
+    command: String,
+    tags: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl RawSnippet {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            command: row.get(2)?,
+            tags: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }
+
+    fn into_snippet(self) -> Result<Snippet, RepositoryError> {
+        let tags: Vec<String> = serde_json::from_str(&self.tags)
+            .map_err(|error| RepositoryError::new(format!("tags inválidos: {error}")))?;
+        Snippet::restore(
+            SnippetId::from_str(&self.id)
+                .map_err(|error| RepositoryError::new(error.to_string()))?,
+            self.name,
+            self.command,
+            tags,
+            parse_time(&self.created_at)?,
+            parse_time(&self.updated_at)?,
+        )
+        .map_err(|error| RepositoryError::new(error.to_string()))
     }
 }
 
@@ -1215,6 +1328,137 @@ mod tests {
 
         remove_backups(&backups);
         cleanup(&path);
+    }
+
+    fn snippet() -> Snippet {
+        Snippet::create(
+            SnippetId::new(),
+            "Desplegar api",
+            "kubectl rollout restart deploy/api",
+            vec!["ops".into(), "k8s".into()],
+            Utc::now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn snippet_roundtrips_and_updates() {
+        let store = store();
+        let mut snippet = snippet();
+        SnippetRepository::save(&store, &snippet).unwrap();
+
+        let loaded = SnippetRepository::find_by_id(&store, snippet.id()).unwrap().unwrap();
+        assert_eq!(loaded.id(), snippet.id());
+        assert_eq!(loaded.name(), "Desplegar api");
+        assert_eq!(loaded.command(), "kubectl rollout restart deploy/api");
+        assert_eq!(loaded.tags(), &["k8s".to_owned(), "ops".to_owned()]);
+
+        snippet
+            .apply_update("Ver logs", "kubectl logs -f deploy/api", vec!["logs".into()], Utc::now())
+            .unwrap();
+        SnippetRepository::save(&store, &snippet).unwrap();
+        let updated = SnippetRepository::find_by_id(&store, snippet.id()).unwrap().unwrap();
+        assert_eq!(updated.name(), "Ver logs");
+        assert_eq!(updated.command(), "kubectl logs -f deploy/api");
+        assert_eq!(updated.tags(), &["logs".to_owned()]);
+    }
+
+    #[test]
+    fn snippet_list_is_sorted_and_deletable() {
+        let store = store();
+        let mut zeta = snippet();
+        zeta.apply_update("Zeta", "pwd", vec![], Utc::now()).unwrap();
+        let mut alfa = snippet();
+        alfa.apply_update("Alfa", "ls", vec![], Utc::now()).unwrap();
+        SnippetRepository::save(&store, &zeta).unwrap();
+        SnippetRepository::save(&store, &alfa).unwrap();
+
+        let list = SnippetRepository::list(&store).unwrap();
+        assert_eq!(list[0].name(), "Alfa");
+        assert_eq!(list[1].name(), "Zeta");
+
+        SnippetRepository::delete(&store, alfa.id()).unwrap();
+        assert_eq!(SnippetRepository::list(&store).unwrap().len(), 1);
+        assert!(SnippetRepository::find_by_id(&store, alfa.id()).unwrap().is_none());
+    }
+
+    #[test]
+    fn snippet_survives_reopen_of_a_file_database() {
+        let path = temp_path("snippet-reopen");
+        cleanup(&path);
+        let snippet_id;
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let saved = snippet();
+            snippet_id = saved.id();
+            SnippetRepository::save(&store, &saved).unwrap();
+        }
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let loaded = SnippetRepository::find_by_id(&store, snippet_id).unwrap().unwrap();
+            assert_eq!(loaded.name(), "Desplegar api");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn version_two_database_migrates_to_version_three_preserving_hosts() {
+        let path = temp_path("v2");
+        cleanup(&path);
+        let host_id = HostId::new();
+        {
+            // Database as written by schema v2: hosts (with favorite) and no
+            // `snippets` table yet.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
+                 VALUES (?1, 'Prod', 'prod.example.com', 22, 'deploy', 'agent', NULL, '[\"prod\"]', NULL, 1, ?2, ?2)",
+                params![host_id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let backups = {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), 3);
+            let host = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
+            assert_eq!(host.name(), "Prod");
+            assert!(host.is_favorite(), "la migración no debe perder el flag favorito");
+
+            let saved = snippet();
+            SnippetRepository::save(&store, &saved).unwrap();
+            assert_eq!(
+                SnippetRepository::find_by_id(&store, saved.id()).unwrap().unwrap().name(),
+                "Desplegar api"
+            );
+            migration_backups_of(&path)
+        };
+
+        assert_eq!(backups.len(), 1, "la migración v2→v3 debe crear un respaldo");
+        let name = backups[0].file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.contains(".bak-v2-"), "nombre de respaldo inesperado: {name}");
+
+        remove_backups(&backups);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn fresh_database_contains_the_snippets_table() {
+        let store = store();
+        let count: i64 = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'snippets'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "una base nueva debe crear la tabla snippets");
+        assert!(SnippetRepository::list(&store).unwrap().is_empty());
     }
 
     #[cfg(unix)]

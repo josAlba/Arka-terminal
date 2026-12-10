@@ -8,17 +8,17 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DuplicateHost, GetKnownHostKeys, GetProfile, HostView,
-    ImportSshConfig, InspectRemoteWorkspace, InspectWorkspace, ListHosts, OpenLocalTerminal,
-    ProfileView, SetFavoriteHost,
+    Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, GetKnownHostKeys,
+    GetProfile, HostView, ImportSshConfig, InspectRemoteWorkspace, InspectWorkspace, ListHosts,
+    ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost, SnippetView,
 };
-use arka_domain::{HostId, WorkspaceContext};
+use arka_domain::{HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
 use eframe::CreationContext;
 use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::{
-    forms::{AuthKind, HostDraft, ProfileDraft},
+    forms::{AuthKind, HostDraft, ProfileDraft, SnippetDraft},
     terminal::{
         format_latency, key_info_summary, key_info_tooltip, latency_color, SessionTab, TabStatus,
     },
@@ -39,6 +39,9 @@ pub struct ArkaApp {
     host_search: String,
     draft: Option<HostDraft>,
     pending_delete: Option<HostView>,
+    snippets: Vec<SnippetView>,
+    snippet_draft: Option<SnippetDraft>,
+    pending_snippet_delete: Option<SnippetView>,
     tabs: Vec<SessionTab>,
     active: Option<usize>,
     git: GitPanel,
@@ -181,6 +184,7 @@ impl ArkaApp {
         let application = runtime.application;
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
+        let snippets = application.query(ListSnippets).unwrap_or_default();
         let onboarding = profile.is_none().then(ProfileDraft::onboarding);
         let mut app = Self {
             application,
@@ -195,6 +199,9 @@ impl ArkaApp {
             host_search: String::new(),
             draft: None,
             pending_delete: None,
+            snippets,
+            snippet_draft: None,
+            pending_snippet_delete: None,
             tabs: Vec::new(),
             active: None,
             git: GitPanel::default(),
@@ -226,6 +233,28 @@ impl ArkaApp {
             Ok(hosts) => self.hosts = hosts,
             Err(error) => self.error(error.to_string()),
         }
+    }
+
+    fn reload_snippets(&mut self) {
+        match self.application.query(ListSnippets) {
+            Ok(snippets) => self.snippets = snippets,
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    /// Appends a snippet command to the active tab composer. Nothing is sent to
+    /// the shell: the user reviews and submits it.
+    fn insert_snippet(&mut self, snippet: &SnippetView) {
+        let Some(index) = self.active else {
+            self.info("Abre un terminal para insertar el snippet.");
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            self.info("Abre un terminal para insertar el snippet.");
+            return;
+        };
+        append_snippet(&mut tab.input, &snippet.command);
+        self.info(format!("Snippet «{}» insertado en el composer.", snippet.name));
     }
 
     fn reload_profile(&mut self) {
@@ -483,6 +512,7 @@ impl ArkaApp {
         filtered.sort_by_key(|host| (!host.favorite, host.name.to_lowercase()));
 
         let mut action: Option<HostAction> = None;
+        let mut snippet_action: Option<SnippetAction> = None;
         egui::ScrollArea::vertical().id_salt("host-list").auto_shrink([false, false]).show(
             ui,
             |ui| {
@@ -527,6 +557,36 @@ impl ArkaApp {
                         });
                     });
                 });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("SNIPPETS").small().color(theme::MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("+ Añadir")
+                            .on_hover_text("Guardar un comando reutilizable")
+                            .clicked()
+                        {
+                            snippet_action = Some(SnippetAction::Add);
+                        }
+                    });
+                });
+                if self.snippets.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Aún no tienes snippets. Guarda comandos frecuentes.")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                } else {
+                    ui.add_space(4.0);
+                    for snippet in &self.snippets {
+                        if let Some(selected) = snippet_card(ui, snippet, accent) {
+                            snippet_action = Some(selected);
+                        }
+                    }
+                }
             },
         );
 
@@ -566,6 +626,16 @@ impl ArkaApp {
             }
             Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
             Some(HostAction::Local) => self.open_local(),
+            None => {}
+        }
+
+        match snippet_action {
+            Some(SnippetAction::Insert(snippet)) => self.insert_snippet(&snippet),
+            Some(SnippetAction::Edit(snippet)) => {
+                self.snippet_draft = Some(SnippetDraft::from_view(&snippet));
+            }
+            Some(SnippetAction::Delete(snippet)) => self.pending_snippet_delete = Some(snippet),
+            Some(SnippetAction::Add) => self.snippet_draft = Some(SnippetDraft::new()),
             None => {}
         }
     }
@@ -960,6 +1030,130 @@ impl ArkaApp {
         self.render_profile_editor(ctx);
         self.render_delete_confirm(ctx);
         self.render_host_key_prompt(ctx);
+        self.render_snippet_editor(ctx);
+        self.render_snippet_delete_confirm(ctx);
+    }
+
+    fn render_snippet_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.snippet_draft.take() else {
+            return;
+        };
+        let accent = self.accent();
+        let mut action = None;
+
+        egui::Window::new(if draft.is_editing() { "Editar snippet" } else { "Nuevo snippet" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                field(ui, "Nombre", &mut draft.name, "Desplegar api");
+                ui.label(RichText::new("Comando").small().color(theme::MUTED));
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.command)
+                        .hint_text("kubectl rollout restart deploy/api")
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                field(ui, "Tags (separados por coma)", &mut draft.tags, "ops, k8s");
+                let _ = accent;
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        action = Some(SnippetEditorAction::Cancel);
+                    }
+                    if draft.is_editing() && ui.button("Eliminar").clicked() {
+                        action = Some(SnippetEditorAction::Delete);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Guardar").clicked() {
+                            action = Some(SnippetEditorAction::Save);
+                        }
+                    });
+                });
+            });
+
+        match action {
+            None => self.snippet_draft = Some(draft),
+            Some(SnippetEditorAction::Cancel) => {}
+            Some(SnippetEditorAction::Delete) => {
+                self.pending_snippet_delete = self
+                    .snippets
+                    .iter()
+                    .find(|snippet| Some(&snippet.id) == draft.editing.as_ref())
+                    .cloned();
+            }
+            Some(SnippetEditorAction::Save) => {
+                let result = if draft.is_editing() {
+                    draft.update_command().map_err(|error| error.to_string()).and_then(|command| {
+                        self.application.dispatch(command).map_err(|error| error.to_string())
+                    })
+                } else {
+                    draft.create_command().map_err(|error| error.to_string()).and_then(|command| {
+                        self.application
+                            .dispatch(command)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    })
+                };
+                match result {
+                    Ok(()) => {
+                        self.reload_snippets();
+                        self.info("Snippet guardado.");
+                    }
+                    Err(error) => {
+                        draft.error = Some(error);
+                        self.snippet_draft = Some(draft);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_snippet_delete_confirm(&mut self, ctx: &egui::Context) {
+        let Some(snippet) = self.pending_snippet_delete.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Eliminar snippet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new(format!("¿Eliminar el snippet «{}»?", snippet.name)));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Eliminar").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if confirm {
+            match snippet.id.parse::<SnippetId>() {
+                Ok(id) => match self.application.dispatch(DeleteSnippet { id }) {
+                    Ok(()) => {
+                        self.reload_snippets();
+                        self.info("Snippet eliminado.");
+                    }
+                    Err(error) => self.error(error.to_string()),
+                },
+                Err(_) => self.error("Identificador de snippet inválido."),
+            }
+            self.pending_snippet_delete = None;
+            self.snippet_draft = None;
+        } else if close {
+            self.pending_snippet_delete = None;
+        }
     }
 
     fn poll_host_key_prompts(&mut self) {
@@ -1393,6 +1587,79 @@ enum HostEditorAction {
     Delete,
 }
 
+enum SnippetAction {
+    Insert(SnippetView),
+    Edit(SnippetView),
+    Delete(SnippetView),
+    Add,
+}
+
+enum SnippetEditorAction {
+    Cancel,
+    Save,
+    Delete,
+}
+
+fn append_snippet(input: &mut String, command: &str) {
+    if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+        input.push(' ');
+    }
+    input.push_str(command);
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 80 {
+        let mut short: String = line.chars().take(79).collect();
+        short.push('…');
+        short
+    } else {
+        line.to_owned()
+    }
+}
+
+fn snippet_card(ui: &mut Ui, snippet: &SnippetView, accent: Color32) -> Option<SnippetAction> {
+    let mut action = None;
+    let card = Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&snippet.name).strong());
+                ui.label(
+                    RichText::new(first_line(&snippet.command))
+                        .small()
+                        .monospace()
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Insertar").clicked() {
+                    action = Some(SnippetAction::Insert(snippet.clone()));
+                }
+            });
+        });
+        if !snippet.tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for tag in &snippet.tags {
+                    theme::chip(ui, tag, accent);
+                }
+            });
+        }
+    });
+
+    card.response.context_menu(|ui| {
+        if ui.button("Insertar").clicked() {
+            action = Some(SnippetAction::Insert(snippet.clone()));
+        }
+        if ui.button("Editar").clicked() {
+            action = Some(SnippetAction::Edit(snippet.clone()));
+        }
+        if ui.button("Eliminar").clicked() {
+            action = Some(SnippetAction::Delete(snippet.clone()));
+        }
+    });
+    action
+}
+
 fn host_card(ui: &mut Ui, host: &HostView, accent: Color32) -> Option<HostAction> {
     let mut action = None;
     let card = Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
@@ -1712,5 +1979,25 @@ mod tests {
         panel.pending = true;
 
         assert!(!panel.should_start(&target, true));
+    }
+
+    #[test]
+    fn append_snippet_separates_commands_with_a_space() {
+        let mut input = String::from("echo hola");
+        append_snippet(&mut input, "whoami");
+        assert_eq!(input, "echo hola whoami");
+
+        let mut empty = String::new();
+        append_snippet(&mut empty, "pwd");
+        assert_eq!(empty, "pwd");
+    }
+
+    #[test]
+    fn first_line_skips_blank_lines_and_shortens_long_text() {
+        assert_eq!(first_line("\n  git status --short\nexit"), "git status --short");
+        let long = "x".repeat(100);
+        let shortened = first_line(&long);
+        assert_eq!(shortened.chars().count(), 80);
+        assert!(shortened.ends_with('…'));
     }
 }

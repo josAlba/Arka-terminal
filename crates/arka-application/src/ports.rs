@@ -5,8 +5,8 @@ use std::{
 };
 
 use arka_domain::{
-    AuthMethod, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
-    WorkspaceContext,
+    AuthMethod, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId, Snippet,
+    SnippetId, WorkspaceContext,
 };
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -131,6 +131,12 @@ pub trait IdGenerator: Send + Sync {
     fn host_id(&self) -> HostId;
     fn session_id(&self) -> SessionId;
     fn profile_id(&self) -> ProfileId;
+
+    /// Snippets are identified by UUIDs too. The default keeps adapters that
+    /// do not need deterministic snippet ids unchanged.
+    fn snippet_id(&self) -> SnippetId {
+        SnippetId::new()
+    }
 }
 
 /// Persistence port for the host aggregate.
@@ -153,6 +159,14 @@ pub trait SessionRepository: Send + Sync {
     fn find(&self, id: SessionId) -> Result<Option<Session>, RepositoryError>;
     fn list(&self) -> Result<Vec<Session>, RepositoryError>;
     fn remove(&self, id: SessionId) -> Result<(), RepositoryError>;
+}
+
+/// Persistence port for reusable command snippets.
+pub trait SnippetRepository: Send + Sync {
+    fn save(&self, snippet: &Snippet) -> Result<(), RepositoryError>;
+    fn find_by_id(&self, id: SnippetId) -> Result<Option<Snippet>, RepositoryError>;
+    fn list(&self) -> Result<Vec<Snippet>, RepositoryError>;
+    fn delete(&self, id: SnippetId) -> Result<(), RepositoryError>;
 }
 
 /// Secret storage port (passwords, passphrases).

@@ -1,7 +1,8 @@
 use arka_application::{
-    CreateHost, HostView, KnownHostKeyView, ProfileView, SaveProfile, UpdateHost,
+    CreateHost, CreateSnippet, HostView, KnownHostKeyView, ProfileView, SaveProfile, SnippetView,
+    UpdateHost, UpdateSnippet,
 };
-use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId};
+use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId, SnippetId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
@@ -302,9 +303,149 @@ impl HostDraft {
     }
 }
 
+/// Editable state of the snippet create/edit modal.
+#[derive(Debug, Clone, Default)]
+pub struct SnippetDraft {
+    pub editing: Option<String>,
+    pub name: String,
+    pub command: String,
+    pub tags: String,
+    pub error: Option<String>,
+}
+
+impl SnippetDraft {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn from_view(view: &SnippetView) -> Self {
+        Self {
+            editing: Some(view.id.clone()),
+            name: view.name.clone(),
+            command: view.command.clone(),
+            tags: view.tags.join(", "),
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Comma separated tags, trimmed and without empty entries. The domain
+    /// normalizes (strips `#`, sorts and dedups) before saving.
+    #[must_use]
+    pub fn tag_list(&self) -> Vec<String> {
+        self.tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.error = None;
+        if self.name.trim().is_empty() {
+            return Err("Ponle un nombre al snippet.".into());
+        }
+        if self.command.trim().is_empty() {
+            return Err("El comando del snippet no puede estar vacío.".into());
+        }
+        Ok(())
+    }
+
+    pub fn create_command(&mut self) -> Result<CreateSnippet, String> {
+        self.validate()?;
+        Ok(CreateSnippet {
+            name: self.name.trim().to_owned(),
+            command: self.command.clone(),
+            tags: self.tag_list(),
+        })
+    }
+
+    pub fn update_command(&mut self) -> Result<UpdateSnippet, String> {
+        self.validate()?;
+        let id = self
+            .editing
+            .as_deref()
+            .ok_or_else(|| "Falta el identificador del snippet.".to_owned())?
+            .parse::<SnippetId>()
+            .map_err(|_| "Identificador de snippet inválido.".to_owned())?;
+        Ok(UpdateSnippet {
+            id,
+            name: self.name.trim().to_owned(),
+            command: self.command.clone(),
+            tags: self.tag_list(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippet_draft_validates_and_builds_a_create_command() {
+        let mut draft = SnippetDraft::new();
+        assert!(draft.create_command().is_err(), "un snippet sin nombre no es válido");
+
+        draft.name = "  Desplegar api ".into();
+        draft.command = " kubectl rollout restart deploy/api ".into();
+        draft.tags = "ops, k8s, , #prod".into();
+
+        let command = draft.create_command().unwrap();
+        assert_eq!(command.name, "Desplegar api");
+        assert_eq!(command.command, " kubectl rollout restart deploy/api ");
+        assert_eq!(command.tags, vec!["ops".to_owned(), "k8s".to_owned(), "#prod".to_owned()]);
+    }
+
+    #[test]
+    fn snippet_draft_requires_a_command() {
+        let mut draft = SnippetDraft::new();
+        draft.name = "Listar".into();
+        draft.command = "  \n ".into();
+
+        let error = draft.create_command().unwrap_err();
+        assert!(error.contains("comando"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn snippet_draft_builds_an_update_command_with_its_id() {
+        let id = SnippetId::new();
+        let view = SnippetView {
+            id: id.to_string(),
+            name: "Ver logs".into(),
+            command: "kubectl logs -f deploy/api".into(),
+            tags: vec!["k8s".into()],
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let mut draft = SnippetDraft::from_view(&view);
+
+        assert!(draft.is_editing());
+        assert_eq!(draft.tags, "k8s");
+
+        draft.command = "kubectl logs -f deploy/api -n prod".into();
+        let command = draft.update_command().unwrap();
+        assert_eq!(command.id, id);
+        assert_eq!(command.name, "Ver logs");
+        assert_eq!(command.command, "kubectl logs -f deploy/api -n prod");
+        assert_eq!(command.tags, vec!["k8s".to_owned()]);
+    }
+
+    #[test]
+    fn snippet_draft_rejects_an_invalid_id_when_editing() {
+        let mut draft = SnippetDraft {
+            editing: Some("no-es-un-uuid".into()),
+            name: "Listar".into(),
+            command: "ls".into(),
+            ..SnippetDraft::new()
+        };
+        assert!(draft.update_command().is_err());
+    }
 
     #[test]
     fn profile_draft_validates_required_name() {

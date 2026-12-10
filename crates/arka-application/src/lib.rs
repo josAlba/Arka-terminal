@@ -26,12 +26,12 @@ pub use ports::{
     Clock, HostRepository, IdGenerator, ImportedHost, KnownHostKeyView, KnownHostsError,
     KnownHostsInspector, MetricsProbe, MetricsTarget, ProbeError, ProfileRepository, RemoteAuth,
     RemoteWorkspaceInspector, RepositoryError, SecretError, SecretStore, SessionRepository,
-    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
-    WorkspaceError, WorkspaceInspector,
+    SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend, TerminalError,
+    TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
 };
 pub use queries::*;
 pub use ssh_manager::{
     SshAuthKind, SshChannelEvent, SshChannelId, SshChannelRequest, SshConnectionKey,
     SshConnectionManager, SshManagerError, SshTransportState,
 };
-pub use views::{HostView, ProfileView, SessionView};
+pub use views::{HostView, ProfileView, SessionView, SnippetView};

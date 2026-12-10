@@ -199,7 +199,8 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let application = Application::new(Dependencies {
         hosts: store.clone(),
         profiles: store.clone(),
-        sessions: store,
+        sessions: store.clone(),
+        snippets: store,
         secrets,
         clock: Arc::new(SystemClock),
         ids: Arc::new(UuidIds),

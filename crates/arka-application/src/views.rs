@@ -1,4 +1,4 @@
-use arka_domain::{AuthMethod, Host, Profile, Session, SessionStatus, SessionTarget};
+use arka_domain::{AuthMethod, Host, Profile, Session, SessionStatus, SessionTarget, Snippet};
 use serde::{Deserialize, Serialize};
 
 /// Read model for the host list and the connection form.
@@ -53,6 +53,29 @@ impl HostView {
             "password" => "contraseña",
             "private_key" => "clave privada",
             _ => "agente SSH",
+        }
+    }
+}
+
+/// Read model for a reusable command snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetView {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub tags: Vec<String>,
+    pub updated_at: String,
+}
+
+impl SnippetView {
+    #[must_use]
+    pub fn from_snippet(snippet: &Snippet) -> Self {
+        Self {
+            id: snippet.id().to_string(),
+            name: snippet.name().to_owned(),
+            command: snippet.command().to_owned(),
+            tags: snippet.tags().to_vec(),
+            updated_at: snippet.updated_at().to_rfc3339(),
         }
     }
 }
