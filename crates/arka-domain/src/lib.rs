@@ -3,6 +3,9 @@
 //! This crate is pure: it has no knowledge of SSH, SQLite, egui or threads.
 //! Aggregates, value objects and invariants live here and are unit-tested.
 
+// Production code must not panic on unwrap/expect; tests keep the ergonomic version.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod host;
 pub mod metrics;
 pub mod profile;

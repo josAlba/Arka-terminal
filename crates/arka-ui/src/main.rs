@@ -1,3 +1,6 @@
+// Production code must not panic on unwrap/expect; tests keep the ergonomic version.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod ansi;
 mod app;
 mod chat_filter;

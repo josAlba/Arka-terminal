@@ -4,6 +4,9 @@
 //! read state and never mutate it. Ports are defined as traits so the
 //! infrastructure layer (SSH, SQLite, PTY, egui) can be replaced in tests.
 
+// Production code must not panic on unwrap/expect; tests keep the ergonomic version.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod application;
 pub mod commands;
 pub mod cqrs;

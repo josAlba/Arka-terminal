@@ -12,6 +12,9 @@
 //! * `SshRemoteGitInspector` — the same detection on a remote host over the
 //!   shared SSH transport.
 
+// Production code must not panic on unwrap/expect; tests keep the ergonomic version.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod builder;
 pub mod clock;
 pub mod host_key_prompt;
