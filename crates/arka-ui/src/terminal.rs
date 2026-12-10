@@ -14,8 +14,8 @@ use arka_application::{
 };
 use arka_domain::{HostId, ServerMetrics, SessionId, TopProcess};
 use egui::{
-    Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Key, Layout, Modifiers, Pos2,
-    Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, ImeEvent, Key, Layout,
+    Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
 };
 use vt100::{Color as VtColor, Parser};
 
@@ -133,6 +133,182 @@ pub struct SearchMatch {
     pub message: usize,
     pub start: usize,
     pub end: usize,
+}
+
+/// Maximum number of image-placeholder chips inserted per chat block.
+///
+/// A binary stream can contain thousands of image sequences; capping them keeps
+/// the transcript readable and the render cost bounded.
+pub const MAX_IMAGE_PLACEHOLDERS_PER_BLOCK: usize = 20;
+
+/// Prefix shared by every image placeholder, used to count them per block.
+const IMAGE_PLACEHOLDER_PREFIX: &str = "[imagen ";
+
+/// Inline image protocol detected in one PTY chunk.
+///
+/// Detection is all this module does: the image bytes are never decoded, so the
+/// chat shows a placeholder and the raw grid silently drops the sequence. That
+/// is the documented degradation until a decoder lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageProtocol {
+    /// Kitty graphics protocol (`APC G`).
+    Kitty,
+    /// iTerm2 inline images (`OSC 1337;File=`).
+    Iterm2,
+    /// Sixel graphics (`DCS … q`).
+    Sixel,
+}
+
+impl ImageProtocol {
+    /// Stable label used in UI text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kitty => "kitty",
+            Self::Iterm2 => "iTerm2",
+            Self::Sixel => "sixel",
+        }
+    }
+
+    /// Compact placeholder inserted into the chat transcript.
+    #[must_use]
+    pub fn placeholder(self) -> String {
+        format!("{IMAGE_PLACEHOLDER_PREFIX}{}]", self.label())
+    }
+}
+
+/// Detects a kitty, iTerm2 or sixel image sequence in one PTY chunk.
+///
+/// The ANSI sanitizer already removes the sequence from the visible text; this
+/// helper only decides which placeholder to show. A sequence split across two
+/// chunks is out of scope, so a split image shows no chip. When a chunk carries
+/// more than one protocol the earliest sequence wins.
+#[must_use]
+pub fn detect_image_protocol(chunk: &[u8]) -> Option<ImageProtocol> {
+    let candidates = [
+        (find_bytes(chunk, b"\x1b_G"), ImageProtocol::Kitty),
+        (find_bytes(chunk, b"\x1b]1337;File="), ImageProtocol::Iterm2),
+        (find_sixel(chunk), ImageProtocol::Sixel),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(index, protocol)| index.map(|index| (index, protocol)))
+        .min_by_key(|(index, _)| *index)
+        .map(|(_, protocol)| protocol)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Position of a sixel `DCS` introducer followed by parameters and `q`.
+///
+/// Only digits, `;`, `:` and `?` are accepted before the `q`, so an unrelated
+/// DCS sequence cannot be mistaken for sixel.
+fn find_sixel(chunk: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index + 2 < chunk.len() {
+        if chunk[index] == 0x1b && chunk[index + 1] == b'P' {
+            let mut cursor = index + 2;
+            while let Some(byte) = chunk.get(cursor) {
+                if *byte == b'q' {
+                    return Some(index);
+                }
+                if !(byte.is_ascii_digit() || matches!(byte, b';' | b':' | b'?')) {
+                    break;
+                }
+                cursor += 1;
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether `line` is one of the compact image placeholders.
+#[must_use]
+fn is_image_placeholder(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with(IMAGE_PLACEHOLDER_PREFIX) && trimmed.ends_with(']')
+}
+
+/// Placeholder text for the next image in a block that already holds
+/// `existing` placeholders, or `None` once the per-block cap is reached.
+#[must_use]
+fn image_placeholder_for_block(existing: usize, protocol: ImageProtocol) -> Option<String> {
+    (existing < MAX_IMAGE_PLACEHOLDERS_PER_BLOCK).then(|| protocol.placeholder())
+}
+
+/// Coarse classification of a chat line for the optional rich renderer.
+///
+/// It is intentionally shallow: only the current line is inspected, no code is
+/// parsed, and a false positive merely changes the colour. The renderer never
+/// edits the text, so copy and search keep working on the original content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Plain,
+    /// The whole trimmed line looks like a file path.
+    Path,
+    /// The line starts with `warning:`/`warn:`.
+    Warning,
+    /// The line starts with `error:`.
+    Error,
+}
+
+/// Classifies one line for the rich renderer.
+///
+/// Precedence is `Error` > `Warning` > `Path`; matching is case-insensitive for
+/// the log prefixes and accepts the full path prefixes `./`, `/` and `~/`.
+#[must_use]
+pub fn classify_line(line: &str) -> LineKind {
+    let trimmed = line.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("error:") || lower.starts_with("error ") {
+        return LineKind::Error;
+    }
+    if lower.starts_with("warning:") || lower.starts_with("warning ") || lower.starts_with("warn:")
+    {
+        return LineKind::Warning;
+    }
+    if is_path_token(trimmed) {
+        LineKind::Path
+    } else {
+        LineKind::Plain
+    }
+}
+
+fn is_path_token(token: &str) -> bool {
+    (token.starts_with("./") && token.len() > 2)
+        || (token.starts_with("~/") && token.len() > 2)
+        || (token.starts_with('/') && token.len() > 1)
+}
+
+/// Bytes a committed IME composition must send to the PTY.
+///
+/// Only `ImeEvent::Commit` yields bytes. `Preedit` (the in-progress
+/// composition) is deliberately ignored so preview glyphs never reach the
+/// shell; an empty `Preedit` cancels the composition. `Event::Text` keeps
+/// flowing through the normal text path.
+///
+/// `winit` only emits these events when the platform text-input/IME is active.
+/// On Linux that requires the desktop IME (fcitx/ibus) to be running and the
+/// window to have text input enabled; without it, accented keys still arrive as
+/// `Event::Text`.
+#[must_use]
+pub fn ime_bytes(event: &Event) -> Option<Vec<u8>> {
+    match event {
+        Event::Ime(ImeEvent::Commit(text)) if !text.is_empty() => Some(text.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+/// Whether `key` must be held back because an IME composition is in progress.
+///
+/// Enter during composition belongs to the IME (it confirms the candidate), so
+/// it must not submit the command or reach the PTY.
+#[must_use]
+fn key_is_blocked_by_composition(key: Key, preedit: &str) -> bool {
+    key == Key::Enter && !preedit.is_empty()
 }
 
 /// How long the “¿Seguro?” guard stays armed for a destructive re-run.
@@ -692,7 +868,14 @@ pub struct SessionTab {
     pub parser: Parser,
     pub chat: Vec<ChatMessage>,
     pub input: String,
+    /// Composition preview of the platform IME in raw mode. It is rendered but
+    /// never sent; `Event::Ime(ImeEvent::Commit)` clears it and sends the text.
+    ime_preedit: String,
     pub raw_mode: bool,
+    /// Per-tab toggle for the rich renderer. It defaults to on because chat is
+    /// the default view; raw mode always draws the untouched VT grid and simply
+    /// ignores the flag.
+    pub rich_render: bool,
     pub search: String,
     pub search_open: bool,
     /// Whether the scrollback search distinguishes upper and lower case.
@@ -781,7 +964,9 @@ impl SessionTab {
             ),
             chat: vec![ChatMessage::system("Conectando…")],
             input: String::new(),
+            ime_preedit: String::new(),
             raw_mode: false,
+            rich_render: true,
             search: String::new(),
             search_open: false,
             search_case_sensitive: false,
@@ -867,11 +1052,39 @@ impl SessionTab {
 
     fn append_output(&mut self, bytes: &[u8]) {
         let sanitized = self.utf8.push(bytes);
-        if sanitized.is_empty() {
+        let mut text =
+            if sanitized.is_empty() { String::new() } else { self.filter.push(&sanitized) };
+        if let Some(protocol) = detect_image_protocol(bytes) {
+            self.push_image_placeholder(&mut text, protocol);
+        }
+        if text.is_empty() {
             return;
         }
-        let text = self.filter.push(&sanitized);
         self.append_terminal_text(&text);
+    }
+
+    /// Adds a placeholder chip for an image sequence, capped per terminal block.
+    ///
+    /// The raw bytes still reach `vt100` untouched; only the chat transcript
+    /// gets the compact placeholder. The count is read from the current block,
+    /// so a new command starts a fresh budget without extra state.
+    fn push_image_placeholder(&mut self, text: &mut String, protocol: ImageProtocol) {
+        let existing = self
+            .chat
+            .last()
+            .filter(|message| message.role == ChatRole::Terminal)
+            .map_or(0, |message| message.text.matches(IMAGE_PLACEHOLDER_PREFIX).count());
+        if existing >= MAX_IMAGE_PLACEHOLDERS_PER_BLOCK {
+            return;
+        }
+        let Some(placeholder) = image_placeholder_for_block(existing, protocol) else {
+            return;
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&placeholder);
+        text.push('\n');
     }
 
     /// Appends already-filtered chat text, merging it with the last terminal
@@ -1185,6 +1398,16 @@ impl SessionTab {
                 if ui.selectable_label(!self.raw_mode, "Chat").clicked() {
                     self.raw_mode = false;
                 }
+                if !self.raw_mode
+                    && ui
+                        .selectable_label(self.rich_render, "Render enriquecido")
+                        .on_hover_text(
+                            "Colorea rutas, errores y avisos; el texto copiado no cambia",
+                        )
+                        .clicked()
+                {
+                    self.rich_render = !self.rich_render;
+                }
                 if !self.raw_mode && ui.small_button("Copiar todo").clicked() {
                     ui.ctx().copy_text(transcript(&self.chat));
                 }
@@ -1307,6 +1530,7 @@ impl SessionTab {
             ui.ctx().request_repaint_after(pending.expires.saturating_duration_since(now));
         }
         let pending = self.rerun_confirm.as_ref().map(|pending| pending.command.as_str());
+        let rich = self.rich_render;
         let height = (ui.available_height() - 52.0).max(140.0);
         let mut actions = Vec::new();
         egui::ScrollArea::vertical()
@@ -1333,6 +1557,7 @@ impl SessionTab {
                             pending,
                             highlighted,
                             message_matches,
+                            rich,
                         )
                     });
                     if let Some(action) = rendered.inner {
@@ -1672,14 +1897,66 @@ impl SessionTab {
             );
         }
 
+        if !self.ime_preedit.is_empty() && response.has_focus() {
+            // Composition preview: visible at the cursor but never forwarded to
+            // the PTY. It disappears as soon as the IME commits or cancels.
+            let position = Pos2::new(
+                origin.x + f32::from(cursor_col) * char_width,
+                origin.y + f32::from(cursor_row) * row_height,
+            );
+            let width = (char_width * self.ime_preedit.chars().count() as f32).max(char_width);
+            painter.rect_filled(
+                Rect::from_min_size(position, Vec2::new(width, row_height)),
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(
+                    theme::AMBER.r(),
+                    theme::AMBER.g(),
+                    theme::AMBER.b(),
+                    45,
+                ),
+            );
+            painter.text(position, Align2::LEFT_TOP, &self.ime_preedit, font.clone(), theme::AMBER);
+        }
+
         if response.has_focus() {
             let application_cursor = self.parser.screen().application_cursor();
             let events = ui.input(|input| input.events.clone());
             for event in events {
+                // IME: winit only delivers these events when the platform's
+                // text input is enabled (on Wayland/X11 that means the desktop
+                // IME, e.g. fcitx/ibus, is running).
+                if let Event::Ime(ime) = &event {
+                    match ime {
+                        ImeEvent::Preedit { text, .. } => {
+                            self.ime_preedit = text.clone();
+                            continue;
+                        }
+                        ImeEvent::Commit(_) => {}
+                        _ => {
+                            // Disabled/cancel variants: drop the preview.
+                            self.ime_preedit.clear();
+                            continue;
+                        }
+                    }
+                }
+                if let Some(bytes) = ime_bytes(&event) {
+                    self.ime_preedit.clear();
+                    self.send_bytes(app, &bytes);
+                    continue;
+                }
                 match event {
-                    Event::Text(text) => self.send_bytes(app, text.as_bytes()),
+                    Event::Text(text) => {
+                        // While composing, the IME owns the text; do not leak the
+                        // preview through the plain text event.
+                        if self.ime_preedit.is_empty() {
+                            self.send_bytes(app, text.as_bytes());
+                        }
+                    }
                     Event::Paste(text) => self.send_bytes(app, text.as_bytes()),
                     Event::Key { key, pressed: true, modifiers, .. } => {
+                        if key_is_blocked_by_composition(key, &self.ime_preedit) {
+                            continue;
+                        }
                         if let Some(bytes) = key_bytes(key, modifiers, application_cursor) {
                             self.send_bytes(app, &bytes);
                         }
@@ -2618,6 +2895,7 @@ fn render_message(
     pending_confirm: Option<&str>,
     active_match: Option<(usize, usize)>,
     match_count: usize,
+    rich: bool,
 ) -> Option<ChatAction> {
     let matched = match_count > 0;
     let mut action = None;
@@ -2668,7 +2946,7 @@ fn render_message(
                 frame.show(ui, |ui| {
                     ui.set_max_width((ui.available_width() * 0.72).max(160.0));
                     ui.vertical(|ui| {
-                        render_linked_text(ui, &message.text, theme::TEXT, active_match);
+                        render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
                         ui.horizontal(|ui| {
                             if ui.small_button("Copiar").clicked() {
                                 ui.ctx().copy_text(message.text.clone());
@@ -2730,9 +3008,10 @@ fn render_message(
                                 &collapsed_preview(&message.text),
                                 theme::TEXT,
                                 active_match,
+                                rich,
                             );
                         } else {
-                            render_linked_text(ui, &message.text, theme::TEXT, active_match);
+                            render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
                         }
                         ui.horizontal(|ui| {
                             // Copy always takes the full block, never the
@@ -2788,6 +3067,7 @@ fn render_linked_text(
     text: &str,
     color: Color32,
     active_match: Option<(usize, usize)>,
+    rich: bool,
 ) {
     const SIZE: f32 = 13.0;
     let link_color = ui.visuals().hyperlink_color;
@@ -2797,7 +3077,18 @@ fn render_linked_text(
         let line_length = line.chars().count();
         if line.is_empty() {
             ui.label(RichText::new(" ").monospace().size(SIZE).color(color));
+        } else if is_image_placeholder(line) {
+            // Detected image protocols are never decoded: the placeholder is
+            // the whole rendering, and the original bytes stay out of the chat.
+            theme::chip(ui, line.trim(), theme::MUTED);
         } else {
+            let kind = if rich { classify_line(line) } else { LineKind::Plain };
+            let line_color = match kind {
+                LineKind::Error => theme::RED,
+                LineKind::Warning => theme::AMBER,
+                LineKind::Path => link_color,
+                LineKind::Plain => color,
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let mut segment_start = line_start;
@@ -2807,12 +3098,12 @@ fn render_linked_text(
                             for (piece, highlighted) in
                                 highlight_pieces(&segment_text, segment_start, active_match)
                             {
-                                let mut rich =
-                                    RichText::new(piece).monospace().size(SIZE).color(color);
+                                let mut rich_text =
+                                    RichText::new(piece).monospace().size(SIZE).color(line_color);
                                 if highlighted {
-                                    rich = rich.background_color(active_match_fill());
+                                    rich_text = rich_text.background_color(active_match_fill());
                                 }
-                                ui.label(rich);
+                                ui.label(rich_text);
                             }
                             segment_start += segment_text.chars().count();
                         }
@@ -3934,5 +4225,91 @@ mod tests {
         assert_eq!(code_fence("plain"), "```");
         assert_eq!(code_fence("a ``` b"), "````");
         assert_eq!(code_fence("````"), "`````");
+    }
+
+    #[test]
+    fn ime_commit_sends_utf8_bytes() {
+        let event = Event::Ime(ImeEvent::Commit("ñandú 世界".to_owned()));
+        assert_eq!(ime_bytes(&event), Some("ñandú 世界".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn ime_preedit_is_shown_but_never_sent() {
+        let event = Event::Ime(ImeEvent::Preedit {
+            text: "にほん".to_owned(),
+            active_range_chars: Some(0..2),
+        });
+        assert_eq!(ime_bytes(&event), None);
+    }
+
+    #[test]
+    fn ime_cancel_and_plain_events_send_nothing() {
+        let cancelled =
+            Event::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None });
+        assert_eq!(ime_bytes(&cancelled), None);
+        assert_eq!(ime_bytes(&Event::Ime(ImeEvent::Commit(String::new()))), None);
+        assert_eq!(ime_bytes(&Event::Text("a".to_owned())), None);
+    }
+
+    #[test]
+    fn enter_is_held_while_composing() {
+        assert!(key_is_blocked_by_composition(Key::Enter, "に"));
+        assert!(!key_is_blocked_by_composition(Key::Enter, ""));
+        assert!(!key_is_blocked_by_composition(Key::A, "に"));
+    }
+
+    #[test]
+    fn detects_each_image_protocol() {
+        assert_eq!(
+            detect_image_protocol(b"\x1b_Ga=T,f=100;AAAA\x1b\\"),
+            Some(ImageProtocol::Kitty)
+        );
+        assert_eq!(
+            detect_image_protocol(b"\x1b]1337;File=inline=1:AAAA\x07"),
+            Some(ImageProtocol::Iterm2)
+        );
+        assert_eq!(
+            detect_image_protocol(b"\x1bPq#0;2;0;0;0#0~~@@\x1b\\"),
+            Some(ImageProtocol::Sixel)
+        );
+    }
+
+    #[test]
+    fn plain_text_has_no_image_protocol() {
+        assert_eq!(detect_image_protocol(b"hola mundo\n"), None);
+        assert_eq!(detect_image_protocol(b"\x1b[1;32mverde\x1b[0m"), None);
+        assert_eq!(detect_image_protocol(b""), None);
+    }
+
+    #[test]
+    fn image_placeholders_are_capped_per_block() {
+        assert_eq!(
+            image_placeholder_for_block(0, ImageProtocol::Kitty),
+            Some("[imagen kitty]".to_owned())
+        );
+        assert_eq!(
+            image_placeholder_for_block(MAX_IMAGE_PLACEHOLDERS_PER_BLOCK - 1, ImageProtocol::Sixel),
+            Some("[imagen sixel]".to_owned())
+        );
+        assert_eq!(
+            image_placeholder_for_block(MAX_IMAGE_PLACEHOLDERS_PER_BLOCK, ImageProtocol::Iterm2),
+            None
+        );
+        assert!(is_image_placeholder("[imagen iTerm2]"));
+        assert!(!is_image_placeholder("imagen kitty"));
+    }
+
+    #[test]
+    fn classifies_error_warning_path_and_plain_lines() {
+        assert_eq!(classify_line("error: no se pudo compilar"), LineKind::Error);
+        assert_eq!(classify_line("  ERROR: fallo"), LineKind::Error);
+        assert_eq!(classify_line("warning: variable sin usar"), LineKind::Warning);
+        assert_eq!(classify_line("warn: revisa esto"), LineKind::Warning);
+        assert_eq!(classify_line("./src/main.rs"), LineKind::Path);
+        assert_eq!(classify_line("/var/log/syslog"), LineKind::Path);
+        assert_eq!(classify_line("~/notas.txt"), LineKind::Path);
+        assert_eq!(classify_line("hola mundo"), LineKind::Plain);
+        assert_eq!(classify_line("usa ./src/main.rs"), LineKind::Plain);
+        assert_eq!(classify_line("/"), LineKind::Plain);
     }
 }
