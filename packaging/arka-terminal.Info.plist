@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Plantilla de Info.plist para `Arka Terminal.app`.
+  `packaging/macos-bundle.sh` la copia a Contents/Info.plist y sustituye
+  `__ARKA_VERSION__` por la versión detectada (sin la `v` inicial del tag).
+  El ejecutable dentro del bundle se llama `arka-terminal` (el binario de
+  Cargo es `arka`; el script lo renombra).
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>es</string>
+  <key>CFBundleDisplayName</key>
+  <string>Arka Terminal</string>
+  <key>CFBundleExecutable</key>
+  <string>arka-terminal</string>
+  <key>CFBundleIconFile</key>
+  <string>arka-terminal.icns</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.arka.terminal</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Arka Terminal</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>__ARKA_VERSION__</string>
+  <key>CFBundleVersion</key>
+  <string>__ARKA_VERSION__</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>GPL-3.0-or-later</string>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>

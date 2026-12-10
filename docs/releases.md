@@ -66,8 +66,12 @@ Contenido de cada paquete:
 - `README.md`.
 - `LICENSE` (GPL-3.0-or-later).
 
-El binario se llama `arka`; el script `packaging/install-linux.sh` lo renombra a
-`arka-terminal` al instalarlo en el sistema.
+El zip de macOS lleva el ejecutable **suelto** (no un `.app`) en
+`arka-terminal-vX.Y.Z/`; el de Windows lleva `arka.exe` en esa misma carpeta.
+Ambos son portables y **no llevan firma de distribución** (Developer
+ID/Authenticode) ni notarización. El binario se llama `arka`; el script
+`packaging/install-linux.sh` lo renombra a `arka-terminal` al instalarlo en el
+sistema.
 
 ## Build local reproducible
 
@@ -100,6 +104,43 @@ tar -czf "dist/arka-terminal-${VERSION}-linux-x86_64.tar.gz" -C dist "arka-termi
 sha256sum "dist/arka-terminal-${VERSION}-linux-x86_64.tar.gz" \
   > dist/SHA256SUMS-linux-x86_64.txt
 ```
+
+### macOS y Windows (local)
+
+El workflow también sube **zips sin firma de distribución** para macOS y
+Windows: no hay Developer ID, notarización, Authenticode ni instalador. Para
+generar artefactos equivalentes en tu máquina:
+
+macOS (desde un Mac):
+
+```bash
+cargo build --release --locked -p arka-ui
+./packaging/macos-bundle.sh
+# -> dist/Arka Terminal.app (firma ad-hoc con codesign si existe)
+```
+
+El script arma un `.app` con `Contents/Info.plist` (identificador
+`dev.arka.terminal`), el ejecutable renombrado a `arka-terminal` y el icono si
+está disponible. Firma **ad-hoc** (`codesign --sign -`) y no notariza: el
+resultado no es apto para distribución sin avisos de Gatekeeper. El zip de la
+release no contiene `.app`; si quieres uno, genera el bundle y comprímelo tú
+(por ejemplo `ditto -c -k --keepParent "dist/Arka Terminal.app" dist/arka-terminal-vX.Y.Z-macos-aarch64-app.zip`).
+Los checksums de un build local no coinciden con los publicados.
+
+Windows (PowerShell 5.1 o 7):
+
+```powershell
+cargo build --release --locked -p arka-ui
+pwsh -File .\packaging\windows-package.ps1
+# -> dist\arka-terminal-<version>-windows-x86_64.zip
+#    dist\SHA256SUMS-windows-x86_64.txt
+```
+
+El script copia `arka.exe`, `README.md` y `LICENSE` a una carpeta
+`arka-terminal\`, la comprime con `Compress-Archive` y calcula el SHA-256. No
+genera instalador ni firma Authenticode; no requiere WiX ni Inno Setup. El zip
+resultante extrae en `arka-terminal\`, mientras que el del CI extrae en
+`arka-terminal-vX.Y.Z\`; el contenido es el mismo.
 
 Alcance de la reproducibilidad:
 
@@ -144,10 +185,13 @@ no como firma de código.
 ## Limitaciones conocidas
 
 - **macOS sin firmar ni notarizar.** Gatekeeper puede bloquear el binario. Para
-  abrirlo: clic derecho → **Abrir**, o `xattr -d com.apple.quarantine arka`.
+  abrirlo: clic derecho → **Abrir**, o `xattr -dr com.apple.quarantine arka`.
   El artefacto es `macos-aarch64` (runner `macos-latest`); no hay build Intel.
+  El zip no incluye un `.app`: se genera en local con
+  `packaging/macos-bundle.sh`, que firma ad-hoc pero **no** notariza.
 - **Windows sin firmar.** SmartScreen puede mostrar "Windows protegió su PC".
-  No hay firma Authenticode ni instalador `.msi`/`.exe`; es un zip portable.
+  No hay firma Authenticode ni instalador `.msi`/`.exe`; es un zip portable que
+  se reproduce con `packaging/windows-package.ps1` (zip + checksum, sin firma).
 - **Linux dinámico.** El binario enlaza contra las bibliotecas del sistema
   (X11/Wayland, OpenGL/EGL, fuentes). Necesita los paquetes listados en
   [`installation.md`](installation.md); el `.tar.gz` no las incluye. Está
