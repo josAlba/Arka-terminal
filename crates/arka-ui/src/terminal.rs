@@ -14,6 +14,7 @@ use arka_application::{
     ProfileView, ResizeSession, TerminalEvent, WriteToSession,
 };
 use arka_domain::{HostId, ServerMetrics, SessionId, TopProcess};
+use arka_infrastructure::metrics::{classify_probe_error, ProbeErrorClass};
 use egui::{
     Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, ImeEvent, Key, Layout,
     Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
@@ -894,11 +895,62 @@ pub const fn should_poll(active: bool, window_focused: bool, interval_elapsed: b
     active && window_focused && interval_elapsed
 }
 
+/// CSV header for the metrics export (ARK-309).
+pub const METRICS_CSV_HEADER: &str =
+    "timestamp,cpu,ram,load,latency_ms,disk_used,disk_total,net_rx,net_tx,gpu";
+
+/// Spanish hint for a classified probe error (ARK-307).
+#[must_use]
+pub fn probe_error_hint(class: ProbeErrorClass) -> &'static str {
+    match class {
+        ProbeErrorClass::PermissionDenied => "Sin permisos para leer las métricas del sistema.",
+        ProbeErrorClass::Unsupported => "Este sistema operativo no está soportado para métricas.",
+        ProbeErrorClass::Network => "Revisa la conexión con el host e inténtalo de nuevo.",
+        ProbeErrorClass::Timeout => "El sondeo superó el tiempo límite; reintenta.",
+        ProbeErrorClass::Other => "No se pudieron leer las métricas.",
+    }
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Serializes the sampled metrics as CSV, oldest first.
+#[must_use]
+pub fn metrics_csv(samples: &[ServerMetrics]) -> String {
+    let mut out = String::from(METRICS_CSV_HEADER);
+    out.push('\n');
+    for sample in samples {
+        let load = sample.load_average().map(|load| format!("{:.2}", load[0])).unwrap_or_default();
+        let cells = [
+            sample.captured_at().to_rfc3339(),
+            format!("{:.1}", sample.cpu_percent()),
+            format!("{:.1}", sample.memory_percent()),
+            load,
+            sample.latency_ms().to_string(),
+            sample.disk_used_bytes().map(|value| value.to_string()).unwrap_or_default(),
+            sample.disk_total_bytes().map(|value| value.to_string()).unwrap_or_default(),
+            sample.network_rx_bytes().map(|value| value.to_string()).unwrap_or_default(),
+            sample.network_tx_bytes().map(|value| value.to_string()).unwrap_or_default(),
+            sample.gpu_percent().map(|value| format!("{value:.1}")).unwrap_or_default(),
+        ];
+        out.push_str(&cells.iter().map(|cell| csv_cell(cell)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct MetricsState {
     pub latest: Option<ServerMetrics>,
     pub error: Option<String>,
     pub history: Vec<f32>,
+    /// Full samples backing the CSV export (ARK-309), capped like `history`.
+    pub samples: Vec<ServerMetrics>,
     /// Wall-clock capture time of each entry in `history`, kept in sync so the
     /// sparkline tooltip can label the samples.
     pub history_times: Vec<chrono::DateTime<chrono::Utc>>,
@@ -927,9 +979,13 @@ impl MetricsState {
         let captured_at = metrics.captured_at();
         self.history.push(metrics.cpu_percent());
         self.history_times.push(captured_at);
+        self.samples.push(metrics.clone());
         while self.history.len() > METRICS_HISTORY_CAP {
             self.history.remove(0);
             self.history_times.remove(0);
+        }
+        while self.samples.len() > METRICS_HISTORY_CAP {
+            self.samples.remove(0);
         }
         let alerts =
             evaluate_alerts(&metrics, &AlertThresholds::default(), &mut self.alert_cooldowns);
@@ -2644,16 +2700,26 @@ impl SessionTab {
     }
 
     pub fn render_metrics(&mut self, ui: &mut Ui, accent: Color32) {
+        let mut export = false;
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("MÉTRICAS").small().color(theme::MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.metrics.latest.is_some() && ui.small_button("Exportar").clicked() {
+                    export = true;
+                }
                 ui.label(RichText::new("cada 2 s").small().color(theme::MUTED));
             });
         });
         ui.label(RichText::new(&self.title).strong().size(17.0));
         ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
         ui.add_space(8.0);
+        if export {
+            let csv = metrics_csv(&self.metrics.samples);
+            let rows = csv.lines().count().saturating_sub(1);
+            ui.ctx().copy_text(csv);
+            self.push_system(format!("Métricas exportadas al portapapeles ({rows} muestras)."));
+        }
 
         if let Some(error) = &self.metrics.error {
             egui::Frame::new()
@@ -2667,6 +2733,11 @@ impl SessionTab {
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.label(RichText::new(error).small().color(theme::RED));
+                    ui.label(
+                        RichText::new(probe_error_hint(classify_probe_error(error)))
+                            .small()
+                            .color(theme::MUTED),
+                    );
                 });
             ui.add_space(6.0);
         }
@@ -5469,5 +5540,41 @@ mod tests {
         tab.refresh_search();
         assert_eq!(tab.search_current, current);
         assert_eq!(tab.search_matches.len(), 2);
+    }
+
+    #[test]
+    fn metrics_csv_has_a_header_and_one_row_per_sample() {
+        let sample = ServerMetrics::new(
+            12.5,
+            4_000,
+            10_000,
+            Some([0.5, 0.4, 0.3]),
+            Some(3600),
+            15.0,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let csv = metrics_csv(std::slice::from_ref(&sample));
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some(METRICS_CSV_HEADER));
+        let row = lines.next().expect("una fila");
+        assert!(row.starts_with(&sample.captured_at().to_rfc3339()), "fila: {row}");
+        assert!(row.contains("12.5"));
+        assert_eq!(lines.count(), 0);
+    }
+
+    #[test]
+    fn metrics_csv_quotes_cells_and_handles_empty_history() {
+        assert_eq!(metrics_csv(&[]), format!("{METRICS_CSV_HEADER}\n"));
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn probe_hints_are_specific_per_class() {
+        assert!(probe_error_hint(ProbeErrorClass::PermissionDenied).contains("permisos"));
+        assert!(probe_error_hint(ProbeErrorClass::Unsupported).contains("soportado"));
+        assert!(probe_error_hint(ProbeErrorClass::Network).contains("conexión"));
+        assert!(probe_error_hint(ProbeErrorClass::Timeout).contains("tiempo"));
     }
 }

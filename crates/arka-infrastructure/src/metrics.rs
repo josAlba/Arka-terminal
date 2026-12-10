@@ -26,6 +26,96 @@ use crate::{host_key_prompt::HostKeyPrompter, ssh};
 /// only trips on a hung transport.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Coarse cause of a failed metrics probe, derived from its message.
+///
+/// The UI uses it to show an actionable Spanish hint and to decide whether a
+/// retry makes sense. Classification is intentionally heuristic: probe errors
+/// come from SSH, the remote shell and `sysinfo`, and only the message text is
+/// available at the edge (ARK-307).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeErrorClass {
+    /// The target refused access (for example an unreadable `/proc` or a
+    /// rejected authentication).
+    PermissionDenied,
+    /// The remote OS or command is not supported.
+    Unsupported,
+    /// The transport failed (refused, reset, unreachable, broken channel).
+    Network,
+    /// The probe or the SSH handshake exceeded its deadline.
+    Timeout,
+    /// Anything else, including malformed output.
+    Other,
+}
+
+/// Classifies a metrics probe error message.
+///
+/// Timeouts win over network errors (`connection timed out`), and permission
+/// errors win over the generic unsupported/output messages. Unknown messages
+/// fall back to [`ProbeErrorClass::Other`] so the caller always has a hint.
+#[must_use]
+pub fn classify_probe_error(message: &str) -> ProbeErrorClass {
+    let lower = message.to_lowercase();
+    if contains_any(&lower, &["tiempo límite", "timed out", "timeout"]) {
+        return ProbeErrorClass::Timeout;
+    }
+    if contains_any(
+        &lower,
+        &[
+            "permission denied",
+            "operation not permitted",
+            "not permitted",
+            "permiso denegado",
+            "sin permisos",
+            "no tiene permisos",
+            "access denied",
+            "eacces",
+            "código 126",
+        ],
+    ) {
+        return ProbeErrorClass::PermissionDenied;
+    }
+    if contains_any(
+        &lower,
+        &[
+            "no está soportado",
+            "no soportado",
+            "not supported",
+            "unsupported",
+            "no implementado",
+            "no está implementado",
+        ],
+    ) {
+        return ProbeErrorClass::Unsupported;
+    }
+    if contains_any(
+        &lower,
+        &[
+            "connection refused",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "network is unreachable",
+            "no route to host",
+            "broken pipe",
+            "conexión rechazada",
+            "fue rechazada",
+            "conexión restablecida",
+            "red inalcanzable",
+            "transporte ssh",
+            "conexión corta",
+            "ssh",
+            "canal",
+        ],
+    ) {
+        return ProbeErrorClass::Network;
+    }
+    ProbeErrorClass::Other
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
 /// Remote probe payload. Pins `LC_ALL=C` so `awk` and `top` use `.` as the
 /// decimal separator (a Spanish locale would emit `18,54` and break parsing),
 /// then runs `uname -s` once and dispatches:
@@ -1062,6 +1152,80 @@ mod tests {
 
     const ARKA_PAYLOAD: &[u8] = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\n";
 
+    #[test]
+    fn classifies_permission_errors_in_english_and_spanish() {
+        for message in [
+            "Permission denied (publickey)",
+            "open /proc/stat: Operation not permitted",
+            "permiso denegado al leer /proc/meminfo",
+            "el comando no tiene permisos para leer /proc",
+            "el sondeo de métricas falló (código 126)",
+        ] {
+            assert_eq!(
+                classify_probe_error(message),
+                ProbeErrorClass::PermissionDenied,
+                "mensaje: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_unsupported_systems() {
+        for message in [
+            "the remote system is not supported",
+            "Unsupported platform: FreeBSD",
+            "el sistema remoto «FreeBSD» no está soportado: Arka mide métricas remotas solo en Linux y macOS",
+            "el comando remoto no está implementado",
+        ] {
+            assert_eq!(
+                classify_probe_error(message),
+                ProbeErrorClass::Unsupported,
+                "mensaje: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_network_errors() {
+        for message in [
+            "Connection refused by 10.0.0.1",
+            "no route to host",
+            "network is unreachable",
+            "broken pipe while writing to the channel",
+            "no se pudo reutilizar el transporte SSH (sin transporte); conexión corta: fallo",
+            "la conexión fue rechazada por el servidor",
+        ] {
+            assert_eq!(
+                classify_probe_error(message),
+                ProbeErrorClass::Network,
+                "mensaje: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_timeouts_before_network_errors() {
+        for message in [
+            "el sondeo de métricas superó el tiempo límite de 15 s",
+            "la conexión SSH a example.com:22 superó el tiempo límite de 10 s",
+            "Connection timed out",
+            "request TIMEOUT",
+        ] {
+            assert_eq!(
+                classify_probe_error(message),
+                ProbeErrorClass::Timeout,
+                "mensaje: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_messages_are_other() {
+        for message in ["", "algo raro pasó", "la salida remota no incluye ARKA_CPU"] {
+            assert_eq!(classify_probe_error(message), ProbeErrorClass::Other, "mensaje: {message}");
+        }
+    }
+
     fn test_host(auth: AuthMethod, hostname: &str, port: u16) -> Host {
         Host::create(
             HostId::new(),
@@ -1074,6 +1238,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             Utc::now(),
         )
