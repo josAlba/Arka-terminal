@@ -1,6 +1,7 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -221,6 +222,92 @@ fn replace_known_host_key(
     learn_known_hosts_path(host, port, key, path).map_err(|error| error.to_string())
 }
 
+/// Identifies one remote-forward route: the SSH endpoint plus the address the
+/// server was asked to listen on.
+///
+/// The server reports the requested `connected_address:connected_port` when it
+/// opens a `forwarded-tcpip` channel, so the client can pick the rule (and its
+/// local target) that owns that channel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ForwardRouteKey {
+    pub host: String,
+    pub port: u16,
+    pub bind_address: String,
+    pub bind_port: u16,
+}
+
+impl ForwardRouteKey {
+    pub(crate) fn new(
+        host: impl Into<String>,
+        port: u16,
+        bind_address: impl Into<String>,
+        bind_port: u16,
+    ) -> Self {
+        Self { host: host.into(), port, bind_address: bind_address.into(), bind_port }
+    }
+}
+
+/// A channel the server opened for a remote forward (`forwarded-tcpip`).
+pub(crate) struct ForwardedChannel {
+    pub channel: russh::Channel<russh::client::Msg>,
+}
+
+/// Sender half used by the client handler to deliver forwarded channels to the
+/// port-forwarder runtime.
+pub(crate) type ForwardedSender = tokio::sync::mpsc::UnboundedSender<ForwardedChannel>;
+
+/// Process-wide registry of remote-forward routes.
+///
+/// The handler attached to a live session is created at connect time, before a
+/// forwarder may exist. Routing through this shared registry lets a rule
+/// registered later receive server-initiated channels without reconnecting.
+#[derive(Default)]
+pub(crate) struct ForwardRoutes {
+    routes: Mutex<HashMap<ForwardRouteKey, ForwardedSender>>,
+}
+
+impl ForwardRoutes {
+    /// Registers `sender` for `key`, returning `false` when the route already
+    /// exists. A second rule for the same remote endpoint must not steal the
+    /// first rule's channels.
+    pub(crate) fn register(&self, key: ForwardRouteKey, sender: ForwardedSender) -> bool {
+        let mut routes = match self.routes.lock() {
+            Ok(routes) => routes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if routes.contains_key(&key) {
+            return false;
+        }
+        routes.insert(key, sender);
+        true
+    }
+
+    /// Removes the route for `key`, returning its sender when it was present.
+    pub(crate) fn unregister(&self, key: &ForwardRouteKey) -> Option<ForwardedSender> {
+        let mut routes = match self.routes.lock() {
+            Ok(routes) => routes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        routes.remove(key)
+    }
+
+    /// Returns a clone of the sender registered for `key`, if any.
+    pub(crate) fn sender_for(&self, key: &ForwardRouteKey) -> Option<ForwardedSender> {
+        let routes = match self.routes.lock() {
+            Ok(routes) => routes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        routes.get(key).cloned()
+    }
+}
+
+/// Shared registry instance used by every `ClientHandler`.
+static FORWARD_ROUTES: OnceLock<Arc<ForwardRoutes>> = OnceLock::new();
+
+pub(crate) fn forward_routes() -> Arc<ForwardRoutes> {
+    Arc::clone(FORWARD_ROUTES.get_or_init(|| Arc::new(ForwardRoutes::default())))
+}
+
 /// Minimal russh client handler that enforces the host key policy and records
 /// a user-readable rejection reason for `connect`.
 pub(crate) struct ClientHandler {
@@ -229,6 +316,7 @@ pub(crate) struct ClientHandler {
     policy: HostKeyPolicy,
     rejection: Arc<Mutex<Option<String>>>,
     prompter: Option<Arc<dyn HostKeyPrompter>>,
+    routes: Arc<ForwardRoutes>,
 }
 
 impl ClientHandler {
@@ -238,8 +326,9 @@ impl ClientHandler {
         policy: HostKeyPolicy,
         rejection: Arc<Mutex<Option<String>>>,
         prompter: Option<Arc<dyn HostKeyPrompter>>,
+        routes: Arc<ForwardRoutes>,
     ) -> Self {
-        Self { host: host.into(), port, policy, rejection, prompter }
+        Self { host: host.into(), port, policy, rejection, prompter, routes }
     }
 
     fn reject(&self, reason: String) {
@@ -291,6 +380,42 @@ impl russh::client::Handler for ClientHandler {
                 Ok(false)
             }
         }
+    }
+
+    /// Routes a server-initiated `forwarded-tcpip` channel to the rule that
+    /// requested it.
+    ///
+    /// Without a registered route the historical behaviour is preserved: the
+    /// channel is accepted and dropped. With a route, the channel travels over
+    /// the port-forwarder's channel to a worker that connects it to the local
+    /// target.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let Ok(bind_port) = u16::try_from(connected_port) else {
+            reply.accept().await;
+            return Ok(());
+        };
+
+        let key = ForwardRouteKey::new(
+            self.host.as_str(),
+            self.port,
+            connected_address,
+            bind_port,
+        );
+        let sender = self.routes.sender_for(&key);
+        reply.accept().await;
+        if let Some(sender) = sender {
+            let _ = sender.send(ForwardedChannel { channel });
+        }
+        Ok(())
     }
 }
 
@@ -576,6 +701,7 @@ where
         HostKeyPolicy::from_env(),
         Arc::clone(&rejection),
         prompter,
+        forward_routes(),
     );
 
     let connected = match stream {
@@ -1107,5 +1233,32 @@ mod tests {
         );
         let content = std::fs::read_to_string(&path).expect("read known_hosts");
         assert!(content.contains("# comentario conservado"), "los comentarios se conservan");
+    }
+
+    #[test]
+    fn forward_routes_register_lookup_and_unregister() {
+        let routes = ForwardRoutes::default();
+        let key = ForwardRouteKey::new("example.com", 22, "127.0.0.1", 8080);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<ForwardedChannel>();
+
+        assert!(routes.register(key.clone(), sender), "la primera ruta debe registrarse");
+        assert!(routes.sender_for(&key).is_some(), "la ruta registrada debe resolverse");
+
+        let other = ForwardRouteKey::new("example.com", 22, "127.0.0.1", 8081);
+        assert!(routes.sender_for(&other).is_none(), "otra dirección no debe coincidir");
+
+        assert!(routes.unregister(&key).is_some(), "la ruta debe poder retirarse");
+        assert!(routes.sender_for(&key).is_none(), "una ruta retirada ya no resuelve");
+    }
+
+    #[test]
+    fn forward_routes_reject_a_duplicate_endpoint() {
+        let routes = ForwardRoutes::default();
+        let key = ForwardRouteKey::new("example.com", 22, "127.0.0.1", 8080);
+        let (first, _first_receiver) = tokio::sync::mpsc::unbounded_channel::<ForwardedChannel>();
+        let (second, _second_receiver) = tokio::sync::mpsc::unbounded_channel::<ForwardedChannel>();
+
+        assert!(routes.register(key.clone(), first));
+        assert!(!routes.register(key, second), "dos reglas no pueden compartir el mismo puerto remoto");
     }
 }

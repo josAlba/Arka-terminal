@@ -1,19 +1,22 @@
-//! Local TCP port forwarding over the shared `russh` transport (ARK-110).
+//! Local and remote TCP port forwarding over the shared `russh` transport
+//! (ARK-110).
 //!
-//! Each local rule binds a `std::net::TcpListener` on a loopback address and
-//! runs a single worker thread. That thread enters the connection manager with
-//! [`RusshConnectionManager::with_session`], so every accepted connection opens
-//! a `direct-tcpip` channel on the transport the terminal and metrics already
-//! own (ADR 0007). The accept loop and the per-connection pumps run as tokio
-//! tasks on the manager runtime; OS threads stay bounded at one per rule.
+//! A local rule (`ssh -L`) binds a `std::net::TcpListener` on a loopback
+//! address and runs a single worker thread. That thread enters the connection
+//! manager with [`RusshConnectionManager::with_session`], so every accepted
+//! connection opens a `direct-tcpip` channel on the transport the terminal and
+//! metrics already own (ADR 0007).
 //!
-//! Remote forwarding (`ssh -R`) is not implemented: it needs the server to open
-//! `forwarded-tcpip` channels back into the client handler, which this build
-//! does not expose yet. [`PortForwarder::start`] reports it as
-//! [`ForwardError::Unsupported`] with the Spanish label `reenvío remoto (-R)`.
+//! A remote rule (`ssh -R`) asks the server to listen through `tcpip_forward`
+//! and registers a route in the client handler. When the server opens a
+//! `forwarded-tcpip` channel for that endpoint, the handler delivers it to the
+//! rule's worker, which connects to the local target. The remote bind address
+//! defaults to `127.0.0.1`; exposing it publicly requires an explicit address in
+//! the rule.
 //!
-//! Stopping a rule drops the listener, asks the worker to exit through an
-//! atomic flag and joins it; live tunnels are aborted when the loop ends.
+//! Stopping a rule releases its route, asks the server to stop listening
+//! (`cancel_tcpip_forward`), drops the listener, asks the worker to exit through
+//! an atomic flag and joins it; live tunnels are aborted when the loop ends.
 
 use std::{
     collections::HashMap,
@@ -31,13 +34,19 @@ use arka_application::{
     PortForwarder, SshAuthKind, SshConnectionKey, SshManagerError,
 };
 use arka_domain::{AuthMethod, Host};
-use tokio::io::copy_bidirectional;
+use tokio::{io::copy_bidirectional, net::TcpStream, sync::mpsc::UnboundedReceiver};
 
-use crate::{ssh::ClientSession, ssh_manager::RusshConnectionManager};
+use crate::{
+    ssh::{forward_routes, ClientSession, ForwardRouteKey, ForwardedChannel},
+    ssh_manager::RusshConnectionManager,
+};
 
 /// How often an idle accept loop checks the shutdown flag. The listener is
 /// non-blocking, so shutdown never waits on a dead peer.
 const ACCEPT_IDLE: Duration = Duration::from_millis(50);
+
+/// Loopback address used when a remote rule does not set one explicitly.
+const DEFAULT_REMOTE_BIND: &str = "127.0.0.1";
 
 /// Locks a `std::sync::Mutex` without panicking on poisoning.
 ///
@@ -67,10 +76,58 @@ fn connection_key(host: &Host) -> SshConnectionKey {
     }
 }
 
-/// One worker per local rule: its shutdown flag and join handle.
+/// Normalizes a remote rule before validation.
+///
+/// A blank bind means "listen on loopback on the server"; exposing a remote
+/// forward publicly requires an explicit address. Local rules keep whatever the
+/// caller chose and are validated as loopback-only.
+fn normalize_rule(rule: ForwardRule) -> ForwardRule {
+    match rule {
+        ForwardRule::Remote { bind, bind_port, target_host, target_port } => {
+            let bind = bind.trim();
+            ForwardRule::Remote {
+                bind: if bind.is_empty() {
+                    DEFAULT_REMOTE_BIND.to_owned()
+                } else {
+                    bind.to_owned()
+                },
+                bind_port,
+                target_host,
+                target_port,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Joins a worker thread, mapping a panic to a Spanish backend error.
+fn join_worker(thread: Option<JoinHandle<()>>) -> Result<(), ForwardError> {
+    if let Some(thread) = thread {
+        if thread.join().is_err() {
+            return Err(ForwardError::Backend(
+                "el hilo de reenvío terminó de forma inesperada".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One worker per rule plus the state needed to stop it cleanly.
 struct RuleControl {
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    remote: Option<RemoteControl>,
+}
+
+/// Extra state owned by a remote rule: the live session that asked the server
+/// to listen, the route registered in the client handler and the bind endpoint
+/// needed by `cancel_tcpip_forward`.
+struct RemoteControl {
+    session: Arc<ClientSession>,
+    key: SshConnectionKey,
+    route: ForwardRouteKey,
+    bind: String,
+    bind_port: u16,
 }
 
 /// Forwards and worker controls, guarded together so `start` and `stop` never
@@ -93,57 +150,182 @@ impl RusshPortForwarder {
     pub fn new(manager: Arc<RusshConnectionManager>) -> Self {
         Self { manager, inner: Mutex::new(ForwardInner::default()), next_id: AtomicU64::new(0) }
     }
-}
 
-impl PortForwarder for RusshPortForwarder {
-    fn start(&self, host: &Host, rule: ForwardRule) -> Result<ForwardHandle, ForwardError> {
-        validate_forward_rule(&rule)?;
-
-        let (bind, bind_port, target_host, target_port) = match &rule {
-            ForwardRule::Local { bind, bind_port, target_host, target_port } => {
-                (bind.clone(), *bind_port, target_host.clone(), *target_port)
-            }
-            ForwardRule::Remote { .. } => {
-                return Err(ForwardError::Unsupported("reenvío remoto (-R)".to_owned()));
-            }
-        };
-
-        let listener = TcpListener::bind((bind.as_str(), bind_port)).map_err(|error| {
-            ForwardError::Backend(format!("no se pudo escuchar en {bind}:{bind_port}: {error}"))
-        })?;
-        listener.set_nonblocking(true).map_err(|error| {
-            ForwardError::Backend(format!("no se pudo preparar el listener de reenvío: {error}"))
-        })?;
-
+    /// Registers a remote rule locally, asks the server to listen and spawns the
+    /// worker that pumps server-initiated channels into the local target.
+    fn start_remote(&self, host: &Host, rule: &ForwardRule) -> Result<ForwardHandle, ForwardError> {
         let key = connection_key(host);
-        // Pre-warm the shared transport so authentication or connection failures
-        // are reported by `start` instead of silently killing the worker.
-        self.manager
-            .with_session(&key, |_session| Box::pin(async { Ok::<(), SshManagerError>(()) }))
+        let route = ForwardRouteKey::new(
+            host.hostname(),
+            host.port(),
+            rule.bind(),
+            rule.bind_port(),
+        );
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let routes = forward_routes();
+        if !routes.register(route.clone(), sender) {
+            return Err(ForwardError::Backend(format!(
+                "ya existe un reenvío remoto para {}:{} en este servidor",
+                rule.bind(),
+                rule.bind_port()
+            )));
+        }
+
+        let bind = rule.bind().to_owned();
+        let forward_bind = bind.clone();
+        let requested = u32::from(rule.bind_port());
+        let listen = self
+            .manager
+            .with_session(&key, move |session| {
+                Box::pin(async move {
+                    let port = session
+                        .tcpip_forward(forward_bind.clone(), requested)
+                        .await
+                        .map_err(|error| {
+                            SshManagerError::ChannelOpen(format!(
+                                "el servidor rechazó el reenvío remoto {forward_bind}:{requested}: {error}"
+                            ))
+                        })?;
+                    Ok((session, port))
+                })
+            })
             .map_err(|error| {
-                ForwardError::Backend(format!("no se pudo abrir el transporte SSH: {error}"))
+                routes.unregister(&route);
+                ForwardError::Backend(format!("no se pudo abrir el reenvío remoto: {error}"))
             })?;
+        if listen.1 != requested {
+            routes.unregister(&route);
+            return Err(ForwardError::Backend(format!(
+                "el servidor asignó el puerto {} en lugar de {requested} para el reenvío remoto",
+                listen.1
+            )));
+        }
+        let session = listen.0;
 
         let id = ForwardId::new(self.next_id.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         let handle = ForwardHandle::new(id);
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let manager = Arc::clone(&self.manager);
+        let worker_key = key.clone();
+        let target_host = rule.target_host().to_owned();
+        let target_port = rule.target_port();
         let thread = std::thread::Builder::new()
             .name(format!("arka-forward-{id}"))
             .spawn(move || {
-                let _ = manager.with_session(&key, move |session| {
-                    Box::pin(run_forward_loop(session, listener, target_host, target_port, flag))
+                let _ = manager.with_session(&worker_key, move |_session| {
+                    Box::pin(run_remote_loop(receiver, target_host, target_port, flag))
                 });
             })
             .map_err(|error| {
-                ForwardError::Backend(format!("no se pudo lanzar el hilo de reenvío: {error}"))
+                routes.unregister(&route);
+                let _ = self.manager.with_session(&key, {
+                    let bind = bind.clone();
+                    move |session| {
+                        Box::pin(async move {
+                            session
+                                .cancel_tcpip_forward(bind, requested)
+                                .await
+                                .map_err(|error| {
+                                    SshManagerError::ChannelOpen(format!(
+                                        "no se pudo cancelar el reenvío remoto: {error}"
+                                    ))
+                                })
+                        })
+                    }
+                });
+                ForwardError::Backend(format!(
+                    "no se pudo lanzar el hilo de reenvío remoto: {error}"
+                ))
             })?;
 
         let mut inner = lock(&self.inner);
-        inner.forwards.push(ActiveForward { handle, host_id: host.id(), rule });
-        inner.controls.insert(id, RuleControl { shutdown, thread: Some(thread) });
+        inner.forwards.push(ActiveForward { handle, host_id: host.id(), rule: rule.clone() });
+        inner.controls.insert(
+            id,
+            RuleControl {
+                shutdown,
+                thread: Some(thread),
+                remote: Some(RemoteControl { session, key, route, bind, bind_port: rule.bind_port() }),
+            },
+        );
         Ok(handle)
+    }
+}
+
+impl PortForwarder for RusshPortForwarder {
+    fn start(&self, host: &Host, rule: ForwardRule) -> Result<ForwardHandle, ForwardError> {
+        let rule = normalize_rule(rule);
+        validate_forward_rule(&rule)?;
+
+        match &rule {
+            ForwardRule::Local { bind, bind_port, target_host, target_port } => {
+                let listener = TcpListener::bind((bind.as_str(), *bind_port)).map_err(|error| {
+                    ForwardError::Backend(format!(
+                        "no se pudo escuchar en {bind}:{bind_port}: {error}"
+                    ))
+                })?;
+                listener.set_nonblocking(true).map_err(|error| {
+                    ForwardError::Backend(format!(
+                        "no se pudo preparar el listener de reenvío: {error}"
+                    ))
+                })?;
+
+                let key = connection_key(host);
+                // Pre-warm the shared transport so authentication or connection
+                // failures are reported by `start` instead of silently killing
+                // the worker.
+                self.manager
+                    .with_session(&key, |_session| {
+                        Box::pin(async { Ok::<(), SshManagerError>(()) })
+                    })
+                    .map_err(|error| {
+                        ForwardError::Backend(format!(
+                            "no se pudo abrir el transporte SSH: {error}"
+                        ))
+                    })?;
+
+                let id = ForwardId::new(
+                    self.next_id.fetch_add(1, Ordering::Relaxed).saturating_add(1),
+                );
+                let handle = ForwardHandle::new(id);
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&shutdown);
+                let manager = Arc::clone(&self.manager);
+                let target_host = target_host.clone();
+                let target_port = *target_port;
+                let thread = std::thread::Builder::new()
+                    .name(format!("arka-forward-{id}"))
+                    .spawn(move || {
+                        let _ = manager.with_session(&key, move |session| {
+                            Box::pin(run_forward_loop(
+                                session,
+                                listener,
+                                target_host,
+                                target_port,
+                                flag,
+                            ))
+                        });
+                    })
+                    .map_err(|error| {
+                        ForwardError::Backend(format!(
+                            "no se pudo lanzar el hilo de reenvío: {error}"
+                        ))
+                    })?;
+
+                let mut inner = lock(&self.inner);
+                inner.forwards.push(ActiveForward {
+                    handle,
+                    host_id: host.id(),
+                    rule: rule.clone(),
+                });
+                inner
+                    .controls
+                    .insert(id, RuleControl { shutdown, thread: Some(thread), remote: None });
+                Ok(handle)
+            }
+            ForwardRule::Remote { .. } => self.start_remote(host, &rule),
+        }
     }
 
     fn stop(&self, handle: ForwardHandle) -> Result<(), ForwardError> {
@@ -156,14 +338,27 @@ impl PortForwarder for RusshPortForwarder {
         };
 
         control.shutdown.store(true, Ordering::Release);
-        if let Some(thread) = control.thread {
-            if thread.join().is_err() {
-                return Err(ForwardError::Backend(
-                    "el hilo de reenvío terminó de forma inesperada".to_owned(),
-                ));
+        if let Some(remote) = control.remote {
+            // Release the route first so no new channel can be delivered while
+            // the server is told to stop listening.
+            forward_routes().unregister(&remote.route);
+            if !remote.session.is_closed() {
+                let bind = remote.bind.clone();
+                let port = u32::from(remote.bind_port);
+                // Best effort: a server that already forgot the forward must not
+                // prevent the rule from being removed and its thread joined.
+                let _ = self.manager.with_session(&remote.key, move |session| {
+                    Box::pin(async move {
+                        session.cancel_tcpip_forward(bind, port).await.map_err(|error| {
+                            SshManagerError::ChannelOpen(format!(
+                                "no se pudo cancelar el reenvío remoto: {error}"
+                            ))
+                        })
+                    })
+                });
             }
         }
-        Ok(())
+        join_worker(control.thread)
     }
 
     fn list(&self) -> Vec<ActiveForward> {
@@ -226,6 +421,65 @@ async fn pump_connection(
     let mut ssh = channel.into_stream();
     copy_bidirectional(&mut tcp, &mut ssh).await.map_err(|error| {
         SshManagerError::Io(format!("el túnel de reenvío se interrumpió: {error}"))
+    })?;
+    Ok(())
+}
+
+/// Drains server-initiated forwarded channels until the route is released.
+///
+/// Each channel is served on its own task so one slow local target never blocks
+/// the next incoming connection. When the route is dropped (`incoming` closes)
+/// or `shutdown` is set, live tunnels are aborted and the loop returns.
+async fn run_remote_loop(
+    mut incoming: UnboundedReceiver<ForwardedChannel>,
+    target_host: String,
+    target_port: u16,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), SshManagerError> {
+    let mut connections: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            received = incoming.recv() => match received {
+                Some(forwarded) => {
+                    let target_host = target_host.clone();
+                    connections.push(tokio::spawn(async move {
+                        let _ = pump_forwarded_channel(forwarded.channel, target_host, target_port)
+                            .await;
+                    }));
+                }
+                None => break,
+            },
+            () = tokio::time::sleep(ACCEPT_IDLE) => {}
+        }
+        connections.retain(|connection| !connection.is_finished());
+    }
+
+    for connection in connections {
+        connection.abort();
+    }
+    Ok(())
+}
+
+/// Connects a server-initiated channel to the local target and pumps both ways.
+async fn pump_forwarded_channel(
+    channel: russh::Channel<russh::client::Msg>,
+    target_host: String,
+    target_port: u16,
+) -> Result<(), SshManagerError> {
+    let mut target = TcpStream::connect((target_host.as_str(), target_port)).await.map_err(|error| {
+        SshManagerError::Io(format!(
+            "no se pudo conectar al destino local {target_host}:{target_port}: {error}"
+        ))
+    })?;
+    let mut ssh = channel.into_stream();
+    copy_bidirectional(&mut ssh, &mut target).await.map_err(|error| {
+        SshManagerError::Io(format!(
+            "el túnel remoto a {target_host}:{target_port} se interrumpió: {error}"
+        ))
     })?;
     Ok(())
 }
@@ -310,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_forwarding_is_reported_as_unsupported() {
+    fn remote_forwarding_attempts_the_server_and_reports_backend_errors() {
         let rule = ForwardRule::Remote {
             bind: "127.0.0.1".to_string(),
             bind_port: 8080,
@@ -319,12 +573,23 @@ mod tests {
         };
 
         let error =
-            forwarder().start(&host(), rule).expect_err("el reenvío remoto no está soportado");
+            forwarder().start(&host(), rule).expect_err("sin transporte SSH no puede escuchar");
 
         assert!(
-            matches!(error, ForwardError::Unsupported(ref reason) if reason.contains("remoto")),
-            "error inesperado: {error:?}"
+            matches!(error, ForwardError::Backend(_)),
+            "el -R debe intentarse y fallar en el backend: {error:?}"
         );
+    }
+
+    #[test]
+    fn remote_rule_defaults_to_loopback_when_bind_is_empty() {
+        let normalized = normalize_rule(ForwardRule::Remote {
+            bind: "   ".to_string(),
+            bind_port: 8080,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 3000,
+        });
+        assert_eq!(normalized.bind(), DEFAULT_REMOTE_BIND);
     }
 
     #[test]
