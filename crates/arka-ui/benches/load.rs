@@ -51,7 +51,7 @@ fn append_and_trim(chat: &mut Vec<ChatMessage>, text: String) {
     }
 }
 
-/// Ten thousand realistic chat lines (prompt, output, link) of ~70 bytes.
+/// Ten thousand realistic chat lines (prompt plus command) of ~70 bytes.
 fn chat_lines() -> Vec<String> {
     (0..10_000)
         .map(|index| {

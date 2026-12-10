@@ -53,9 +53,9 @@ fuzz_target!(|data: &[u8]| {
         data.len()
     );
     assert!(
-        !text.chars().any(|character| character.is_control()
-            && character != '\n'
-            && character != '\t'),
+        !text
+            .chars()
+            .any(|character| character.is_control() && character != '\n' && character != '\t'),
         "sanitize left an unrenderable control character: {text:?}"
     );
 
@@ -74,11 +74,7 @@ fuzz_target!(|data: &[u8]| {
     // 3. ChatFilter: exercise the echo path with a fuzz-supplied command and
     // arbitrary sanitized chunks. The filter must never panic and its output
     // must stay bounded by its input (one newline is stripped and re-added).
-    let command = String::from_utf8_lossy(data)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let command = String::from_utf8_lossy(data).lines().next().unwrap_or_default().to_owned();
     let mut filter = ChatFilter::new();
     filter.on_submit(&command);
 
@@ -96,9 +92,9 @@ fuzz_target!(|data: &[u8]| {
     );
     assert!(!output.contains('\x1b'), "ChatFilter leaked an escape byte");
     assert!(
-        !output.chars().any(|character| character.is_control()
-            && character != '\n'
-            && character != '\t'),
+        !output
+            .chars()
+            .any(|character| character.is_control() && character != '\n' && character != '\t'),
         "ChatFilter emitted an unrenderable control character"
     );
 });
