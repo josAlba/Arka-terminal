@@ -177,11 +177,24 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // Refuse a second writer before opening the database.
     let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
     let store = Arc::new(SqliteStore::open(&data_dir.join("arka.db"))?);
-    let secrets = Arc::new(fallback_store(data_dir.join("secrets.json"))?);
+    // At-rest encryption is opt-in. When it is enabled, bootstrap fails fast
+    // if no passphrase is available instead of persisting plaintext.
+    let encryption = {
+        let direct = std::env::var(crate::secrets::PASSPHRASE_ENV).ok();
+        let file = std::env::var(crate::secrets::PASSPHRASE_FILE_ENV).ok().map(PathBuf::from);
+        crate::secrets::encryption_from_sources(
+            config.secrets_encryption,
+            direct.as_deref(),
+            file.as_deref(),
+        )?
+    };
+    let secrets = Arc::new(fallback_store(data_dir.join("secrets.json"), encryption)?);
     // A single startup probe of the keyring decides whether to warn the user
-    // that passwords will fall back to `secrets.json`. It may block briefly on
-    // DBus but never fails bootstrap.
-    let mut warnings = startup_warnings(store.recovered_from(), secrets.keyring_available());
+    // that passwords will fall back to plaintext `secrets.json`. It may block
+    // briefly on DBus but never fails bootstrap. When the fallback is
+    // encrypted, an unreachable keyring is not a plaintext risk.
+    let keyring_health = if config.secrets_encryption { None } else { secrets.keyring_available() };
+    let mut warnings = startup_warnings(store.recovered_from(), keyring_health);
     warnings.extend(config.warnings.iter().cloned());
     // Retention is best effort: a failure warns but never blocks startup.
     match store.apply_retention(config.history_retention_days) {

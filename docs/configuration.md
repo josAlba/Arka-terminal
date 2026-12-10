@@ -33,6 +33,7 @@ defecto.
 | `history_retention_days` | entero | Días de sesiones cerradas que se conservan; `0` = siempre. |
 | `portable` | booleano | Guarda los datos en `./arka-data`. |
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
+| `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
 
 ## Variables de entorno
 
@@ -41,9 +42,65 @@ defecto.
 | `ARKA_DATA_DIR` | gana a todo | Directorio de datos, base de datos, secretos y `config.json`. |
 | `ARKA_PORTABLE` | gana a `portable` | `1`, `true`, `yes` u `on` activan el modo portable. |
 | `ARKA_SSH_HOST_KEY_POLICY` | gana a `ssh_host_key_policy` | `tofu` (por defecto), `strict` o `insecure`. |
+| `ARKA_SECRETS_PASSPHRASE` | gana al archivo de passphrase | Passphrase para cifrar `secrets.json`. |
+| `ARKA_SECRETS_PASSPHRASE_FILE` | alternativa a la variable anterior | Archivo cuyo contenido (sin espacios ni saltos de línea) es la passphrase. |
 | `VISUAL` / `EDITOR` | — | Editor para el botón «Abrir editor» del panel git. |
 
 Precedencia exacta: **variable de entorno > `config.json` > valor por defecto**.
+
+## Cifrado en reposo de `secrets.json`
+
+El keyring del sistema sigue siendo el almacén preferente. El cifrado aplica
+solo al respaldo en archivo, que hasta ahora se guardaba en claro.
+
+Para activarlo, añade a `config.json`:
+
+```json
+{ "secrets_encryption": "passphrase" }
+```
+
+La passphrase **no** se escribe nunca en `config.json`. Se resuelve, en este
+orden:
+
+1. `ARKA_SECRETS_PASSPHRASE` (valor directo).
+2. `ARKA_SECRETS_PASSPHRASE_FILE` (ruta a un archivo; se aplica `trim()` a su
+   contenido).
+3. Si no hay ninguna de las dos, Arka **no arranca** cuando el cifrado está
+   activado, en lugar de escribir secretos en claro.
+
+Formato del archivo cifrado (permisos `0600`, escritura atómica con `rename`):
+
+```json
+{
+  "version": 1,
+  "kdf": "argon2id",
+  "salt": "<base64, 16 bytes>",
+  "nonce": "<base64, 24 bytes>",
+  "ciphertext": "<base64>"
+}
+```
+
+- Clave: Argon2id (v=0x13) con 19 MiB de memoria, 2 iteraciones, paralelismo 1 y
+  salida de 32 bytes.
+- Cifrado: XChaCha20-Poly1305 con nonce aleatorio de 24 bytes.
+- Sal y nonce se generan con el CSPRNG del sistema en cada guardado.
+- Un `secrets.json` antiguo (mapa plano `{ "<host-uuid>": "contraseña" }`) se
+  sigue leyendo; al guardar la siguiente vez se migra al sobre cifrado.
+
+Fallos:
+
+- Passphrase incorrecta o ciphertext alterado: error en español; nunca se cae a
+  texto plano en silencio.
+- Archivo cifrado con `secrets_encryption` desactivado: error que explica cómo
+  activarlo.
+- Cifrado activo sin passphrase disponible: fallo de arranque explícito.
+
+Limitaciones actuales:
+
+- No hay diálogo de UI para pedir la passphrase; debe venir del entorno.
+- No existe comando de migración/rotación. Cambiar la passphrase obliga a
+  volver a introducir las contraseñas (o a borrar `secrets.json`), porque el
+  archivo anterior deja de poder descifrarse con la nueva.
 
 ## Modo portable
 
@@ -55,7 +112,8 @@ Limitaciones:
 
 - `config.json` se sigue leyendo del directorio base, no de `./arka-data`.
 - Las contraseñas mantienen la misma política: keyring del sistema y, si no
-  está disponible, `secrets.json` con permisos `0600` (sin cifrar).
+  está disponible, `secrets.json` con permisos `0600` (en claro salvo que
+  actives `secrets_encryption`).
 - Un `data_dir` explícito gana sobre el modo portable.
 
 ## Retención de historial

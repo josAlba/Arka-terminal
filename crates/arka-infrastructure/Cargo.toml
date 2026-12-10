@@ -21,6 +21,10 @@ portable-pty = "0.9"
 sysinfo = "0.40"
 directories = "6"
 keyring = "4"
+argon2.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

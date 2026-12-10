@@ -160,7 +160,14 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   atómica con rename. Se usa si el keyring no está disponible o falla; también
   permite leer vaults antiguos.
 - Al guardar, no se escribe en ambos si el keyring funciona.
-- El fallback sigue sin cifrar; al arrancar se avisa si el keyring no está
+- Cifrado opcional del fallback (`secrets_encryption: "passphrase"`): sobre
+  JSON con `{ version, kdf, salt, nonce, ciphertext }`, clave Argon2id
+  (19 MiB, 2 iteraciones, 1 hilo) y XChaCha20-Poly1305, permisos `0600`.
+  La passphrase solo llega por `ARKA_SECRETS_PASSPHRASE` o
+  `ARKA_SECRETS_PASSPHRASE_FILE`; si el cifrado está activo y falta, el
+  arranque falla con un error claro. Los archivos en claro siguen leyéndose y
+  se migran al siguiente guardado.
+- Sin cifrado configurado, al arrancar se avisa si el keyring no está
   disponible. Migrar a keyring es progresivo al volver a guardar cada contraseña.
 
 ### Terminal local (`LocalPtyBackend`)
@@ -263,6 +270,6 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 ## 9. Limitaciones conocidas
 
 Ver `ISSUES.local.md` (no versionado). Resumen: el fallback de secretos a archivo
-sigue sin cifrar si el keyring no está disponible; falta keyboard-interactive y
-shell integration; el chat usa heurísticas de prompt; y quedan features grandes
-de producto (SFTP, splits, diff/commit).
+solo se cifra si se configura una passphrase; falta keyboard-interactive, shell
+integration y SFTP/port forwarding; el chat usa heurísticas de prompt; y quedan
+features grandes de producto (jump host, restore de pestañas, i18n).

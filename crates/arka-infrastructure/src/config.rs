@@ -60,6 +60,10 @@ pub struct ArkaConfig {
     pub portable: Option<bool>,
     /// Explicit data directory. Ignored when `ARKA_DATA_DIR` is set.
     pub data_dir: Option<String>,
+    /// `"passphrase"` enables at-rest encryption of the `secrets.json`
+    /// fallback. The passphrase itself is never stored here; it comes from
+    /// `ARKA_SECRETS_PASSPHRASE` or `ARKA_SECRETS_PASSPHRASE_FILE`.
+    pub secrets_encryption: Option<String>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -87,6 +91,9 @@ pub struct ResolvedConfig {
     pub portable: bool,
     /// Data directory used for the database, secrets and vault export.
     pub data_dir: PathBuf,
+    /// Whether `secrets.json` must be encrypted at rest. Only `"passphrase"`
+    /// enables it; the passphrase is read from the environment at bootstrap.
+    pub secrets_encryption: bool,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -152,6 +159,9 @@ pub fn resolve_with(
         None
     };
 
+    let secrets_encryption =
+        normalize_secrets_encryption(config.secrets_encryption.as_deref(), &mut warnings);
+
     let raw_metrics = config.metrics_interval_seconds.unwrap_or(DEFAULT_METRICS_INTERVAL_SECONDS);
     let metrics_interval_seconds =
         raw_metrics.clamp(MIN_METRICS_INTERVAL_SECONDS, MAX_METRICS_INTERVAL_SECONDS);
@@ -169,8 +179,26 @@ pub fn resolve_with(
         history_retention_days: config.history_retention_days.unwrap_or(0),
         portable,
         data_dir,
+        secrets_encryption,
         source,
         warnings,
+    }
+}
+
+/// Only the `"passphrase"` strategy is supported: it turns on the encrypted
+/// envelope and lets the passphrase come from the environment. Anything else
+/// warns and leaves encryption disabled.
+fn normalize_secrets_encryption(raw: Option<&str>, warnings: &mut Vec<String>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("passphrase") => true,
+        Some(other) => {
+            warnings.push(format!(
+                "valor inválido para secrets_encryption en {CONFIG_FILE_NAME}: '{other}' (use \
+                 \"passphrase\"); se desactiva el cifrado de secrets.json."
+            ));
+            false
+        }
     }
 }
 
@@ -263,8 +291,32 @@ mod tests {
         assert_eq!(config.history_retention_days, 0, "0 significa conservar siempre");
         assert_eq!(config.ssh_host_key_policy, None);
         assert!(!config.portable);
+        assert!(!config.secrets_encryption, "el cifrado está desactivado por defecto");
         assert_eq!(config.source, None);
         assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn secrets_encryption_accepts_only_passphrase() {
+        let (base, cwd) =
+            with_config("secrets-encryption", r#"{"secrets_encryption": "passphrase"}"#);
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(config.secrets_encryption);
+        assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_secrets_encryption_warns_and_stays_disabled() {
+        let (base, cwd) = with_config("secrets-encryption-bad", r#"{"secrets_encryption": "aes"}"#);
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(!config.secrets_encryption);
+        assert_eq!(config.warnings.len(), 1);
+        assert!(config.warnings[0].contains("secrets_encryption"));
+        assert!(config.warnings[0].contains("passphrase"));
     }
 
     #[test]
