@@ -376,6 +376,7 @@ dependencies = [
  "arka-application",
  "arka-domain",
  "arka-infrastructure",
+ "base64 0.22.1",
  "chrono",
  "criterion",
  "eframe",

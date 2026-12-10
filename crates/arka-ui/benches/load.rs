@@ -46,6 +46,7 @@ fn append_and_trim(chat: &mut Vec<ChatMessage>, text: String) {
         collapsed: false,
         exit_code: None,
         created_at: None,
+        images: Vec::new(),
     });
     // The production method recomputes the total on every append; mirroring
     // that is the point of the load case.

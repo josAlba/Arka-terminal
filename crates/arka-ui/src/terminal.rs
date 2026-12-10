@@ -1,5 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    io::Cursor,
     num::NonZeroU16,
     ops::Range,
     sync::{
@@ -388,6 +390,225 @@ fn image_placeholder_for_block(existing: usize, protocol: ImageProtocol) -> Opti
     (existing < MAX_IMAGE_PLACEHOLDERS_PER_BLOCK).then(|| protocol.placeholder())
 }
 
+/// Maximum decoded size of an inline image accepted by the parser.
+///
+/// Chat history lives in memory, so a binary stream cannot be allowed to park
+/// arbitrary blobs there. Anything larger degrades to a placeholder chip.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of decoded inline images attached to one chat block.
+pub const MAX_INLINE_IMAGES_PER_BLOCK: usize = 5;
+
+/// Longest side, in points, used to draw an inline image in the chat.
+pub const MAX_RENDERED_IMAGE_SIDE: f32 = 320.0;
+
+/// Maximum number of decoded textures cached per tab.
+///
+/// A cache miss only costs one re-decode, so the cache may be cleared when the
+/// transcript holds more distinct images than this.
+pub const MAX_IMAGE_TEXTURES: usize = 48;
+
+/// Largest accepted decoded side, in pixels, of an inline image.
+const MAX_DECODED_IMAGE_SIDE: u32 = 8_192;
+
+/// Allocation budget handed to the `image` decoder (decompression bomb guard).
+const MAX_DECODED_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Introducer of an iTerm2 inline image (`OSC 1337;File=`).
+const ITERM2_PREFIX: &[u8] = b"\x1b]1337;File=";
+
+/// Introducer of a kitty graphics sequence (`APC G`).
+const KITTY_PREFIX: &[u8] = b"\x1b_G";
+
+/// Container format of an accepted inline image, detected from its magic
+/// bytes. The label is only used in UI hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+impl ImageFormat {
+    /// Stable label used in UI text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Gif => "GIF",
+        }
+    }
+
+    /// Detects the format from the leading magic bytes.
+    ///
+    /// Only the four formats the `image` feature set can decode are accepted;
+    /// anything else (SVG, BMP, TIFF, sixel payloads…) is rejected so the chat
+    /// never tries to decode data it cannot display.
+    #[must_use]
+    fn from_magic(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Self::Png)
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            Some(Self::Jpeg)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some(Self::Gif)
+        } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            Some(Self::Webp)
+        } else {
+            None
+        }
+    }
+}
+
+/// One decoded inline image attached to a chat block.
+///
+/// The bytes are the raw container (PNG/JPEG/WebP/GIF), never the base64 text:
+/// copy, search and export keep working on the text transcript and never see
+/// them. Decoding to a texture happens lazily at render time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    pub protocol: ImageProtocol,
+    pub format: ImageFormat,
+    bytes: Vec<u8>,
+}
+
+impl InlineImage {
+    /// Raw container bytes, used to decode the texture and to key its cache.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Size of the raw container in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Compact `format · size` label shown on hover.
+    #[must_use]
+    pub fn size_label(&self) -> String {
+        format!("{} · {}", self.format.label(), human_bytes_short(self.byte_len() as u64))
+    }
+}
+
+/// Parses the earliest inline image in one PTY chunk.
+///
+/// Supported sequences are iTerm2 `OSC 1337;File=<params>:<base64>` (BEL or ST
+/// terminated) and a single-frame kitty `APC G` with `f=100` and no `m=1`.
+/// Multi-chunk kitty images, sixel and every unsupported or malformed sequence
+/// yield `None`, which keeps the existing placeholder chip and leaves the text
+/// stream untouched.
+#[must_use]
+pub fn parse_inline_image(chunk: &[u8]) -> Option<InlineImage> {
+    let candidates = [
+        find_bytes(chunk, KITTY_PREFIX)
+            .and_then(|index| parse_kitty_at(chunk, index).map(|image| (index, image))),
+        find_bytes(chunk, ITERM2_PREFIX)
+            .and_then(|index| parse_iterm2_at(chunk, index).map(|image| (index, image))),
+    ];
+    candidates.into_iter().flatten().min_by_key(|(index, _)| *index).map(|(_, image)| image)
+}
+
+fn parse_kitty_at(chunk: &[u8], start: usize) -> Option<InlineImage> {
+    let rest = chunk.get(start + KITTY_PREFIX.len()..)?;
+    let end = find_bytes(rest, b"\x1b\\")?;
+    let body = &rest[..end];
+    let split = body.iter().position(|byte| *byte == b';')?;
+    if !kitty_is_single_frame(&body[..split]) {
+        return None;
+    }
+    build_inline_image(ImageProtocol::Kitty, &body[split + 1..])
+}
+
+/// Whether the kitty control data describes one complete PNG frame.
+///
+/// `f=100` is the PNG format; `m` is the more-chunks flag and defaults to `0`.
+/// The first chunk of a multi-chunk image carries `m=1` and is ignored.
+fn kitty_is_single_frame(control: &[u8]) -> bool {
+    let mut format = None;
+    let mut more = None;
+    for field in control.split(|byte| *byte == b',') {
+        if let Some(value) = field.strip_prefix(b"f=") {
+            format = std::str::from_utf8(value).ok().and_then(|value| value.parse::<u32>().ok());
+        } else if let Some(value) = field.strip_prefix(b"m=") {
+            more = std::str::from_utf8(value).ok().and_then(|value| value.parse::<u32>().ok());
+        }
+    }
+    format == Some(100) && more.unwrap_or(0) == 0
+}
+
+fn parse_iterm2_at(chunk: &[u8], start: usize) -> Option<InlineImage> {
+    let rest = chunk.get(start + ITERM2_PREFIX.len()..)?;
+    let colon = rest.iter().position(|byte| *byte == b':')?;
+    let params = &rest[..colon];
+    // `inline=0` asks the terminal to save the file and print a path instead.
+    if params.split(|byte| *byte == b';').any(|field| field == b"inline=0") {
+        return None;
+    }
+    let payload = &rest[colon + 1..];
+    let end = iterm2_end(payload)?;
+    build_inline_image(ImageProtocol::Iterm2, &payload[..end])
+}
+
+/// Offset of the earliest iTerm2 terminator (`BEL` or `ST`).
+fn iterm2_end(payload: &[u8]) -> Option<usize> {
+    let bell = payload.iter().position(|byte| *byte == 0x07);
+    let st = find_bytes(payload, b"\x1b\\");
+    match (bell, st) {
+        (Some(bell), Some(st)) => Some(bell.min(st)),
+        (bell, st) => bell.or(st),
+    }
+}
+
+fn build_inline_image(protocol: ImageProtocol, encoded: &[u8]) -> Option<InlineImage> {
+    let bytes = decode_base64(encoded)?;
+    if bytes.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let format = ImageFormat::from_magic(&bytes)?;
+    Some(InlineImage { protocol, format, bytes })
+}
+
+/// Decodes a base64 payload, ignoring the line breaks some emitters insert.
+fn decode_base64(payload: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let encoded: Vec<u8> =
+        payload.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    if encoded.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+}
+
+/// Stable cache key of an image's bytes.
+///
+/// Hashing is enough for a per-tab texture cache: a collision would only reuse
+/// the wrong texture for one frame, and the bytes themselves are never mutated.
+#[must_use]
+pub fn image_texture_key(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Fits an image inside a `max_side` square preserving its aspect ratio.
+///
+/// Small images keep their size (no upscaling); zero-sized images or a
+/// non-positive bound yield `Vec2::ZERO`, which the renderer skips.
+#[must_use]
+pub fn fit_image_size(width: u32, height: u32, max_side: f32) -> Vec2 {
+    if width == 0 || height == 0 || max_side <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let (width, height) = (width as f32, height as f32);
+    let scale = (max_side / width).min(max_side / height).min(1.0);
+    Vec2::new(width * scale, height * scale)
+}
+
 /// Coarse classification of a chat line for the optional rich renderer.
 ///
 /// It is intentionally shallow: only the current line is inspected, no code is
@@ -482,6 +703,9 @@ pub struct ChatMessage {
     /// prints it when present; tests build messages with `None` for stable
     /// expectations.
     pub created_at: Option<chrono::DateTime<chrono::Local>>,
+    /// Decoded inline images attached to a `ChatRole::Terminal` block. They are
+    /// never part of `text`, so copy, search and export do not see their bytes.
+    pub images: Vec<InlineImage>,
 }
 
 impl ChatMessage {
@@ -493,6 +717,7 @@ impl ChatMessage {
             collapsed: false,
             exit_code: None,
             created_at: Some(chrono::Local::now()),
+            images: Vec::new(),
         }
     }
 
@@ -505,6 +730,7 @@ impl ChatMessage {
             collapsed: false,
             exit_code: None,
             created_at: Some(chrono::Local::now()),
+            images: Vec::new(),
         }
     }
 
@@ -518,6 +744,7 @@ impl ChatMessage {
             collapsed,
             exit_code: None,
             created_at: Some(chrono::Local::now()),
+            images: Vec::new(),
         }
     }
 }
@@ -1347,6 +1574,8 @@ pub struct SessionTab {
     pending_command: Option<String>,
     utf8: ansi::Utf8Sanitizer,
     filter: ChatFilter,
+    /// Decoded textures of inline images, keyed by [`image_texture_key`].
+    image_textures: HashMap<u64, egui::TextureHandle>,
     last_size: (u16, u16),
     /// Scrollback capacity of `parser`, configurable from the toolbar.
     scrollback: usize,
@@ -1424,6 +1653,7 @@ impl SessionTab {
             pending_command: None,
             utf8: ansi::Utf8Sanitizer::new(),
             filter: ChatFilter::new(),
+            image_textures: HashMap::new(),
             last_size: (rows, cols),
             scrollback: SCROLLBACK_DEFAULT,
             pending_resize: None,
@@ -1484,13 +1714,41 @@ impl SessionTab {
         let sanitized = self.utf8.push(bytes);
         let mut text =
             if sanitized.is_empty() { String::new() } else { self.filter.push(&sanitized) };
-        if let Some(protocol) = detect_image_protocol(bytes) {
-            self.push_image_placeholder(&mut text, protocol);
+        let image = parse_inline_image(bytes);
+        if image.is_none() {
+            if let Some(protocol) = detect_image_protocol(bytes) {
+                self.push_image_placeholder(&mut text, protocol);
+            }
         }
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            self.append_terminal_text(&text);
         }
-        self.append_terminal_text(&text);
+        if let Some(image) = image {
+            self.attach_inline_image(image);
+        }
+    }
+
+    /// Attaches a decoded image to the current terminal block.
+    ///
+    /// A new block is opened when the last message is not terminal output, so
+    /// the image stays next to the command that produced it. Attaching beyond
+    /// [`MAX_INLINE_IMAGES_PER_BLOCK`] drops the image instead of growing the
+    /// transcript without bound; unsupported sequences never reach this path
+    /// and keep their placeholder chip.
+    fn attach_inline_image(&mut self, image: InlineImage) {
+        if self.chat.last().is_none_or(|last| last.role != ChatRole::Terminal) {
+            let mut message = ChatMessage::terminal("");
+            if let Some(command) = self.pending_command.take() {
+                message.command = Some(command);
+            }
+            self.chat.push(message);
+        }
+        if let Some(last) = self.chat.last_mut() {
+            if last.images.len() < MAX_INLINE_IMAGES_PER_BLOCK {
+                last.images.push(image);
+                self.touch_chat();
+            }
+        }
     }
 
     /// Adds a placeholder chip for an image sequence, capped per terminal block.
@@ -2154,6 +2412,9 @@ impl SessionTab {
         let height = (ui.available_height() - 52.0).max(140.0);
         let range = visible_range(self.chat.len(), CHAT_WINDOW_MESSAGES, self.chat_expanded_pages);
         let visible = &self.chat[range.clone()];
+        // The texture cache is taken out of `self` so the chat closure can pass
+        // it as `&mut` while `visible` keeps borrowing `self.chat`.
+        let mut textures = std::mem::take(&mut self.image_textures);
         // Reuse the per-message counts while the transcript, the window and the
         // query are unchanged; only «Cargar anteriores», new output or a query
         // edit recompute them.
@@ -2222,6 +2483,7 @@ impl SessionTab {
                             highlighted,
                             message_matches,
                             rich,
+                            &mut textures,
                         )
                     });
                     if let Some(action) = rendered.inner {
@@ -2237,6 +2499,7 @@ impl SessionTab {
                 }
                 ui.add_space(6.0);
             });
+        self.image_textures = textures;
         if load_older {
             // The newly revealed page sits above the old top: remember the old
             // start so the next frame keeps the reader on the same message.
@@ -3752,6 +4015,7 @@ fn render_message(
     active_match: Option<(usize, usize)>,
     match_count: usize,
     rich: bool,
+    textures: &mut HashMap<u64, egui::TextureHandle>,
 ) -> Option<ChatAction> {
     let matched = match_count > 0;
     let mut action = None;
@@ -3869,6 +4133,7 @@ fn render_message(
                         } else {
                             render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
                         }
+                        render_inline_images(ui, &message.images, textures);
                         ui.horizontal(|ui| {
                             // Copy always takes the full block, never the
                             // collapsed preview. The command button only shows
@@ -3899,6 +4164,79 @@ fn render_message(
     }
     ui.add_space(4.0);
     action
+}
+
+/// Draws the inline images of a chat block, decoding lazily on first sight and
+/// caching the texture by a hash of its bytes.
+///
+/// Decoding is bounded by [`MAX_DECODED_IMAGE_SIDE`] and
+/// [`MAX_DECODED_IMAGE_ALLOC`]; a corrupt payload is skipped without panicking,
+/// and its bytes never enter the text, so copy, search and export stay intact.
+fn render_inline_images(
+    ui: &mut Ui,
+    images: &[InlineImage],
+    textures: &mut HashMap<u64, egui::TextureHandle>,
+) {
+    if images.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    for image in images {
+        let key = image_texture_key(image.bytes());
+        let handle = match textures.get(&key) {
+            Some(handle) => handle.clone(),
+            None => {
+                let Some(color) = decode_inline_image(image.bytes()) else {
+                    continue;
+                };
+                if textures.len() >= MAX_IMAGE_TEXTURES {
+                    // A miss only costs one re-decode, so bounding the VRAM is
+                    // cheaper than keeping every texture of a long transcript.
+                    textures.clear();
+                }
+                let handle = ui.ctx().load_texture(
+                    format!("arka-inline-{key:016x}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                textures.insert(key, handle.clone());
+                handle
+            }
+        };
+        let resolution = handle.resolution();
+        let size = fit_image_size(
+            u32::try_from(resolution[0]).unwrap_or(u32::MAX),
+            u32::try_from(resolution[1]).unwrap_or(u32::MAX),
+            MAX_RENDERED_IMAGE_SIDE,
+        );
+        if size.x <= 0.0 || size.y <= 0.0 {
+            continue;
+        }
+        ui.add(egui::Image::new(&handle).fit_to_exact_size(size)).on_hover_text(format!(
+            "Imagen {} · {}",
+            image.protocol.label(),
+            image.size_label()
+        ));
+    }
+}
+
+/// Decodes an inline image into an egui texture source.
+///
+/// The reader gets a strict side limit and an allocation budget, so a corrupt
+/// payload or a decompression bomb is rejected before it can exhaust memory.
+fn decode_inline_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw()))
 }
 
 /// Background of the active match, translucent so the glyphs stay readable.
@@ -5271,6 +5609,98 @@ mod tests {
         );
         assert!(is_image_placeholder("[imagen iTerm2]"));
         assert!(!is_image_placeholder("imagen kitty"));
+    }
+
+    /// 1×1 transparent PNG used to exercise the decoder and both protocols.
+    const PNG_1PX: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn decoded_png() -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(PNG_1PX).expect("PNG de prueba válido")
+    }
+
+    #[test]
+    fn parses_an_iterm2_png() {
+        let chunk = format!("\x1b]1337;File=inline=1;size=68:{PNG_1PX}\x07");
+        let image = parse_inline_image(chunk.as_bytes()).expect("imagen iTerm2");
+        assert_eq!(image.protocol, ImageProtocol::Iterm2);
+        assert_eq!(image.format, ImageFormat::Png);
+        assert_eq!(image.bytes(), decoded_png().as_slice());
+        assert_eq!(image.byte_len(), decoded_png().len());
+    }
+
+    #[test]
+    fn parses_a_single_frame_kitty_png() {
+        let chunk = format!("\x1b_Ga=T,f=100,m=0;{PNG_1PX}\x1b\\");
+        let image = parse_inline_image(chunk.as_bytes()).expect("imagen kitty");
+        assert_eq!(image.protocol, ImageProtocol::Kitty);
+        assert_eq!(image.format, ImageFormat::Png);
+        assert_eq!(image.bytes(), decoded_png().as_slice());
+    }
+
+    #[test]
+    fn rejects_bad_base64_and_unknown_formats() {
+        assert!(parse_inline_image(b"\x1b]1337;File=inline=1:!!!!\x07").is_none());
+        assert!(parse_inline_image(b"\x1b_Gf=100;!!!!\x1b\\").is_none());
+        // base64("hola") decodes, but it is not a supported image container.
+        assert!(parse_inline_image(b"\x1b]1337;File=inline=1:aG9sYQ==\x07").is_none());
+    }
+
+    #[test]
+    fn rejects_images_over_two_mebibytes() {
+        let payload = "A".repeat((MAX_INLINE_IMAGE_BYTES / 3 + 2) * 4);
+        let iterm2 = format!("\x1b]1337;File=inline=1:{payload}\x07");
+        assert!(parse_inline_image(iterm2.as_bytes()).is_none());
+        let kitty = format!("\x1b_Gf=100;{payload}\x1b\\");
+        assert!(parse_inline_image(kitty.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn ignores_plain_text_sixel_and_multichunk_kitty() {
+        assert!(parse_inline_image(b"hola mundo\n").is_none());
+        assert!(parse_inline_image(b"\x1b[1;32mverde\x1b[0m").is_none());
+        let sixel = b"\x1bPq#0;2;0;0;0#0~~@@\x1b\\";
+        assert!(parse_inline_image(sixel).is_none());
+        let multichunk = format!("\x1b_Gf=100,m=1;{PNG_1PX}\x1b\\");
+        assert!(parse_inline_image(multichunk.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn inline_images_are_capped_per_block() {
+        let mut tab = test_tab();
+        let chunk = format!("\x1b_Gf=100;{PNG_1PX}\x1b\\");
+        for _ in 0..(MAX_INLINE_IMAGES_PER_BLOCK + 2) {
+            tab.append_output(chunk.as_bytes());
+        }
+        let block = tab.chat.last().expect("bloque terminal");
+        assert_eq!(block.role, ChatRole::Terminal);
+        assert_eq!(block.images.len(), MAX_INLINE_IMAGES_PER_BLOCK);
+        // Image bytes never leak into the copyable/exportable text.
+        assert!(!block.text.contains(PNG_1PX));
+        assert!(!transcript(&tab.chat).contains(PNG_1PX));
+    }
+
+    #[test]
+    fn texture_keys_are_stable_per_image_bytes() {
+        assert_eq!(image_texture_key(b"uno"), image_texture_key(b"uno"));
+        assert_ne!(image_texture_key(b"uno"), image_texture_key(b"dos"));
+    }
+
+    #[test]
+    fn image_fit_preserves_aspect_and_never_upscales() {
+        assert_eq!(fit_image_size(640, 320, MAX_RENDERED_IMAGE_SIDE), Vec2::new(320.0, 160.0));
+        let tall = fit_image_size(200, 800, MAX_RENDERED_IMAGE_SIDE);
+        assert!((tall.x - 80.0).abs() < 0.01);
+        assert!((tall.y - MAX_RENDERED_IMAGE_SIDE).abs() < 0.01);
+        assert_eq!(fit_image_size(100, 50, MAX_RENDERED_IMAGE_SIDE), Vec2::new(100.0, 50.0));
+        assert_eq!(fit_image_size(0, 50, MAX_RENDERED_IMAGE_SIDE), Vec2::ZERO);
+        assert_eq!(fit_image_size(50, 50, 0.0), Vec2::ZERO);
+    }
+
+    #[test]
+    fn decodes_a_valid_png_for_the_texture() {
+        let image = decode_inline_image(&decoded_png()).expect("PNG válido");
+        assert_eq!(image.resolution(), [1, 1]);
     }
 
     #[test]
