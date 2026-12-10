@@ -103,7 +103,8 @@ una aplicación de pantalla completa, Arka muestra un aviso con el botón
   **Shift+arrastrar** extienden la selección. Un clic normal limpia la
   selección.
 - **Chat**: cada mensaje tiene su botón **Copiar**; **Copiar todo** copia la
-  conversación completa.
+  conversación completa. **Exportar** guarda la conversación en Markdown en
+  `<datos>/arka-exports/`.
 - Aviso: en el terminal real, **Ctrl+Shift+C** no es «copiar»; se interpreta
   como **Ctrl+C**. Usa la selección con el ratón.
 
@@ -458,7 +459,10 @@ Revisa, por este orden:
 
 ## 12. Limitaciones actuales
 
-- Sin SFTP, reenvío de puertos ni jump host.
+- SFTP disponible desde el menú del host; sin subida recursiva ni selector nativo.
+- Port forwarding local `-L` en el núcleo, sin UI todavía; `-R` y SOCKS no
+  soportados.
+- Sin jump host.
 - La búsqueda cubre el chat, no el grid del terminal real.
 - La shell integration solo consume OSC 133 si tu shell/tmux lo emite; Arka no
   lo inyecta automáticamente.
