@@ -348,6 +348,9 @@ impl KnownHostsInspector for FakeKnownHosts {
     }
 }
 
+/// Recorded `add_worktree` call: root, path, optional branch, create flag.
+type WorktreeAdd = (String, String, Option<String>, bool);
+
 /// In-memory git adapter. It records every call so the tests can assert the
 /// command layer forwards `root`, `file`, `staged` and the message unchanged.
 #[derive(Default)]
@@ -356,7 +359,7 @@ struct FakeGitOps {
     branches: Mutex<Vec<GitBranch>>,
     checkouts: Mutex<Vec<(String, String, bool)>>,
     worktrees: Mutex<Vec<GitWorktree>>,
-    worktree_adds: Mutex<Vec<(String, String, Option<String>, bool)>>,
+    worktree_adds: Mutex<Vec<WorktreeAdd>>,
     worktree_removals: Mutex<Vec<(String, String, bool)>>,
     submodules: Mutex<Vec<GitSubmodule>>,
     submodule_updates: Mutex<Vec<(String, bool, bool)>>,
