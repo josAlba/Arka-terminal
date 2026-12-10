@@ -24,6 +24,7 @@ use egui::{
 
 use crate::{
     forms::{AuthKind, HostDraft, ProfileDraft, QuickConnectDraft, SnippetDraft},
+    sftp_panel::SftpPanel,
     shortcuts::Shortcut,
     terminal::{
         format_latency, key_info_summary, key_info_tooltip, latency_color, SessionTab, TabStatus,
@@ -57,6 +58,7 @@ pub struct ArkaApp {
     focus: PaneFocus,
     git: GitPanel,
     changes: Option<ChangesPanel>,
+    sftp: Option<SftpPanel>,
     palette: Option<PaletteState>,
     /// Last snapshot written to `tabs.json`, to avoid rewriting every frame.
     last_tabs_snapshot: String,
@@ -99,6 +101,8 @@ struct PaletteState {
 enum PaletteAction {
     NewLocal,
     ConnectHost { id: String, label: String },
+    OpenFiles,
+    OpenFilesFor { id: String, label: String },
     Search,
     SplitRight,
     SplitDown,
@@ -114,6 +118,8 @@ impl PaletteAction {
         match self {
             Self::NewLocal => "Nueva pestaña local".to_owned(),
             Self::ConnectHost { label, .. } => label.clone(),
+            Self::OpenFiles => "Archivos".to_owned(),
+            Self::OpenFilesFor { label, .. } => label.clone(),
             Self::Search => "Buscar en la sesión".to_owned(),
             Self::SplitRight => "Dividir a la derecha".to_owned(),
             Self::SplitDown => "Dividir hacia abajo".to_owned(),
@@ -560,6 +566,7 @@ impl ArkaApp {
             focus: PaneFocus::Primary,
             git: GitPanel::default(),
             changes: None,
+            sftp: None,
             palette: None,
             last_tabs_snapshot: String::new(),
             toast: None,
@@ -915,6 +922,46 @@ impl ArkaApp {
         }
     }
 
+    /// Marks visible tabs as active and turns queued notifications and
+    /// Markdown exports into toasts and files (ARK-513/514).
+    fn drain_tab_events(&mut self, ctx: &egui::Context) {
+        let active = self.active;
+        let secondary = self.pane.secondary();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            tab.set_active(Some(index) == active || Some(index) == secondary);
+        }
+        let mut notifications = Vec::new();
+        let mut exports = Vec::new();
+        for tab in &mut self.tabs {
+            if let Some(notification) = tab.take_notification() {
+                notifications.push(notification);
+            }
+            if let Some(export) = tab.take_export() {
+                exports.push(export);
+            }
+        }
+        let window_focused = ctx.input(|input| input.focused);
+        for notification in notifications {
+            self.info(format!("{} · {}", notification.title, notification.body));
+            if !window_focused {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+        for export in exports {
+            let dir = self.data_dir.join("arka-exports");
+            let path = dir.join(&export.suggested_name);
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, export.content))
+            {
+                Ok(()) => self.info(format!("Conversación exportada a {}", path.display())),
+                Err(error) => {
+                    self.error(format!("No se pudo guardar la conversación: {error}"));
+                }
+            }
+        }
+    }
+
     /// Moves the active tab forward or backward, wrapping around.
     fn cycle_tab(&mut self, forward: bool) {
         let len = self.tabs.len();
@@ -950,8 +997,13 @@ impl ArkaApp {
                 id: host.id.clone(),
                 label: format!("Conectar: {}", host.name),
             });
+            actions.push(PaletteAction::OpenFilesFor {
+                id: host.id.clone(),
+                label: format!("Archivos: {}", host.name),
+            });
         }
         actions.extend([
+            PaletteAction::OpenFiles,
             PaletteAction::Search,
             PaletteAction::SplitRight,
             PaletteAction::SplitDown,
@@ -974,6 +1026,28 @@ impl ArkaApp {
                 }
             }
             PaletteAction::Search => self.open_search(),
+            PaletteAction::OpenFiles => {
+                let host = self
+                    .active
+                    .and_then(|index| self.tabs.get(index))
+                    .and_then(|tab| tab.host_id)
+                    .and_then(|id| {
+                        self.hosts
+                            .iter()
+                            .find(|host| host.id.parse::<HostId>().ok() == Some(id))
+                            .cloned()
+                    });
+                match host {
+                    Some(host) => self.open_sftp(&host),
+                    None => self.info("Abre una pestaña SSH guardada para ver sus archivos."),
+                }
+            }
+            PaletteAction::OpenFilesFor { id, label } => {
+                match self.hosts.iter().find(|host| host.id == id).cloned() {
+                    Some(host) => self.open_sftp(&host),
+                    None => self.error(format!("No se encontró el host de «{label}».")),
+                }
+            }
             PaletteAction::SplitRight => self.split_pane(SplitKind::Right),
             PaletteAction::SplitDown => self.split_pane(SplitKind::Down),
             PaletteAction::CloseTab => match self.active {
@@ -1407,6 +1481,7 @@ impl ArkaApp {
 
         match action {
             Some(HostAction::Connect(host)) => self.connect_host(&host),
+            Some(HostAction::OpenFiles(host)) => self.open_sftp(&host),
             Some(HostAction::Edit(host)) => self.draft = Some(self.edit_draft(&host)),
             Some(HostAction::Duplicate(host)) => match host.id.parse::<HostId>() {
                 Ok(id) => {
@@ -2109,7 +2184,39 @@ impl ArkaApp {
         self.render_quick_connect(ctx);
         self.render_snippet_prompt(ctx);
         self.render_changes(ctx);
+        self.render_sftp(ctx);
         self.render_palette(ctx);
+    }
+
+    /// Opens the SFTP manager for a saved host. Quick-connect tabs are not
+    /// offered because they have no persisted host to resolve credentials.
+    fn open_sftp(&mut self, host: &HostView) {
+        let Ok(host_id) = host.id.parse::<HostId>() else {
+            self.error("Identificador de host inválido.");
+            return;
+        };
+        self.sftp =
+            Some(SftpPanel::open(&self.application, host_id, host.name.clone(), &self.data_dir));
+    }
+
+    /// Draws the SFTP modal and forwards its toast to the shell (ARK-111).
+    fn render_sftp(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.sftp.take() else {
+            return;
+        };
+        let outcome = panel.render(ctx, &self.application, &self.theme);
+        if let Some((text, error)) = outcome.toast {
+            if error {
+                self.error(text);
+            } else {
+                self.info(text);
+            }
+        }
+        if outcome.close {
+            self.sftp = None;
+        } else {
+            self.sftp = Some(panel);
+        }
     }
 
     fn open_changes(&mut self, root: &str) {
@@ -3105,6 +3212,7 @@ impl eframe::App for ArkaApp {
             self.render_shell(ui);
         }
 
+        self.drain_tab_events(&ctx);
         self.render_modals(&ctx);
         self.render_toast(&ctx);
         self.persist_tabs();
@@ -3114,6 +3222,7 @@ impl eframe::App for ArkaApp {
 
 enum HostAction {
     Connect(HostView),
+    OpenFiles(HostView),
     Edit(HostView),
     Duplicate(HostView),
     SetFavorite(HostView),
@@ -3307,6 +3416,9 @@ fn host_card(
         let favorite_label = if host.favorite { "Quitar favorito" } else { "Favorito" };
         if ui.button(favorite_label).clicked() {
             action = Some(HostAction::SetFavorite(host.clone()));
+        }
+        if ui.button("Archivos").clicked() {
+            action = Some(HostAction::OpenFiles(host.clone()));
         }
         if ui.button("Editar").clicked() {
             action = Some(HostAction::Edit(host.clone()));

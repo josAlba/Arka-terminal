@@ -5,6 +5,7 @@ mod ansi;
 mod app;
 mod chat_filter;
 mod forms;
+mod sftp_panel;
 mod shortcuts;
 mod terminal;
 mod theme;
