@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{SocketAddr, TcpListener as StdListener},
     sync::{Arc, Mutex, Once},
     time::Duration,
@@ -81,11 +81,14 @@ impl russh::server::Server for TestServer {
     type Handler = TestHandler;
 
     fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self::Handler {
-        TestHandler
+        TestHandler::default()
     }
 }
 
-struct TestHandler;
+#[derive(Clone, Default)]
+struct TestHandler {
+    direct_tcpip: Arc<Mutex<HashSet<ChannelId>>>,
+}
 
 impl russh::server::Handler for TestHandler {
     type Error = russh::Error;
@@ -145,6 +148,34 @@ impl russh::server::Handler for TestHandler {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Accept before dialing upstream: some clients start sending as soon
+        // as the open confirmation arrives.
+        if let Ok(mut channels) = self.direct_tcpip.lock() {
+            channels.insert(channel.id());
+        }
+        reply.accept().await;
+        let target = format!("{host_to_connect}:{port_to_connect}");
+        let mut upstream = match tokio::net::TcpStream::connect(&target).await {
+            Ok(stream) => stream,
+            Err(_) => return Ok(()),
+        };
+        tokio::spawn(async move {
+            let mut downstream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        });
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel: ChannelId,
@@ -187,6 +218,11 @@ impl russh::server::Handler for TestHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.direct_tcpip.lock().is_ok_and(|channels| channels.contains(&channel)) {
+            // Tunneled bytes belong to the proxied connection, never to the
+            // shell echo used by the other tests.
+            return Ok(());
+        }
         if data == b"exit\n" {
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
@@ -293,6 +329,7 @@ fn fixture_built(
             auth: AuthMethod::Password,
             tags: vec![],
             group: None,
+            jump_host_id: None,
         },
         Utc::now(),
     )
@@ -314,6 +351,66 @@ fn fixture_built(
             auth_kind: arka_application::SshAuthKind::Password,
         },
         host,
+    }
+}
+
+/// Target host whose `jump_host_id` points at a second embedded server.
+fn fixture_with_jump(jump_addr: SocketAddr, target_addr: SocketAddr) -> Fixture {
+    host_key_policy_insecure();
+    let jump_id = HostId::new();
+    let jump = Host::create(
+        jump_id,
+        NewHost {
+            name: "jump".into(),
+            hostname: "127.0.0.1".into(),
+            port: Some(jump_addr.port()),
+            username: USER.into(),
+            auth: AuthMethod::Password,
+            tags: vec![],
+            group: None,
+            jump_host_id: None,
+        },
+        Utc::now(),
+    )
+    .expect("jump host");
+    let target_id = HostId::new();
+    let target = Host::create(
+        target_id,
+        NewHost {
+            name: "target".into(),
+            hostname: "127.0.0.1".into(),
+            port: Some(target_addr.port()),
+            username: USER.into(),
+            auth: AuthMethod::Password,
+            tags: vec![],
+            group: None,
+            jump_host_id: Some(jump_id),
+        },
+        Utc::now(),
+    )
+    .expect("target host");
+
+    let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::from([
+        (jump_id, jump),
+        (target_id, target.clone()),
+    ]))));
+    let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::from([
+        (jump_id, PASSWORD.to_owned()),
+        (target_id, PASSWORD.to_owned()),
+    ]))));
+    let resolver = Arc::new(RepositoryAuthResolver::new(hosts, secrets));
+    let manager = Arc::new(RusshConnectionManager::new(resolver).expect("manager"));
+
+    Fixture {
+        manager,
+        key: SshConnectionKey {
+            host_id: target_id,
+            hostname: "127.0.0.1".into(),
+            port: target_addr.port(),
+            username: USER.into(),
+            auth_kind: arka_application::SshAuthKind::Password,
+        },
+        host: target,
     }
 }
 
@@ -521,4 +618,20 @@ fn keyboard_interactive_without_prompter_fails_clearly() {
         error.contains("interfaz"),
         "el error debe decir que no hay interfaz disponible: {error}"
     );
+}
+
+#[test]
+fn jump_host_proxies_the_target_handshake() {
+    let target = start_server();
+    let jump = start_server();
+    let fixture = fixture_with_jump(jump.addr, target.addr);
+
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("abrir exec a través del bastión");
+
+    let data = drain_until_eof(&receiver, Duration::from_secs(15)).expect("salida por el bastión");
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains(EXEC_MARKER), "salida inesperada: {text:?}");
 }

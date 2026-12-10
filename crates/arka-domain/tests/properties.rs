@@ -77,6 +77,7 @@ fn valid_new_host() -> impl Strategy<Value = NewHost> {
             auth,
             tags,
             group,
+            jump_host_id: None,
         })
 }
 
@@ -113,6 +114,7 @@ proptest! {
             auth: AuthMethod::Agent,
             tags,
             group,
+            jump_host_id: None,
         };
         let _ = Host::create(HostId::new(), new, now());
     }

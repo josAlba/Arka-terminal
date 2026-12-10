@@ -11,6 +11,7 @@ use russh::keys::{
     known_hosts::{check_known_hosts_path, known_host_keys_path, learn_known_hosts_path},
     HashAlg, PublicKey, PublicKeyOrCertificate,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     auth_prompt::{AuthPromptDetails, AuthPromptField, AuthPromptResponse, AuthPrompter},
@@ -516,6 +517,53 @@ pub(crate) async fn connect_with_prompters(
     prompter: Option<Arc<dyn HostKeyPrompter>>,
     auth_prompter: Option<Arc<dyn AuthPrompter>>,
 ) -> Result<ClientSession> {
+    connect_maybe_stream(
+        hostname,
+        port,
+        username,
+        auth,
+        prompter,
+        auth_prompter,
+        None::<tokio::net::TcpStream>,
+    )
+    .await
+}
+
+/// Connects and authenticates over an already established byte stream.
+///
+/// Used by ProxyJump: the stream is a `direct-tcpip` channel opened on the jump
+/// host, so the target's SSH handshake travels inside the bastion's transport.
+/// Host-key verification still runs against the target's own `hostname:port`
+/// and `known_hosts` entry.
+pub(crate) async fn connect_over_stream<S>(
+    hostname: &str,
+    port: u16,
+    username: &str,
+    auth: &RemoteAuth,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
+    auth_prompter: Option<Arc<dyn AuthPrompter>>,
+    stream: S,
+) -> Result<ClientSession>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    connect_maybe_stream(hostname, port, username, auth, prompter, auth_prompter, Some(stream))
+        .await
+}
+
+/// Shared handshake/auth path for a direct TCP connection and a tunneled one.
+async fn connect_maybe_stream<S>(
+    hostname: &str,
+    port: u16,
+    username: &str,
+    auth: &RemoteAuth,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
+    auth_prompter: Option<Arc<dyn AuthPrompter>>,
+    stream: Option<S>,
+) -> Result<ClientSession>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(90)),
         ..Default::default()
@@ -530,7 +578,12 @@ pub(crate) async fn connect_with_prompters(
         prompter,
     );
 
-    let mut session = match russh::client::connect(config, (hostname, port), handler).await {
+    let connected = match stream {
+        Some(stream) => russh::client::connect_stream(config, stream, handler).await,
+        None => russh::client::connect(config, (hostname, port), handler).await,
+    };
+
+    let mut session = match connected {
         Ok(session) => session,
         Err(error) => {
             let reason = rejection.lock().ok().and_then(|slot| slot.clone());

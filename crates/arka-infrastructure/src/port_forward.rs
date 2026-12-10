@@ -301,6 +301,7 @@ mod tests {
                 auth: AuthMethod::Agent,
                 tags: vec![],
                 group: None,
+                jump_host_id: None,
             },
             Utc::now(),
         )

@@ -99,10 +99,19 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(MIGRATION_V3),
     Migration::NormalizeTagsAndGroups,
     Migration::Sql(MIGRATION_V4),
+    Migration::Sql(MIGRATION_V5),
 ];
 
+/// v5 → v6: optional jump host (ProxyJump, ARK-109).
+///
+/// Existing rows keep working: the column defaults to `NULL`, meaning a direct
+/// connection with no bastion.
+const MIGRATION_V5: &str = r#"
+ALTER TABLE hosts ADD COLUMN jump_host_id TEXT;
+"#;
+
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 5;
+const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -627,8 +636,8 @@ impl HostRepository for SqliteStore {
         self.connection()?
             .execute(
                 "INSERT INTO hosts
-                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at, jump_host_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     hostname = excluded.hostname,
@@ -639,7 +648,8 @@ impl HostRepository for SqliteStore {
                     tags = excluded.tags,
                     group_name = excluded.group_name,
                     favorite = excluded.favorite,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    jump_host_id = excluded.jump_host_id",
                 params![
                     host.id().to_string(),
                     host.name(),
@@ -653,6 +663,7 @@ impl HostRepository for SqliteStore {
                     i64::from(host.is_favorite()),
                     host.created_at().to_rfc3339(),
                     host.updated_at().to_rfc3339(),
+                    host.jump_host_id().map(|id| id.to_string()),
                 ],
             )
             .map_err(db_error)?;
@@ -663,7 +674,7 @@ impl HostRepository for SqliteStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id
                  FROM hosts WHERE id = ?1",
                 params![id.to_string()],
                 RawHost::from_row,
@@ -677,7 +688,7 @@ impl HostRepository for SqliteStore {
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id
                  FROM hosts ORDER BY name COLLATE NOCASE ASC",
             )
             .map_err(db_error)?;
@@ -925,6 +936,7 @@ struct RawHost {
     created_at: String,
     updated_at: String,
     favorite: bool,
+    jump_host_id: Option<String>,
 }
 
 impl RawHost {
@@ -942,6 +954,7 @@ impl RawHost {
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
             favorite: row.get(11)?,
+            jump_host_id: row.get(12)?,
         })
     }
 
@@ -961,6 +974,12 @@ impl RawHost {
             }
         };
         let tags = normalize_tags(&self.tags);
+        let jump_host_id = self
+            .jump_host_id
+            .as_deref()
+            .map(HostId::from_str)
+            .transpose()
+            .map_err(|error| RepositoryError::new(error.to_string()))?;
         Host::restore(
             HostId::from_str(&self.id).map_err(|error| RepositoryError::new(error.to_string()))?,
             self.name,
@@ -970,6 +989,7 @@ impl RawHost {
             auth,
             tags,
             self.group_name,
+            jump_host_id,
             self.favorite,
             parse_time(&self.created_at)?,
             parse_time(&self.updated_at)?,
@@ -1152,6 +1172,7 @@ mod tests {
                 auth: AuthMethod::PrivateKey { path: "~/.ssh/id_ed25519".into() },
                 tags: vec!["prod".into(), "web".into()],
                 group: Some("AWS".into()),
+                jump_host_id: None,
             },
             Utc::now(),
         )
@@ -1180,6 +1201,7 @@ mod tests {
                 auth: AuthMethod::Agent,
                 tags: vec![],
                 group: None,
+                jump_host_id: None,
             },
             Utc::now(),
         )
@@ -1768,6 +1790,70 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1, "una base nueva debe crear la tabla snippets");
         assert!(SnippetRepository::list(&store).unwrap().is_empty());
+    }
+
+    #[test]
+    fn jump_host_roundtrips_and_defaults_to_none() {
+        let store = store();
+        let jump = host();
+        HostRepository::save(&store, &jump).unwrap();
+        let mut target = host();
+        target = Host::restore(
+            target.id(),
+            target.name().to_owned(),
+            target.hostname().to_owned(),
+            target.port(),
+            target.username().to_owned(),
+            target.auth().clone(),
+            target.tags().map(str::to_owned).collect(),
+            target.group().map(str::to_owned),
+            Some(jump.id()),
+            target.is_favorite(),
+            target.created_at(),
+            target.updated_at(),
+        )
+        .unwrap();
+        HostRepository::save(&store, &target).unwrap();
+
+        let loaded = HostRepository::find_by_id(&store, target.id()).unwrap().unwrap();
+        assert_eq!(loaded.jump_host_id(), Some(jump.id()));
+        let plain = HostRepository::find_by_id(&store, jump.id()).unwrap().unwrap();
+        assert_eq!(plain.jump_host_id(), None);
+    }
+
+    #[test]
+    fn version_five_database_adds_a_null_jump_host() {
+        let path = temp_path("v5-jump");
+        cleanup(&path);
+        let id = HostId::new();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch(MIGRATION_V4).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name,
+                  favorite, created_at, updated_at)
+                 VALUES (?1, 'Viejo', 'old.example.com', 22, 'deploy', 'agent', NULL, '[]', NULL,
+                         0, ?2, ?2)",
+                params![id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        let backups = {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            let loaded = HostRepository::find_by_id(&store, id).unwrap().unwrap();
+            assert_eq!(loaded.jump_host_id(), None);
+            migration_backups_of(&path)
+        };
+
+        remove_backups(&backups);
+        cleanup(&path);
     }
 
     #[cfg(unix)]

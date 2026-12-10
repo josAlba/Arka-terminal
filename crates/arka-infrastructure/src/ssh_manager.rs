@@ -45,7 +45,10 @@ use arka_application::{
     HostRepository, RemoteAuth, SecretStore, SshAuthKind, SshChannelEvent, SshChannelId,
     SshChannelRequest, SshConnectionKey, SshConnectionManager, SshManagerError, SshTransportState,
 };
-use arka_domain::AuthMethod;
+use arka_domain::{
+    host::{jump_depth, MAX_JUMP_DEPTH},
+    AuthMethod, Host, HostError, HostId,
+};
 use russh::ChannelMsg;
 use tokio::{
     sync::{
@@ -99,11 +102,7 @@ impl RepositoryAuthResolver {
     /// * [`SshManagerError::Unavailable`] when the host no longer exists, its
     ///   endpoint changed, or the repository/secret store failed.
     pub fn resolve(&self, key: &SshConnectionKey) -> Result<RemoteAuth, SshManagerError> {
-        let host = self
-            .hosts
-            .find_by_id(key.host_id)
-            .map_err(|_| SshManagerError::Unavailable)?
-            .ok_or(SshManagerError::Unavailable)?;
+        let host = self.find_host(key.host_id)?;
 
         if host.hostname() != key.hostname
             || host.port() != key.port
@@ -112,19 +111,38 @@ impl RepositoryAuthResolver {
             return Err(SshManagerError::Unavailable);
         }
 
-        let auth_kind = match host.auth() {
-            AuthMethod::Password => SshAuthKind::Password,
-            AuthMethod::PrivateKey { .. } => SshAuthKind::PrivateKey,
-            AuthMethod::Agent => SshAuthKind::Agent,
-        };
+        let auth_kind = auth_kind_of(host.auth());
         if auth_kind != key.auth_kind {
             return Err(SshManagerError::Unavailable);
         }
 
+        self.auth_for_host(&host)
+    }
+
+    /// Loads a host by id, failing with [`SshManagerError::Unavailable`] when it
+    /// does not exist or the repository fails.
+    pub fn find_host(&self, id: HostId) -> Result<Host, SshManagerError> {
+        self.hosts
+            .find_by_id(id)
+            .map_err(|_| SshManagerError::Unavailable)?
+            .ok_or(SshManagerError::Unavailable)
+    }
+
+    /// Best-effort host lookup used to walk the jump chain. A missing host or a
+    /// repository failure yields `None`, which the depth validator reports.
+    fn lookup_host(&self, id: HostId) -> Option<Host> {
+        self.hosts.find_by_id(id).ok().flatten()
+    }
+
+    /// Resolves the auth material for an already loaded host.
+    ///
+    /// Used for every hop of a jump chain: each bastion authenticates with its
+    /// own method and its own stored secret.
+    pub fn auth_for_host(&self, host: &Host) -> Result<RemoteAuth, SshManagerError> {
         match host.auth() {
             AuthMethod::Password => match self
                 .secrets
-                .get_password(key.host_id)
+                .get_password(host.id())
                 .map_err(|_| SshManagerError::Unavailable)?
             {
                 Some(password) => Ok(RemoteAuth::Password(password.into())),
@@ -136,6 +154,20 @@ impl RepositoryAuthResolver {
             AuthMethod::Agent => Ok(RemoteAuth::Agent),
         }
     }
+}
+
+/// Maps a host `AuthMethod` to the secret-free [`SshAuthKind`] used in keys.
+const fn auth_kind_of(auth: &AuthMethod) -> SshAuthKind {
+    match auth {
+        AuthMethod::Password => SshAuthKind::Password,
+        AuthMethod::PrivateKey { .. } => SshAuthKind::PrivateKey,
+        AuthMethod::Agent => SshAuthKind::Agent,
+    }
+}
+
+/// Spanish error for an invalid jump chain discovered while connecting.
+fn jump_chain_error(error: HostError) -> SshManagerError {
+    SshManagerError::TransportLost(format!("cadena de jump hosts inválida: {error}"))
 }
 
 /// Default interval between SSH keepalives, as agreed in ADR 0007.
@@ -460,19 +492,11 @@ impl ManagerInner {
             None => self.resolver.resolve(key)?,
         };
         let budget = self.connect_budget();
+        // Resolve the jump chain before the deadline: repository lookups are
+        // local and a cycle/depth error must surface without waiting.
+        let chain = self.jump_chain(key.host_id)?;
         let session = map_connect_result(
-            tokio::time::timeout(
-                budget,
-                ssh::connect_with_prompters(
-                    &key.hostname,
-                    key.port,
-                    &key.username,
-                    &auth,
-                    self.prompter.clone(),
-                    self.auth_prompter.clone(),
-                ),
-            )
-            .await,
+            tokio::time::timeout(budget, self.handshake_chain(&chain, key, &auth)).await,
             &key.hostname,
             key.port,
             budget,
@@ -482,6 +506,130 @@ impl ManagerInner {
         let epoch = transport.next_epoch();
         *slot = Some(Arc::clone(&session));
         Ok((session, epoch, true))
+    }
+
+    /// Builds the ordered jump chain for `target_id`.
+    ///
+    /// Index 0 is the target; the last item is the outermost bastion that is
+    /// reached over plain TCP. An empty vector means a direct connection: the
+    /// target is not persisted (quick connect) or has no bastion.
+    ///
+    /// Cycles, longer-than-allowed chains and missing bastions are rejected with
+    /// a Spanish error before any socket is opened.
+    fn jump_chain(&self, target_id: HostId) -> Result<Vec<Host>, SshManagerError> {
+        if self.resolver.lookup_host(target_id).is_none() {
+            // Quick-connect endpoints are never saved, so they cannot reference a
+            // bastion; connecting directly is the only sensible behaviour.
+            return Ok(Vec::new());
+        }
+
+        jump_depth(target_id, |id| self.resolver.lookup_host(id)).map_err(jump_chain_error)?;
+
+        let mut chain = Vec::new();
+        let mut current = target_id;
+        loop {
+            let host = self.resolver.find_host(current)?;
+            let next = host.jump_host_id();
+            chain.push(host);
+            match next {
+                Some(next) if chain.len() <= MAX_JUMP_DEPTH => current = next,
+                Some(_) => return Err(jump_chain_error(HostError::JumpTooDeep)),
+                None => break,
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Performs the handshake for every hop of `chain`, tunneling each inner
+    /// handshake over a `direct-tcpip` channel opened on the previous session.
+    ///
+    /// Host-key verification runs per hop against that host's own endpoint, and
+    /// each bastion authenticates with its own resolved credentials. The target
+    /// keeps the auth material already resolved for `key` (explicit quick-connect
+    /// auth included).
+    async fn handshake_chain(
+        &self,
+        chain: &[Host],
+        key: &SshConnectionKey,
+        target_auth: &RemoteAuth,
+    ) -> anyhow::Result<ClientSession> {
+        let Some(outermost) = chain.last() else {
+            return ssh::connect_with_prompters(
+                &key.hostname,
+                key.port,
+                &key.username,
+                target_auth,
+                self.prompter.clone(),
+                self.auth_prompter.clone(),
+            )
+            .await;
+        };
+
+        let explicit = (outermost.id() == key.host_id).then_some(target_auth);
+        let mut session = self.connect_hop(outermost, explicit).await?;
+
+        // From the outermost bastion inwards, ending with the target itself.
+        for host in chain.iter().rev().skip(1) {
+            let endpoint = format!("{}:{}", host.hostname(), host.port());
+            let channel = tokio::time::timeout(
+                CHANNEL_OPEN_TIMEOUT,
+                session.channel_open_direct_tcpip(
+                    host.hostname(),
+                    u32::from(host.port()),
+                    "127.0.0.1",
+                    0,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "el canal direct-tcpip hacia {endpoint} superó el tiempo límite de {} s",
+                    CHANNEL_OPEN_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|error| {
+                anyhow::anyhow!("no se pudo abrir el canal direct-tcpip hacia {endpoint}: {error}")
+            })?;
+
+            let auth = if host.id() == key.host_id {
+                target_auth.clone()
+            } else {
+                self.resolver.auth_for_host(host).map_err(|error| anyhow::anyhow!(error))?
+            };
+            session = ssh::connect_over_stream(
+                host.hostname(),
+                host.port(),
+                host.username(),
+                &auth,
+                self.prompter.clone(),
+                self.auth_prompter.clone(),
+                channel.into_stream(),
+            )
+            .await?;
+        }
+
+        Ok(session)
+    }
+
+    /// Connects and authenticates one hop over plain TCP.
+    async fn connect_hop(
+        &self,
+        host: &Host,
+        explicit: Option<&RemoteAuth>,
+    ) -> anyhow::Result<ClientSession> {
+        let auth = match explicit {
+            Some(auth) => auth.clone(),
+            None => self.resolver.auth_for_host(host).map_err(|error| anyhow::anyhow!(error))?,
+        };
+        ssh::connect_with_prompters(
+            host.hostname(),
+            host.port(),
+            host.username(),
+            &auth,
+            self.prompter.clone(),
+            self.auth_prompter.clone(),
+        )
+        .await
     }
 
     /// Ensures there is a live, authenticated handle for `transport`.
@@ -1293,6 +1441,7 @@ mod tests {
                 auth,
                 tags: vec![],
                 group: None,
+                jump_host_id: None,
             },
             Utc::now(),
         )
@@ -1390,6 +1539,7 @@ mod tests {
                 auth: AuthMethod::Password,
                 tags: vec![],
                 group: None,
+                jump_host_id: None,
             },
             Utc::now(),
         )
@@ -1857,5 +2007,89 @@ mod tests {
             matches!(&error, SshManagerError::TransportLost(detail) if detail.contains("host key cambiada")),
             "variante inesperada: {error:?}"
         );
+    }
+
+    fn host_with_jump(id: HostId, jump: Option<HostId>) -> Host {
+        Host::create(
+            id,
+            NewHost {
+                name: "Host de prueba".to_string(),
+                hostname: "srv.example.com".to_string(),
+                port: Some(2222),
+                username: "deploy".to_string(),
+                auth: AuthMethod::Agent,
+                tags: vec![],
+                group: None,
+                jump_host_id: jump,
+            },
+            Utc::now(),
+        )
+        .expect("valid host fixture")
+    }
+
+    fn manager_with_hosts(hosts: Vec<Host>) -> RusshConnectionManager {
+        let mut map = HashMap::new();
+        for host in hosts {
+            map.insert(host.id(), host);
+        }
+        let resolver = RepositoryAuthResolver::new(
+            Arc::new(MemoryHosts(Mutex::new(map))),
+            Arc::new(MemorySecrets::empty()),
+        );
+        RusshConnectionManager::new(Arc::new(resolver)).expect("runtime")
+    }
+
+    #[test]
+    fn jump_chain_is_empty_for_unpersisted_quick_connect_targets() {
+        let manager = manager_with_hosts(vec![]);
+        assert_eq!(manager.inner.jump_chain(HostId::new()), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn jump_chain_orders_target_then_bastions() {
+        let target_id = HostId::new();
+        let bastion_id = HostId::new();
+        let manager = manager_with_hosts(vec![
+            host_with_jump(target_id, Some(bastion_id)),
+            host_with_jump(bastion_id, None),
+        ]);
+
+        let chain = manager.inner.jump_chain(target_id).expect("cadena válida");
+        let ids: Vec<HostId> = chain.iter().map(Host::id).collect();
+        assert_eq!(ids, vec![target_id, bastion_id]);
+    }
+
+    #[test]
+    fn jump_chain_rejects_a_cycle_with_a_spanish_error() {
+        let a = HostId::new();
+        let b = HostId::new();
+        let manager =
+            manager_with_hosts(vec![host_with_jump(a, Some(b)), host_with_jump(b, Some(a))]);
+
+        let error = manager.inner.jump_chain(a).expect_err("un ciclo debe rechazarse");
+        assert!(error.to_string().contains("ciclo"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn jump_chain_rejects_a_chain_longer_than_three_and_names_the_limit() {
+        let ids: Vec<HostId> = (0..=MAX_JUMP_DEPTH + 1).map(|_| HostId::new()).collect();
+        let hosts: Vec<Host> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| host_with_jump(*id, ids.get(index + 1).copied()))
+            .collect();
+        let manager = manager_with_hosts(hosts);
+
+        let error = manager.inner.jump_chain(ids[0]).expect_err("demasiados saltos");
+        assert!(error.to_string().contains("máximo"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn jump_chain_reports_a_missing_bastion() {
+        let target = HostId::new();
+        let manager = manager_with_hosts(vec![host_with_jump(target, Some(HostId::new()))]);
+
+        let error = manager.inner.jump_chain(target).expect_err("falta el bastión");
+        assert!(error.to_string().contains("no existe"), "mensaje inesperado: {error}");
     }
 }

@@ -39,6 +39,8 @@ pub struct CreateHost {
     pub auth: AuthMethod,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    /// Optional bastion used to reach this host (ProxyJump).
+    pub jump_host_id: Option<HostId>,
     pub password: Option<String>,
 }
 
@@ -83,6 +85,7 @@ impl CommandHandler<CreateHost> for CreateHostHandler {
                 auth: command.auth,
                 tags: command.tags,
                 group: command.group,
+                jump_host_id: command.jump_host_id,
             },
             self.clock.now(),
         )?;
@@ -122,6 +125,7 @@ pub struct UpdateHost {
     pub auth: AuthMethod,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    pub jump_host_id: Option<HostId>,
     pub password: Option<String>,
 }
 
@@ -172,6 +176,7 @@ impl CommandHandler<UpdateHost> for UpdateHostHandler {
                 auth: command.auth,
                 tags: command.tags,
                 group: command.group,
+                jump_host_id: command.jump_host_id,
             },
             self.clock.now(),
         )?;
@@ -348,6 +353,7 @@ impl CommandHandler<ImportSshConfig> for ImportSshConfigHandler {
                     auth: candidate.auth,
                     tags: vec!["ssh-config".to_owned()],
                     group: None,
+                    jump_host_id: None,
                 },
                 now,
             ) {
@@ -633,6 +639,7 @@ impl CommandHandler<QuickConnect> for QuickConnectHandler {
                 auth: command.auth,
                 tags: vec!["quick-connect".to_owned()],
                 group: None,
+                jump_host_id: None,
             },
             self.clock.now(),
         )?;
@@ -1560,6 +1567,7 @@ impl CommandHandler<ImportVault> for ImportVaultHandler {
                     auth: candidate.auth,
                     tags: candidate.tags,
                     group: candidate.group,
+                    jump_host_id: None,
                 },
                 now,
             ) {

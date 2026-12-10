@@ -709,6 +709,7 @@ fn create_host_command(hostname: &str) -> CreateHost {
         auth: AuthMethod::Password,
         tags: vec!["prod".into(), "web".into()],
         group: Some("AWS".into()),
+        jump_host_id: None,
         password: Some("s3cret".into()),
     }
 }
@@ -733,6 +734,19 @@ fn create_host_persists_host_and_secret() {
     assert_eq!(view.auth_label(), "contraseña");
     assert!(view.has_password);
     assert_eq!(view.endpoint(), "deploy@prod.example.com:2222");
+}
+
+#[test]
+fn create_host_persists_the_jump_host() {
+    let fixture = fixture();
+    let bastion = fixture.app.dispatch(create_host_command("bastion.example.com")).unwrap();
+
+    let mut command = create_host_command("internal.example.com");
+    command.jump_host_id = Some(bastion);
+    let target = fixture.app.dispatch(command).unwrap();
+
+    let host = fixture.hosts.find_by_id(target).unwrap().unwrap();
+    assert_eq!(host.jump_host_id(), Some(bastion));
 }
 
 #[test]
@@ -921,6 +935,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             auth: AuthMethod::Password,
             tags: vec![],
             group: None,
+            jump_host_id: None,
             password: Some("new-secret".into()),
         })
         .unwrap();
@@ -937,6 +952,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             auth: AuthMethod::Agent,
             tags: vec![],
             group: None,
+            jump_host_id: None,
             password: None,
         })
         .unwrap();

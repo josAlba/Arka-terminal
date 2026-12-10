@@ -9,6 +9,8 @@ pub const DEFAULT_SSH_PORT: u16 = 22;
 pub const MAX_DISPLAY_NAME_LEN: usize = 64;
 pub const MAX_HOSTNAME_LEN: usize = 255;
 pub const MAX_TAG_LEN: usize = 32;
+/// Maximum number of jump hosts (hops) a connection chain may traverse.
+pub const MAX_JUMP_DEPTH: usize = 3;
 
 /// Errors raised while validating host data.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -39,6 +41,14 @@ pub enum HostError {
     EmptyGroup,
     #[error("la ruta de la clave privada no puede estar vacía")]
     EmptyKeyPath,
+    #[error("un host no puede ser su propio jump host")]
+    SelfJump,
+    #[error("la cadena de jump hosts contiene un ciclo")]
+    JumpCycle,
+    #[error("la cadena de jump hosts supera el máximo de {MAX_JUMP_DEPTH} saltos")]
+    JumpTooDeep,
+    #[error("el jump host referenciado no existe")]
+    JumpHostNotFound,
     #[error("identificador de host inválido: {0}")]
     InvalidId(String),
 }
@@ -326,6 +336,8 @@ pub struct NewHost {
     pub auth: AuthMethod,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    /// Optional bastion used to reach this host (ProxyJump).
+    pub jump_host_id: Option<HostId>,
 }
 
 /// Input required to update an existing host.
@@ -338,6 +350,7 @@ pub struct HostUpdate {
     pub auth: AuthMethod,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    pub jump_host_id: Option<HostId>,
 }
 
 /// Aggregate root: a saved SSH endpoint.
@@ -351,6 +364,7 @@ pub struct Host {
     auth: AuthMethod,
     tags: BTreeSet<Tag>,
     group: Option<GroupName>,
+    jump_host_id: Option<HostId>,
     favorite: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -358,6 +372,9 @@ pub struct Host {
 
 impl Host {
     pub fn create(id: HostId, new: NewHost, now: DateTime<Utc>) -> Result<Self, HostError> {
+        if new.jump_host_id == Some(id) {
+            return Err(HostError::SelfJump);
+        }
         let host = Self {
             id,
             name: DisplayName::parse(new.name)?,
@@ -367,6 +384,7 @@ impl Host {
             auth: new.auth,
             tags: parse_tags(new.tags)?,
             group: parse_group(new.group)?,
+            jump_host_id: new.jump_host_id,
             favorite: false,
             created_at: now,
             updated_at: now,
@@ -382,6 +400,9 @@ impl Host {
         new_name: impl Into<String>,
         now: DateTime<Utc>,
     ) -> Result<Self, HostError> {
+        if self.jump_host_id == Some(new_id) {
+            return Err(HostError::SelfJump);
+        }
         Ok(Self {
             id: new_id,
             name: DisplayName::parse(new_name)?,
@@ -391,6 +412,7 @@ impl Host {
             auth: self.auth.clone(),
             tags: self.tags.clone(),
             group: self.group.clone(),
+            jump_host_id: self.jump_host_id,
             favorite: self.favorite,
             created_at: now,
             updated_at: now,
@@ -408,10 +430,14 @@ impl Host {
         auth: AuthMethod,
         tags: Vec<String>,
         group: Option<String>,
+        jump_host_id: Option<HostId>,
         favorite: bool,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
     ) -> Result<Self, HostError> {
+        if jump_host_id == Some(id) {
+            return Err(HostError::SelfJump);
+        }
         Ok(Self {
             id,
             name: DisplayName::parse(name)?,
@@ -421,6 +447,7 @@ impl Host {
             auth,
             tags: parse_tags(tags)?,
             group: parse_group(group)?,
+            jump_host_id,
             favorite,
             created_at,
             updated_at,
@@ -438,6 +465,9 @@ impl Host {
         let username = Username::parse(update.username)?;
         let tags = parse_tags(update.tags)?;
         let group = parse_group(update.group)?;
+        if update.jump_host_id == Some(self.id) {
+            return Err(HostError::SelfJump);
+        }
 
         self.name = name;
         self.hostname = hostname;
@@ -446,6 +476,7 @@ impl Host {
         self.auth = update.auth;
         self.tags = tags;
         self.group = group;
+        self.jump_host_id = update.jump_host_id;
         self.updated_at = now;
         Ok(())
     }
@@ -518,6 +549,11 @@ impl Host {
     }
 
     #[must_use]
+    pub const fn jump_host_id(&self) -> Option<HostId> {
+        self.jump_host_id
+    }
+
+    #[must_use]
     pub const fn is_favorite(&self) -> bool {
         self.favorite
     }
@@ -536,6 +572,47 @@ impl Host {
     #[must_use]
     pub fn endpoint(&self) -> String {
         format!("{}@{}:{}", self.username.as_str(), self.hostname.as_str(), self.port.value())
+    }
+}
+
+/// Number of hops in the jump chain that starts at `start`.
+///
+/// `lookup` resolves each referenced host (the application/infrastructure layer
+/// supplies it from the repository; the domain stays free of I/O). Returns `0`
+/// when `start` has no jump host, up to [`MAX_JUMP_DEPTH`] otherwise.
+///
+/// # Errors
+///
+/// * [`HostError::SelfJump`] when a host points at itself.
+/// * [`HostError::JumpCycle`] when the chain revisits a host.
+/// * [`HostError::JumpTooDeep`] when it exceeds [`MAX_JUMP_DEPTH`].
+/// * [`HostError::JumpHostNotFound`] when `lookup` cannot resolve a host.
+pub fn jump_depth(
+    start: HostId,
+    lookup: impl Fn(HostId) -> Option<Host>,
+) -> Result<usize, HostError> {
+    let mut seen = BTreeSet::from([start]);
+    let mut current = start;
+    let mut depth = 0usize;
+
+    loop {
+        let host = lookup(current).ok_or(HostError::JumpHostNotFound)?;
+        match host.jump_host_id() {
+            None => return Ok(depth),
+            Some(next) => {
+                if next == current {
+                    return Err(HostError::SelfJump);
+                }
+                if !seen.insert(next) {
+                    return Err(HostError::JumpCycle);
+                }
+                depth += 1;
+                if depth > MAX_JUMP_DEPTH {
+                    return Err(HostError::JumpTooDeep);
+                }
+                current = next;
+            }
+        }
     }
 }
 
@@ -568,6 +645,7 @@ mod tests {
             auth: AuthMethod::Agent,
             tags: vec!["prod".into(), "#web".into(), "prod".into()],
             group: Some("AWS".into()),
+            jump_host_id: None,
         }
     }
 
@@ -660,6 +738,7 @@ mod tests {
             AuthMethod::Agent,
             vec!["prod".into()],
             None,
+            None,
             true,
             now(),
             now(),
@@ -682,6 +761,7 @@ mod tests {
                 auth: AuthMethod::PrivateKey { path: "~/.ssh/id_ed25519".into() },
                 tags: vec!["stage".into()],
                 group: None,
+                jump_host_id: None,
             },
             later,
         )
@@ -748,5 +828,115 @@ mod tests {
         let parsed: HostId = id.to_string().parse().unwrap();
         assert_eq!(parsed, id);
         assert!("nope".parse::<HostId>().is_err());
+    }
+
+    fn host_with_jump(id: HostId, jump: Option<HostId>) -> Host {
+        let mut input = new_host();
+        input.jump_host_id = jump;
+        Host::create(id, input, now()).unwrap()
+    }
+
+    #[test]
+    fn create_persists_the_jump_host() {
+        let bastion = HostId::new();
+        let host = host_with_jump(HostId::new(), Some(bastion));
+        assert_eq!(host.jump_host_id(), Some(bastion));
+    }
+
+    #[test]
+    fn create_rejects_a_self_jump() {
+        let id = HostId::new();
+        let mut input = new_host();
+        input.jump_host_id = Some(id);
+        assert_eq!(Host::create(id, input, now()), Err(HostError::SelfJump));
+    }
+
+    #[test]
+    fn update_rejects_a_self_jump_and_keeps_the_previous_chain() {
+        let id = HostId::new();
+        let bastion = HostId::new();
+        let mut host = host_with_jump(id, Some(bastion));
+        let result = host.apply_update(
+            HostUpdate {
+                name: "Staging".into(),
+                hostname: "staging.example.com".into(),
+                port: 22,
+                username: "ops".into(),
+                auth: AuthMethod::Agent,
+                tags: vec![],
+                group: None,
+                jump_host_id: Some(id),
+            },
+            now(),
+        );
+
+        assert_eq!(result, Err(HostError::SelfJump));
+        assert_eq!(host.jump_host_id(), Some(bastion), "un rechazo no debe mutar el host");
+    }
+
+    #[test]
+    fn duplicate_copies_the_jump_host() {
+        let bastion = HostId::new();
+        let original = host_with_jump(HostId::new(), Some(bastion));
+        let copy = original.duplicate(HostId::new(), "copia", now()).unwrap();
+        assert_eq!(copy.jump_host_id(), Some(bastion));
+    }
+
+    #[test]
+    fn jump_depth_counts_hops_up_to_the_limit() {
+        let a = HostId::new();
+        let b = HostId::new();
+        let c = HostId::new();
+        let d = HostId::new();
+        let chain = [
+            host_with_jump(a, Some(b)),
+            host_with_jump(b, Some(c)),
+            host_with_jump(c, Some(d)),
+            host_with_jump(d, None),
+        ];
+        let lookup = |id: HostId| chain.iter().find(|host| host.id() == id).cloned();
+
+        assert_eq!(jump_depth(a, lookup), Ok(3));
+    }
+
+    #[test]
+    fn jump_depth_is_zero_without_a_bastion() {
+        let id = HostId::new();
+        let host = host_with_jump(id, None);
+        assert_eq!(jump_depth(id, |_| Some(host.clone())), Ok(0));
+    }
+
+    #[test]
+    fn jump_depth_rejects_a_chain_longer_than_the_limit() {
+        let ids: Vec<HostId> = (0..=MAX_JUMP_DEPTH + 1).map(|_| HostId::new()).collect();
+        let chain: Vec<Host> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| host_with_jump(*id, ids.get(index + 1).copied()))
+            .collect();
+        let lookup = |id: HostId| chain.iter().find(|host| host.id() == id).cloned();
+
+        assert_eq!(jump_depth(ids[0], lookup), Err(HostError::JumpTooDeep));
+    }
+
+    #[test]
+    fn jump_depth_rejects_a_cycle() {
+        let a = HostId::new();
+        let b = HostId::new();
+        let chain = [host_with_jump(a, Some(b)), host_with_jump(b, Some(a))];
+        let lookup = |id: HostId| chain.iter().find(|host| host.id() == id).cloned();
+
+        assert_eq!(jump_depth(a, lookup), Err(HostError::JumpCycle));
+    }
+
+    #[test]
+    fn jump_depth_rejects_a_missing_bastion() {
+        let a = HostId::new();
+        let host = host_with_jump(a, Some(HostId::new()));
+
+        assert_eq!(
+            jump_depth(a, |id| (id == a).then(|| host.clone())),
+            Err(HostError::JumpHostNotFound)
+        );
     }
 }
