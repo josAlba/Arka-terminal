@@ -404,12 +404,7 @@ impl russh::client::Handler for ClientHandler {
             return Ok(());
         };
 
-        let key = ForwardRouteKey::new(
-            self.host.as_str(),
-            self.port,
-            connected_address,
-            bind_port,
-        );
+        let key = ForwardRouteKey::new(self.host.as_str(), self.port, connected_address, bind_port);
         let sender = self.routes.sender_for(&key);
         reply.accept().await;
         if let Some(sender) = sender {
@@ -1259,6 +1254,9 @@ mod tests {
         let (second, _second_receiver) = tokio::sync::mpsc::unbounded_channel::<ForwardedChannel>();
 
         assert!(routes.register(key.clone(), first));
-        assert!(!routes.register(key, second), "dos reglas no pueden compartir el mismo puerto remoto");
+        assert!(
+            !routes.register(key, second),
+            "dos reglas no pueden compartir el mismo puerto remoto"
+        );
     }
 }

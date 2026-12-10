@@ -169,11 +169,8 @@ impl SqliteStore {
 
     pub fn in_memory() -> Result<Self, RepositoryError> {
         let conn = Connection::open_in_memory().map_err(db_error)?;
-        let store = Self {
-            conn: Mutex::new(conn),
-            recovered_from: None,
-            active_profile: Mutex::new(None),
-        };
+        let store =
+            Self { conn: Mutex::new(conn), recovered_from: None, active_profile: Mutex::new(None) };
         store.init(false).map_err(OpenFailure::into_error)?;
         Ok(store)
     }
@@ -1413,10 +1410,8 @@ mod tests {
     #[test]
     fn active_profile_is_returned_and_deletion_falls_back_to_the_first() {
         let store = store();
-        let first =
-            Profile::new(ProfileId::new(), "Personal", None, None, Utc::now()).unwrap();
-        let second =
-            Profile::new(ProfileId::new(), "Trabajo", None, None, Utc::now()).unwrap();
+        let first = Profile::new(ProfileId::new(), "Personal", None, None, Utc::now()).unwrap();
+        let second = Profile::new(ProfileId::new(), "Trabajo", None, None, Utc::now()).unwrap();
         ProfileRepository::save(&store, &first).unwrap();
         ProfileRepository::save(&store, &second).unwrap();
 

@@ -155,12 +155,8 @@ impl RusshPortForwarder {
     /// worker that pumps server-initiated channels into the local target.
     fn start_remote(&self, host: &Host, rule: &ForwardRule) -> Result<ForwardHandle, ForwardError> {
         let key = connection_key(host);
-        let route = ForwardRouteKey::new(
-            host.hostname(),
-            host.port(),
-            rule.bind(),
-            rule.bind_port(),
-        );
+        let route =
+            ForwardRouteKey::new(host.hostname(), host.port(), rule.bind(), rule.bind_port());
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let routes = forward_routes();
         if !routes.register(route.clone(), sender) {
@@ -223,14 +219,11 @@ impl RusshPortForwarder {
                     let bind = bind.clone();
                     move |session| {
                         Box::pin(async move {
-                            session
-                                .cancel_tcpip_forward(bind, requested)
-                                .await
-                                .map_err(|error| {
-                                    SshManagerError::ChannelOpen(format!(
-                                        "no se pudo cancelar el reenvío remoto: {error}"
-                                    ))
-                                })
+                            session.cancel_tcpip_forward(bind, requested).await.map_err(|error| {
+                                SshManagerError::ChannelOpen(format!(
+                                    "no se pudo cancelar el reenvío remoto: {error}"
+                                ))
+                            })
                         })
                     }
                 });
@@ -246,7 +239,13 @@ impl RusshPortForwarder {
             RuleControl {
                 shutdown,
                 thread: Some(thread),
-                remote: Some(RemoteControl { session, key, route, bind, bind_port: rule.bind_port() }),
+                remote: Some(RemoteControl {
+                    session,
+                    key,
+                    route,
+                    bind,
+                    bind_port: rule.bind_port(),
+                }),
             },
         );
         Ok(handle)
@@ -285,9 +284,8 @@ impl PortForwarder for RusshPortForwarder {
                         ))
                     })?;
 
-                let id = ForwardId::new(
-                    self.next_id.fetch_add(1, Ordering::Relaxed).saturating_add(1),
-                );
+                let id =
+                    ForwardId::new(self.next_id.fetch_add(1, Ordering::Relaxed).saturating_add(1));
                 let handle = ForwardHandle::new(id);
                 let shutdown = Arc::new(AtomicBool::new(false));
                 let flag = Arc::clone(&shutdown);
@@ -470,11 +468,12 @@ async fn pump_forwarded_channel(
     target_host: String,
     target_port: u16,
 ) -> Result<(), SshManagerError> {
-    let mut target = TcpStream::connect((target_host.as_str(), target_port)).await.map_err(|error| {
-        SshManagerError::Io(format!(
-            "no se pudo conectar al destino local {target_host}:{target_port}: {error}"
-        ))
-    })?;
+    let mut target =
+        TcpStream::connect((target_host.as_str(), target_port)).await.map_err(|error| {
+            SshManagerError::Io(format!(
+                "no se pudo conectar al destino local {target_host}:{target_port}: {error}"
+            ))
+        })?;
     let mut ssh = channel.into_stream();
     copy_bidirectional(&mut ssh, &mut target).await.map_err(|error| {
         SshManagerError::Io(format!(

@@ -267,7 +267,8 @@ impl UiSettings {
     #[must_use]
     pub fn render(&self) -> String {
         let mut text = format!("theme={}\nfont_size={}\n", self.theme.id(), self.font_size);
-        if let Some(id) = self.active_profile.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(id) = self.active_profile.as_deref().map(str::trim).filter(|id| !id.is_empty())
+        {
             text.push_str(&format!("active_profile={id}\n"));
         }
         text

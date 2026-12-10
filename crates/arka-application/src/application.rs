@@ -123,9 +123,8 @@ impl Application {
         commands.register::<SetActiveProfile, _>(SetActiveProfileHandler::new(Arc::clone(
             &deps.profiles,
         )));
-        commands.register::<DeleteProfile, _>(DeleteProfileHandler::new(Arc::clone(
-            &deps.profiles,
-        )));
+        commands
+            .register::<DeleteProfile, _>(DeleteProfileHandler::new(Arc::clone(&deps.profiles)));
         commands.register::<ConnectHost, _>(ConnectHostHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.secrets),

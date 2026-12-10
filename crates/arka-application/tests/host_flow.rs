@@ -14,17 +14,18 @@ use arka_application::{
     ExportVault, FileTransfer, FileTransferError, ForwardError, ForwardHandle, ForwardId,
     ForwardList, ForwardRule, ForwardStart, ForwardStop, GetHost, GetKnownHostKeys, GetProfile,
     GetSession, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange,
-    GitOperations, GitOpsError, GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules,
-    GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostRepository,
-    IdGenerator, ImportReport, ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace,
-    KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts, ListProfiles, ListSnippets,
-    MetricsProbe, MetricsTarget, OpenLocalTerminal, PortForwarder, ProbeError, ProfileRepository,
-    QuickConnect, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
-    SecretError, SecretStore, SessionRepository, SetActiveProfile, SetFavoriteHost, SftpDelete,
-    SftpList, SftpMkdir, SftpRead, SftpRename, SftpWrite, SnippetRepository, SshConfigError,
-    SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost,
-    UpdateProfileAvatar, UpdateSnippet, VaultDocument, VaultError, VaultHost, VaultProfile,
-    VaultSnippet, VaultStore, WorkspaceError, WorkspaceInspector,
+    GitOperations, GitOpsError, GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate,
+    GitSubmodules, GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees,
+    HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault, ImportedHost,
+    InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
+    ListProfiles, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, PortForwarder,
+    ProbeError, ProfileRepository, QuickConnect, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector,
+    RepositoryError, SaveProfile, SecretError, SecretStore, SessionRepository, SetActiveProfile,
+    SetFavoriteHost, SftpDelete, SftpList, SftpMkdir, SftpRead, SftpRename, SftpWrite,
+    SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend, TerminalError,
+    TerminalEvent, TerminalSpec, UpdateHost, UpdateProfileAvatar, UpdateSnippet, VaultDocument,
+    VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
+    WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -1259,10 +1260,7 @@ fn set_active_profile_switches_the_visible_profile() {
     fixture.app.dispatch(SetActiveProfile { id: first }).unwrap();
     assert_eq!(fixture.app.query(GetProfile).unwrap().unwrap().id, first.to_string());
 
-    let error = fixture
-        .app
-        .dispatch(SetActiveProfile { id: ProfileId::new() })
-        .unwrap_err();
+    let error = fixture.app.dispatch(SetActiveProfile { id: ProfileId::new() }).unwrap_err();
     assert!(matches!(error, arka_application::ApplicationError::InvalidInput(_)));
 }
 
