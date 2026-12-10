@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{Receiver, RecvTimeoutError},
         Arc,
@@ -15,7 +15,7 @@ use arka_application::{
 use arka_domain::{AuthMethod, Host, ServerMetrics};
 use chrono::Utc;
 use russh::ChannelMsg;
-use sysinfo::System;
+use sysinfo::{Disks, Networks, System};
 
 use crate::{host_key_prompt::HostKeyPrompter, ssh};
 
@@ -30,9 +30,14 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// - `Linux`: the original `/proc` script (unchanged): two reads of
 ///   `/proc/stat` 0.25 s apart for CPU, plus `meminfo`, `loadavg` and `uptime`.
+///   The same two samples drive per-core usage (`ARKA_CORE<N>`, delta of
+///   `idle + iowait` against total jiffies per `cpuN` line); `df -kP /` adds
+///   `ARKA_DISK_USED`/`ARKA_DISK_TOTAL` in bytes and `/proc/net/dev` adds
+///   cumulative `ARKA_NET_RX`/`ARKA_NET_TX` across non-loopback interfaces.
 /// - `Darwin`: `top -l 1 -n 0` for CPU (`user + sys`, stripped of `%`, clamped
 ///   to `0..=100`), `hw.memsize` for total RAM, `vm_stat` for used RAM,
-///   `vm.loadavg` for load and `kern.boottime` + `date +%s` for uptime.
+///   `vm.loadavg` for load and `kern.boottime` + `date +%s` for uptime. Darwin
+///   does not emit the extended keys: the sample simply omits them.
 /// - Anything else: prints `ARKA_UNSUPPORTED=<os>` and exits 0, so the parser
 ///   can show a clear Spanish error instead of a generic failure.
 ///
@@ -55,13 +60,42 @@ case "$os" in
 Linux)
 read _ u n s i w irq sirq st _ < /proc/stat
 t1=$((u+n+s+i+w+irq+sirq+st)); d1=$((i+w))
+cores1=$(awk '/^cpu[0-9]/' /proc/stat)
 sleep 0.25
 read _ u n s i w irq sirq st _ < /proc/stat
 t2=$((u+n+s+i+w+irq+sirq+st)); d2=$((i+w))
+cores2=$(awk '/^cpu[0-9]/' /proc/stat)
 cpu=$(awk -v t1="$t1" -v d1="$d1" -v t2="$t2" -v d2="$d2" 'BEGIN { dt=t2-t1; dd=d2-d1; if (dt<=0) { print "0" } else if (dd>dt) { print "100" } else { printf "%.2f", (dt-dd)*100/dt } }')
 awk -v cpu="$cpu" '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2} END { if (total=="") total=0; if (avail=="") avail=0; printf "ARKA_CPU=%s\nARKA_MEM_TOTAL=%d\nARKA_MEM_USED=%d\n", cpu, total*1024, (total-avail)*1024 }' /proc/meminfo
+awk -v s1="$cores1" -v s2="$cores2" 'BEGIN {
+  n1 = split(s1, first, "\n")
+  n2 = split(s2, second, "\n")
+  n = n1 < n2 ? n1 : n2
+  for (i = 1; i <= n; i++) {
+    if (first[i] == "" || second[i] == "") continue
+    if (split(first[i], a, /[ \t]+/) < 9) continue
+    if (split(second[i], b, /[ \t]+/) < 9) continue
+    name = a[1]
+    sub(/^cpu/, "", name)
+    if (name !~ /^[0-9]+$/) continue
+    t1 = 0; t2 = 0
+    for (j = 2; j <= 9; j++) { t1 += a[j]; t2 += b[j] }
+    dt = t2 - t1
+    dd = (b[5] + b[6]) - (a[5] + a[6])
+    if (dt <= 0) usage = 0
+    else if (dd > dt) usage = 100
+    else usage = (dt - dd) * 100 / dt
+    printf "ARKA_CORE%s=%.2f\n", name, usage
+  }
+}'
 awk '{ printf "ARKA_LOAD=%s,%s,%s\n", $1, $2, $3 }' /proc/loadavg
 awk '{ printf "ARKA_UPTIME=%d\n", $1 }' /proc/uptime
+if disk=$(df -kP / 2>/dev/null); then
+  printf '%s\n' "$disk" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { printf "ARKA_DISK_USED=%d\nARKA_DISK_TOTAL=%d\n", $3 * 1024, $2 * 1024 }'
+fi
+if [ -r /proc/net/dev ]; then
+  awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "ARKA_NET_RX=%d\nARKA_NET_TX=%d\n", rx, tx }' /proc/net/dev
+fi
 ;;
 Darwin)
 cpu=$(top -l 1 -n 0 2>/dev/null | awk '/CPU usage/ { for (i = 1; i < NF; i++) { if ($(i + 1) ~ /^user/ && $i ~ /^[0-9.]+%?$/) vuser = $i; if ($(i + 1) ~ /^sys/ && $i ~ /^[0-9.]+%?$/) vsys = $i } if (vuser != "" && vsys != "") { gsub(/%/, "", vuser); gsub(/%/, "", vsys); total = vuser + vsys; if (total < 0) total = 0; if (total > 100) total = 100; printf "%.2f", total } exit }')
@@ -300,8 +334,11 @@ fn probe_local() -> Result<ServerMetrics, ProbeError> {
 
     let load = System::load_average().ok().map(|load| [load.one, load.five, load.fifteen]);
     let uptime = System::uptime().ok();
+    let per_core: Vec<f32> = system.cpus().iter().map(|cpu| cpu.usage()).collect();
+    let disk = local_disk_usage();
+    let network = local_network_totals();
 
-    ServerMetrics::new(
+    let metrics = ServerMetrics::new(
         system.global_cpu_usage(),
         system.used_memory(),
         system.total_memory(),
@@ -310,7 +347,69 @@ fn probe_local() -> Result<ServerMetrics, ProbeError> {
         0.0,
         Utc::now(),
     )
-    .map_err(|error| ProbeError::new(error.to_string()))
+    .map_err(|error| ProbeError::new(error.to_string()))?
+    .with_per_core_cpu(per_core)
+    .map_err(|error| ProbeError::new(error.to_string()))?;
+
+    let metrics = match disk {
+        Some((used, total)) => metrics
+            .with_disk_usage(used, total)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
+        None => metrics,
+    };
+    Ok(match network {
+        Some((rx, tx)) => metrics.with_network_totals(rx, tx),
+        None => metrics,
+    })
+}
+
+/// Root filesystem usage from `sysinfo`'s disk list.
+///
+/// Prefers the disk mounted at `/` and falls back to the first one, which is
+/// what a container or a non-standard layout exposes. Returns `None` when the
+/// list is unavailable or has no usable total, so the sample simply omits the
+/// disk card instead of failing.
+fn local_disk_usage() -> Option<(u64, u64)> {
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    let disk = disks
+        .iter()
+        .find(|disk| disk.mount_point() == Path::new("/"))
+        .or_else(|| disks.iter().next())?;
+    let total = disk.total_space();
+    if total == 0 {
+        return None;
+    }
+    Some((total.saturating_sub(disk.available_space()), total))
+}
+
+/// Cumulative network counters, summed across non-loopback interfaces.
+///
+/// Loopback traffic (`lo`, `lo0`, `lo1`, …) is excluded so the figure matches
+/// what the user thinks of as network usage. Returns `None` when `sysinfo` has
+/// no interfaces to report.
+fn local_network_totals() -> Option<(u64, u64)> {
+    let networks = Networks::new_with_refreshed_list().ok()?;
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut seen = false;
+    for (name, data) in &networks {
+        let name = name.to_string_lossy();
+        if is_loopback_interface(&name) {
+            continue;
+        }
+        rx = rx.saturating_add(data.total_received());
+        tx = tx.saturating_add(data.total_transmitted());
+        seen = true;
+    }
+    seen.then_some((rx, tx))
+}
+
+/// True for `lo`, `lo0`, `lo1`, … but not for names such as `local0`.
+fn is_loopback_interface(name: &str) -> bool {
+    name == "lo"
+        || name
+            .strip_prefix("lo")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Fallback path: opens, uses and releases its own SSH session.
@@ -386,6 +485,11 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
     let mut load = None;
     let mut uptime = None;
     let mut unsupported = None;
+    let mut per_core: Vec<(usize, f32)> = Vec::new();
+    let mut disk_used = None;
+    let mut disk_total = None;
+    let mut network_rx = None;
+    let mut network_tx = None;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -404,7 +508,23 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
                     load = Some([parts[0], parts[1], parts[2]]);
                 }
             }
+            "ARKA_DISK_USED" => disk_used = value.parse::<u64>().ok(),
+            "ARKA_DISK_TOTAL" => disk_total = value.parse::<u64>().ok(),
+            "ARKA_NET_RX" => network_rx = value.parse::<u64>().ok(),
+            "ARKA_NET_TX" => network_tx = value.parse::<u64>().ok(),
             "ARKA_UNSUPPORTED" => unsupported = Some(value.to_string()),
+            // Per-core keys are `ARKA_CORE<N>`. Each malformed value is dropped
+            // on its own: one broken core must not discard the whole sample.
+            key if key.starts_with("ARKA_CORE") => {
+                let index = key["ARKA_CORE".len()..].parse::<usize>().ok();
+                let usage = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|usage| usage.is_finite() && (0.0..=100.0).contains(usage));
+                if let (Some(index), Some(usage)) = (index, usage) {
+                    per_core.push((index, usage));
+                }
+            }
             _ => {}
         }
     }
@@ -424,8 +544,34 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
     let memory_used =
         memory_used.ok_or_else(|| ProbeError::new("la salida remota no incluye ARKA_MEM_USED"))?;
 
-    ServerMetrics::new(cpu, memory_used, memory_total, load, uptime, latency_ms, Utc::now())
-        .map_err(|error| ProbeError::new(error.to_string()))
+    // Extended probes are optional and degrade one by one: an unsupported or
+    // malformed section just disappears from the sample.
+    per_core.sort_by_key(|(index, _)| *index);
+    let per_core: Vec<f32> = per_core.into_iter().map(|(_, usage)| usage).collect();
+    let disk = match (disk_used, disk_total) {
+        (Some(used), Some(total)) if total > 0 && used <= total => Some((used, total)),
+        _ => None,
+    };
+    let network = match (network_rx, network_tx) {
+        (Some(rx), Some(tx)) => Some((rx, tx)),
+        _ => None,
+    };
+
+    let metrics =
+        ServerMetrics::new(cpu, memory_used, memory_total, load, uptime, latency_ms, Utc::now())
+            .map_err(|error| ProbeError::new(error.to_string()))?
+            .with_per_core_cpu(per_core)
+            .map_err(|error| ProbeError::new(error.to_string()))?;
+    let metrics = match disk {
+        Some((used, total)) => metrics
+            .with_disk_usage(used, total)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
+        None => metrics,
+    };
+    Ok(match network {
+        Some((rx, tx)) => metrics.with_network_totals(rx, tx),
+        None => metrics,
+    })
 }
 
 #[cfg(test)]
@@ -694,11 +840,63 @@ mod tests {
         assert_eq!(metrics.load_average(), Some([0.52, 0.41, 0.38]));
         assert_eq!(metrics.uptime_seconds(), Some(90_061));
         assert!((metrics.latency_ms() - 42.0).abs() < f64::EPSILON);
+        // Extended keys are optional: an older payload simply has none.
+        assert!(metrics.per_core_cpu().is_empty());
+        assert_eq!(metrics.disk_total_bytes(), None);
+        assert_eq!(metrics.network_rx_bytes(), None);
+    }
+
+    #[test]
+    fn parses_linux_extended_payload() {
+        let output = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\nARKA_CORE0=12.50\nARKA_CORE1=80.00\nARKA_CORE2=0.00\nARKA_DISK_USED=107374182400\nARKA_DISK_TOTAL=1073741824000\nARKA_NET_RX=123456\nARKA_NET_TX=654321\n";
+        let metrics = parse_remote_metrics(output, 42.0).expect("payload extendido de Linux");
+
+        assert_eq!(metrics.per_core_cpu(), [12.5, 80.0, 0.0]);
+        assert_eq!(metrics.disk_used_bytes(), Some(107_374_182_400));
+        assert_eq!(metrics.disk_total_bytes(), Some(1_073_741_824_000));
+        assert!((metrics.disk_percent().expect("disco presente") - 10.0).abs() < 0.01);
+        assert_eq!(metrics.network_rx_bytes(), Some(123_456));
+        assert_eq!(metrics.network_tx_bytes(), Some(654_321));
+    }
+
+    #[test]
+    fn core_indices_are_sorted_and_malformed_ones_are_ignored() {
+        // Out of order, with a non-numeric, a NaN and an out-of-range core:
+        // each bad value is dropped individually, the sample still parses.
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_CORE2=42.0\nARKA_CORE0=n/a\nARKA_CORE1=NaN\nARKA_CORE3=120.0\nARKA_CORE4=-1.0\n";
+        let metrics =
+            parse_remote_metrics(output, 1.0).expect("muestra válida pese a núcleos rotos");
+
+        assert_eq!(metrics.per_core_cpu(), [42.0]);
+    }
+
+    #[test]
+    fn disk_used_above_total_is_ignored_without_failing_the_sample() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_DISK_USED=200\nARKA_DISK_TOTAL=100\n";
+        let metrics =
+            parse_remote_metrics(output, 1.0).expect("el disco inválido no rompe la muestra");
+
+        assert_eq!(metrics.disk_used_bytes(), None);
+        assert_eq!(metrics.disk_total_bytes(), None);
+        assert_eq!(metrics.disk_percent(), None);
+    }
+
+    #[test]
+    fn partial_disk_or_network_keys_are_ignored_individually() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_DISK_TOTAL=n/a\nARKA_NET_RX=10\n";
+        let metrics = parse_remote_metrics(output, 1.0).expect("las claves parciales se ignoran");
+
+        assert_eq!(metrics.disk_used_bytes(), None);
+        assert_eq!(metrics.disk_total_bytes(), None);
+        assert_eq!(metrics.network_rx_bytes(), None);
+        assert_eq!(metrics.network_tx_bytes(), None);
     }
 
     #[test]
     fn parses_darwin_payload() {
-        // Same keys as Linux, values produced by the Darwin branch.
+        // Same keys as Linux, values produced by the Darwin branch. Darwin does
+        // not report per-core, disk or network totals today: they must be
+        // absent instead of zero.
         let output = b"ARKA_CPU=13.63\nARKA_MEM_TOTAL=68719476736\nARKA_MEM_USED=11811160064\nARKA_LOAD=1.20,1.45,1.60\nARKA_UPTIME=10000\n";
         let metrics = parse_remote_metrics(output, 7.5).unwrap();
         assert!((metrics.cpu_percent() - 13.63).abs() < 0.01);
@@ -706,6 +904,9 @@ mod tests {
         assert_eq!(metrics.memory_used_bytes(), 11_811_160_064);
         assert_eq!(metrics.load_average(), Some([1.20, 1.45, 1.60]));
         assert_eq!(metrics.uptime_seconds(), Some(10_000));
+        assert!(metrics.per_core_cpu().is_empty());
+        assert_eq!(metrics.disk_total_bytes(), None);
+        assert_eq!(metrics.network_tx_bytes(), None);
     }
 
     #[test]
@@ -753,6 +954,12 @@ mod tests {
         assert!(metrics.memory_total_bytes() > 0);
         assert!(metrics.memory_used_bytes() <= metrics.memory_total_bytes());
         assert_eq!(metrics.latency_ms(), 0.0);
+        // `sysinfo` always lists the cores it knows about; each value is valid.
+        assert!(!metrics.per_core_cpu().is_empty(), "el sondeo local debe listar núcleos");
+        assert!(metrics.per_core_cpu().iter().all(|value| (0.0..=100.0).contains(value)));
+        if let (Some(used), Some(total)) = (metrics.disk_used_bytes(), metrics.disk_total_bytes()) {
+            assert!(used <= total, "disco usado {used} > total {total}");
+        }
     }
 
     /// Exercises the production script with fake `uname`/`top`/`vm_stat`/
@@ -947,9 +1154,13 @@ mod tests {
             assert!(output.status.success(), "el script Linux debe terminar bien");
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(stdout.contains("ARKA_CPU="), "salida: {stdout}");
+            assert!(stdout.contains("ARKA_CORE0="), "salida: {stdout}");
+            assert!(stdout.contains("ARKA_DISK_TOTAL="), "salida: {stdout}");
 
             let metrics = parse_remote_metrics(&output.stdout, 1.0).expect("métricas de /proc");
             assert!(metrics.memory_total_bytes() > 0);
+            assert!(!metrics.per_core_cpu().is_empty(), "Linux debe reportar núcleos");
+            assert!(metrics.disk_total_bytes().is_some_and(|total| total > 0));
         }
     }
 }

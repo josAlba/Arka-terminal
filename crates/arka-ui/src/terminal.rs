@@ -875,6 +875,11 @@ impl SessionTab {
             );
             ui.add_space(6.0);
 
+            if !metrics.per_core_cpu().is_empty() {
+                core_grid(ui, metrics.per_core_cpu());
+                ui.add_space(6.0);
+            }
+
             metric_card(
                 ui,
                 "RAM",
@@ -888,6 +893,25 @@ impl SessionTab {
                     .text(format!("{:.0}%", metrics.memory_percent())),
             );
             ui.add_space(6.0);
+
+            if let (Some(used), Some(total)) =
+                (metrics.disk_used_human(), metrics.disk_total_human())
+            {
+                let percent = metrics.disk_percent().unwrap_or(0.0);
+                metric_card(
+                    ui,
+                    "DISCO /",
+                    &format!("{used} / {total}"),
+                    &format!("{percent:.0}% usado"),
+                    theme::load_color(percent),
+                );
+                ui.add(
+                    egui::ProgressBar::new(percent / 100.0)
+                        .desired_width(ui.available_width())
+                        .text(format!("{percent:.0}%")),
+                );
+                ui.add_space(6.0);
+            }
 
             metric_card(
                 ui,
@@ -914,6 +938,31 @@ impl SessionTab {
                                     );
                                 });
                                 ui.add_space(8.0);
+                            }
+                        });
+                    },
+                );
+                ui.add_space(6.0);
+            }
+
+            if let (Some(rx), Some(tx)) = (metrics.network_rx_human(), metrics.network_tx_human()) {
+                egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+                    ui,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("RED (desde el arranque)")
+                                    .small()
+                                    .color(theme::MUTED),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            for (label, value) in [("RX", rx), ("TX", tx)] {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(label).small().color(theme::MUTED));
+                                    ui.label(RichText::new(value).strong().size(16.0));
+                                });
+                                ui.add_space(16.0);
                             }
                         });
                     },
@@ -1413,6 +1462,58 @@ fn render_linked_text(ui: &mut Ui, text: &str, color: Color32) {
     }
 }
 
+/// Compact per-core grid: a small labeled bar for each logical core.
+fn core_grid(ui: &mut Ui, usage: &[f32]) {
+    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("NÚCLEOS").small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} hilos", usage.len())).small().color(theme::MUTED),
+                );
+            });
+        });
+        let columns = core_grid_columns(ui.available_width());
+        egui::Grid::new(("per_core_cpu", ui.scope_id()))
+            .num_columns(columns)
+            .spacing(Vec2::new(10.0, 5.0))
+            .show(ui, |ui| {
+                for (index, usage) in usage.iter().enumerate() {
+                    core_cell(ui, index, *usage);
+                    if (index + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    });
+}
+
+/// Number of columns for the per-core grid, bounded so a narrow panel still
+/// fits two bars and a wide one does not stretch them.
+#[must_use]
+fn core_grid_columns(available_width: f32) -> usize {
+    ((available_width / 72.0).floor() as usize).clamp(2, 6)
+}
+
+fn core_cell(ui: &mut Ui, index: usize, usage: f32) {
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{index}")).small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{usage:.0}%")).small().strong());
+            });
+        });
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 6.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(3), theme::TERM_BG);
+        let ratio = (usage / 100.0).clamp(0.0, 1.0);
+        if ratio > 0.0 {
+            let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * ratio, rect.height()));
+            painter.rect_filled(bar, CornerRadius::same(3), theme::load_color(usage));
+        }
+    });
+}
+
 fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32) {
     egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1624,6 +1725,13 @@ mod tests {
         assert_eq!(format_latency(1_250.0), "1.25 s");
         assert_eq!(latency_quality(30.0), "excelente");
         assert_eq!(latency_quality(300.0), "alta");
+    }
+
+    #[test]
+    fn core_grid_columns_stay_within_bounds() {
+        assert_eq!(core_grid_columns(40.0), 2);
+        assert_eq!(core_grid_columns(288.0), 4);
+        assert_eq!(core_grid_columns(10_000.0), 6);
     }
 
     #[test]

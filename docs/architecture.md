@@ -195,6 +195,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   handshake que la pestaña); la latencia es el tiempo total del sondeo.
 - El script detecta el SO: Linux (`/proc`) y macOS (`top`, `vm_stat`, `sysctl`).
   FreeBSD/OpenBSD reciben un error explícito «no soportado», nunca cifras falsas.
+- Linux añade CPU por núcleo, uso del disco raíz y contadores acumulados de red;
+  macOS los omite (ausencia explícita, sin inventar).
 - Fallback: si el gestor no puede servir el host, se abre una conexión corta
   con timeout de 15 s; el panel muestra el error combinado si ambas fallan.
 - Límite: un transporte recién caído hace que el siguiente sondeo use el
