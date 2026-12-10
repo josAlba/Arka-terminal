@@ -3,8 +3,9 @@ use std::sync::Arc;
 use crate::{
     commands::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
-        ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
-        DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
+        ConnectHostHandler, CreateHost, CreateHostHandler, CreateProfile, CreateProfileHandler,
+        CreateSnippet, CreateSnippetHandler, DeleteHost, DeleteHostHandler, DeleteProfile,
+        DeleteProfileHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
         DuplicateHostHandler, ExportVault, ExportVaultHandler, ForwardList, ForwardListHandler,
         ForwardStart, ForwardStartHandler, ForwardStop, ForwardStopHandler, GitBranches,
         GitBranchesHandler, GitCheckout, GitCheckoutHandler, GitCommit, GitCommitHandler, GitDiff,
@@ -15,12 +16,12 @@ use crate::{
         ImportSshConfigHandler, ImportVault, ImportVaultHandler, InspectRemoteWorkspace,
         InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
         OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect, QuickConnectHandler,
-        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
-        SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler, SftpList, SftpListHandler,
-        SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler, SftpRename, SftpRenameHandler,
-        SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler, UpdateProfileAvatar,
-        UpdateProfileAvatarHandler, UpdateSnippet, UpdateSnippetHandler, WriteToSession,
-        WriteToSessionHandler,
+        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetActiveProfile,
+        SetActiveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, SftpDelete,
+        SftpDeleteHandler, SftpList, SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead,
+        SftpReadHandler, SftpRename, SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost,
+        UpdateHostHandler, UpdateProfileAvatar, UpdateProfileAvatarHandler, UpdateSnippet,
+        UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -33,7 +34,8 @@ use crate::{
     queries::{
         GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
         GetProfileHandler, GetSession, GetSessionHandler, ListHosts, ListHostsHandler,
-        ListSessions, ListSessionsHandler, ListSnippets, ListSnippetsHandler,
+        ListProfiles, ListProfilesHandler, ListSessions, ListSessionsHandler, ListSnippets,
+        ListSnippetsHandler,
     },
 };
 
@@ -113,6 +115,17 @@ impl Application {
             Arc::clone(&deps.profiles),
             Arc::clone(&deps.clock),
         ));
+        commands.register::<CreateProfile, _>(CreateProfileHandler::new(
+            Arc::clone(&deps.profiles),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<SetActiveProfile, _>(SetActiveProfileHandler::new(Arc::clone(
+            &deps.profiles,
+        )));
+        commands.register::<DeleteProfile, _>(DeleteProfileHandler::new(Arc::clone(
+            &deps.profiles,
+        )));
         commands.register::<ConnectHost, _>(ConnectHostHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.secrets),
@@ -241,6 +254,7 @@ impl Application {
             Arc::clone(&deps.secrets),
         ));
         queries.register::<GetProfile, _>(GetProfileHandler::new(Arc::clone(&deps.profiles)));
+        queries.register::<ListProfiles, _>(ListProfilesHandler::new(Arc::clone(&deps.profiles)));
         queries.register::<ListSessions, _>(ListSessionsHandler::new(Arc::clone(&deps.sessions)));
         queries.register::<GetSession, _>(GetSessionHandler::new(Arc::clone(&deps.sessions)));
         queries.register::<GetKnownHostKeys, _>(GetKnownHostKeysHandler::new(

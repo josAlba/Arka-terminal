@@ -9,22 +9,22 @@ use std::{
 };
 
 use arka_application::{
-    ActiveForward, Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet,
-    DeleteHost, DeleteSnippet, Dependencies, DuplicateHost, ExportVault, FileTransfer,
-    FileTransferError, ForwardError, ForwardHandle, ForwardId, ForwardList, ForwardRule,
-    ForwardStart, ForwardStop, GetHost, GetKnownHostKeys, GetProfile, GetSession, GitBranch,
-    GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError,
-    GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules, GitUnstage, GitWorktree,
-    GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostRepository, IdGenerator, ImportReport,
-    ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView,
-    KnownHostsError, KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe, MetricsTarget,
-    OpenLocalTerminal, PortForwarder, ProbeError, ProfileRepository, QuickConnect, RemoteAuth,
-    RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
-    SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir, SftpRead, SftpRename,
-    SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend,
-    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateProfileAvatar, UpdateSnippet,
-    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
-    WorkspaceInspector,
+    ActiveForward, Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateProfile,
+    CreateSnippet, DeleteHost, DeleteProfile, DeleteSnippet, Dependencies, DuplicateHost,
+    ExportVault, FileTransfer, FileTransferError, ForwardError, ForwardHandle, ForwardId,
+    ForwardList, ForwardRule, ForwardStart, ForwardStop, GetHost, GetKnownHostKeys, GetProfile,
+    GetSession, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange,
+    GitOperations, GitOpsError, GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules,
+    GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostRepository,
+    IdGenerator, ImportReport, ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace,
+    KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts, ListProfiles, ListSnippets,
+    MetricsProbe, MetricsTarget, OpenLocalTerminal, PortForwarder, ProbeError, ProfileRepository,
+    QuickConnect, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
+    SecretError, SecretStore, SessionRepository, SetActiveProfile, SetFavoriteHost, SftpDelete,
+    SftpList, SftpMkdir, SftpRead, SftpRename, SftpWrite, SnippetRepository, SshConfigError,
+    SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost,
+    UpdateProfileAvatar, UpdateSnippet, VaultDocument, VaultError, VaultHost, VaultProfile,
+    VaultSnippet, VaultStore, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -60,16 +60,47 @@ impl HostRepository for MemoryHosts {
     }
 }
 
-struct MemoryProfiles(Mutex<Option<Profile>>);
+/// Several profiles with an in-memory active selection (ARK-405).
+#[derive(Default)]
+struct MemoryProfiles {
+    profiles: Mutex<Vec<Profile>>,
+    active: Mutex<Option<ProfileId>>,
+}
 
 impl ProfileRepository for MemoryProfiles {
     fn save(&self, profile: &Profile) -> Result<(), RepositoryError> {
-        *self.0.lock().unwrap() = Some(profile.clone());
+        let mut profiles = self.profiles.lock().unwrap();
+        match profiles.iter_mut().find(|saved| saved.id() == profile.id()) {
+            Some(saved) => *saved = profile.clone(),
+            None => profiles.push(profile.clone()),
+        }
         Ok(())
     }
 
     fn find(&self) -> Result<Option<Profile>, RepositoryError> {
-        Ok(self.0.lock().unwrap().clone())
+        let active = *self.active.lock().unwrap();
+        let profiles = self.profiles.lock().unwrap();
+        Ok(active
+            .and_then(|id| profiles.iter().find(|profile| profile.id() == id).cloned())
+            .or_else(|| profiles.first().cloned()))
+    }
+
+    fn list(&self) -> Result<Vec<Profile>, RepositoryError> {
+        Ok(self.profiles.lock().unwrap().clone())
+    }
+
+    fn delete(&self, id: ProfileId) -> Result<(), RepositoryError> {
+        self.profiles.lock().unwrap().retain(|profile| profile.id() != id);
+        let mut active = self.active.lock().unwrap();
+        if *active == Some(id) {
+            *active = None;
+        }
+        Ok(())
+    }
+
+    fn set_active(&self, id: Option<ProfileId>) -> Result<(), RepositoryError> {
+        *self.active.lock().unwrap() = id;
+        Ok(())
     }
 }
 
@@ -649,7 +680,7 @@ fn fixture() -> Fixture {
 
 fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
     let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::new())));
-    let profiles = Arc::new(MemoryProfiles(Mutex::new(None)));
+    let profiles = Arc::new(MemoryProfiles::default());
     let sessions = Arc::new(MemorySessions(Mutex::new(HashMap::new())));
     let secrets = Arc::new(MemorySecrets(Mutex::new(HashMap::new())));
     let snippets = Arc::new(MemorySnippets(Mutex::new(HashMap::new())));
@@ -1179,6 +1210,85 @@ fn update_profile_avatar_rejects_invalid_paths_and_missing_profile() {
         .unwrap_err();
     assert!(matches!(error, arka_application::ApplicationError::Profile(_)));
     assert!(fixture.app.query(GetProfile).unwrap().unwrap().avatar_local.is_none());
+}
+
+#[test]
+fn create_profile_adds_a_second_profile_and_selects_it() {
+    let fixture = fixture();
+    let first = fixture
+        .app
+        .dispatch(SaveProfile {
+            name: "Personal".into(),
+            email: Some("jose@example.com".into()),
+            accent_hex: Some("#2dd4bf".into()),
+        })
+        .unwrap();
+
+    let second = fixture
+        .app
+        .dispatch(CreateProfile {
+            name: "Trabajo".into(),
+            email: None,
+            accent_hex: Some("#f97316".into()),
+        })
+        .unwrap();
+    assert_ne!(first, second);
+
+    let listed = fixture.app.query(ListProfiles).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|profile| profile.id == first.to_string()));
+    assert!(listed.iter().any(|profile| profile.id == second.to_string()));
+
+    let active = fixture.app.query(GetProfile).unwrap().unwrap();
+    assert_eq!(active.id, second.to_string());
+    assert_eq!(active.name, "Trabajo");
+}
+
+#[test]
+fn set_active_profile_switches_the_visible_profile() {
+    let fixture = fixture();
+    let first = fixture
+        .app
+        .dispatch(SaveProfile { name: "Personal".into(), email: None, accent_hex: None })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(CreateProfile { name: "Trabajo".into(), email: None, accent_hex: None })
+        .unwrap();
+
+    fixture.app.dispatch(SetActiveProfile { id: first }).unwrap();
+    assert_eq!(fixture.app.query(GetProfile).unwrap().unwrap().id, first.to_string());
+
+    let error = fixture
+        .app
+        .dispatch(SetActiveProfile { id: ProfileId::new() })
+        .unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::InvalidInput(_)));
+}
+
+#[test]
+fn delete_profile_removes_it_and_refuses_the_last_one() {
+    let fixture = fixture();
+    let first = fixture
+        .app
+        .dispatch(SaveProfile { name: "Personal".into(), email: None, accent_hex: None })
+        .unwrap();
+    let second = fixture
+        .app
+        .dispatch(CreateProfile { name: "Trabajo".into(), email: None, accent_hex: None })
+        .unwrap();
+
+    // Deleting the active profile falls back to the one that remains.
+    fixture.app.dispatch(DeleteProfile { id: second }).unwrap();
+    assert_eq!(fixture.app.query(ListProfiles).unwrap().len(), 1);
+    assert_eq!(fixture.app.query(GetProfile).unwrap().unwrap().id, first.to_string());
+
+    let error = fixture.app.dispatch(DeleteProfile { id: first }).unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::InvalidInput(_)));
+    assert_eq!(fixture.app.query(ListProfiles).unwrap().len(), 1);
+
+    let error = fixture.app.dispatch(DeleteProfile { id: ProfileId::new() }).unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::InvalidInput(_)));
 }
 
 #[test]

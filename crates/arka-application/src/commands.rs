@@ -491,6 +491,128 @@ impl CommandHandler<UpdateProfileAvatar> for UpdateProfileAvatarHandler {
     }
 }
 
+/// Creates an additional profile and makes it active (ARK-405).
+#[derive(Debug, Clone)]
+pub struct CreateProfile {
+    pub name: String,
+    pub email: Option<String>,
+    pub accent_hex: Option<String>,
+}
+
+impl Command for CreateProfile {
+    type Output = arka_domain::ProfileId;
+}
+
+pub struct CreateProfileHandler {
+    profiles: Arc<dyn ProfileRepository>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl CreateProfileHandler {
+    pub fn new(
+        profiles: Arc<dyn ProfileRepository>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { profiles, clock, ids }
+    }
+}
+
+impl CommandHandler<CreateProfile> for CreateProfileHandler {
+    fn handle(&self, command: CreateProfile) -> Result<arka_domain::ProfileId, ApplicationError> {
+        let profile = arka_domain::Profile::new(
+            self.ids.profile_id(),
+            command.name,
+            command.email,
+            command.accent_hex,
+            self.clock.now(),
+        )?;
+        self.profiles.save(&profile)?;
+        self.profiles.set_active(Some(profile.id()))?;
+        Ok(profile.id())
+    }
+}
+
+/// Selects which saved profile is the active one (ARK-405).
+#[derive(Debug, Clone, Copy)]
+pub struct SetActiveProfile {
+    pub id: arka_domain::ProfileId,
+}
+
+impl Command for SetActiveProfile {
+    type Output = ();
+}
+
+pub struct SetActiveProfileHandler {
+    profiles: Arc<dyn ProfileRepository>,
+}
+
+impl SetActiveProfileHandler {
+    pub fn new(profiles: Arc<dyn ProfileRepository>) -> Self {
+        Self { profiles }
+    }
+}
+
+impl CommandHandler<SetActiveProfile> for SetActiveProfileHandler {
+    fn handle(&self, command: SetActiveProfile) -> Result<(), ApplicationError> {
+        let exists = self.profiles.list()?.iter().any(|profile| profile.id() == command.id);
+        if !exists {
+            return Err(ApplicationError::InvalidInput(format!(
+                "no existe el perfil {}",
+                command.id
+            )));
+        }
+        self.profiles.set_active(Some(command.id))?;
+        Ok(())
+    }
+}
+
+/// Deletes one profile, refusing to remove the only one left (ARK-405).
+#[derive(Debug, Clone, Copy)]
+pub struct DeleteProfile {
+    pub id: arka_domain::ProfileId,
+}
+
+impl Command for DeleteProfile {
+    type Output = ();
+}
+
+pub struct DeleteProfileHandler {
+    profiles: Arc<dyn ProfileRepository>,
+}
+
+impl DeleteProfileHandler {
+    pub fn new(profiles: Arc<dyn ProfileRepository>) -> Self {
+        Self { profiles }
+    }
+}
+
+impl CommandHandler<DeleteProfile> for DeleteProfileHandler {
+    fn handle(&self, command: DeleteProfile) -> Result<(), ApplicationError> {
+        let saved = self.profiles.list()?;
+        if !saved.iter().any(|profile| profile.id() == command.id) {
+            return Err(ApplicationError::InvalidInput(format!(
+                "no existe el perfil {}",
+                command.id
+            )));
+        }
+        if saved.len() <= 1 {
+            return Err(ApplicationError::InvalidInput(
+                "no se puede eliminar el único perfil".to_owned(),
+            ));
+        }
+        let active = self.profiles.find()?.map(|profile| profile.id());
+        self.profiles.delete(command.id)?;
+        if active == Some(command.id) {
+            if let Some(first) = self.profiles.list()?.first() {
+                self.profiles.set_active(Some(first.id()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Terminal sessions
 // ---------------------------------------------------------------------------

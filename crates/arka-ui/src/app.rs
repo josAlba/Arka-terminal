@@ -10,14 +10,15 @@ use std::{
 };
 
 use arka_application::{
-    ActiveForward, Application, CollectMetrics, ConnectHost, DeleteHost, DeleteSnippet,
-    DuplicateHost, ExportVault, ForwardHandle, ForwardList, ForwardRule, ForwardStart, ForwardStop,
-    GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
-    GitFileChange, GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules,
-    GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostView,
-    ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace, ListHosts,
-    ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile, SetFavoriteHost, SnippetView,
-    UpdateHost, UpdateProfileAvatar, WriteToSession,
+    ActiveForward, Application, CollectMetrics, ConnectHost, CreateProfile, DeleteHost,
+    DeleteProfile, DeleteSnippet, DuplicateHost, ExportVault, ForwardHandle, ForwardList,
+    ForwardRule, ForwardStart, ForwardStop, GetKnownHostKeys, GetProfile, GitBranch, GitBranches,
+    GitCheckout, GitCommit, GitDiff, GitFileChange, GitStage, GitStatus, GitSubmodule,
+    GitSubmoduleUpdate, GitSubmodules, GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove,
+    GitWorktrees, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace,
+    ListHosts, ListProfiles, ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile,
+    SetActiveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
+    WriteToSession,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{
@@ -58,6 +59,11 @@ pub struct ArkaApp {
     auth_prompt_handle: AuthPromptHandle,
     pending_auth: Option<AuthPromptState>,
     profile: Option<ProfileView>,
+    /// Every saved profile and the active one (ARK-405).
+    profiles: Vec<ProfileView>,
+    active_profile: Option<ProfileId>,
+    pending_profile_delete: Option<ProfileView>,
+    profile_create_pending: bool,
     onboarding: Option<ProfileDraft>,
     profile_editor: Option<ProfileDraft>,
     /// Validation announcement shown inside the profile modal (ARK-411).
@@ -1368,6 +1374,7 @@ fn forward_error_text(error: &str) -> String {
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
+        let active_from_settings = settings.active_profile.clone();
         let theme = settings.to_theme();
         theme::apply(&cc.egui_ctx, &theme);
         let startup_warnings = runtime.warnings;
@@ -1376,6 +1383,19 @@ impl ArkaApp {
         let auth_prompt_handle = runtime.auth_prompt_handle;
         let metrics_interval_seconds = runtime.config.metrics_interval_seconds;
         let application = runtime.application;
+        let profiles = application.query(ListProfiles).unwrap_or_default();
+        let requested = active_from_settings
+            .as_deref()
+            .and_then(|id| id.parse::<ProfileId>().ok());
+        let mut active_profile = requested.filter(|id| {
+            profiles.iter().any(|profile| profile.id == id.to_string())
+        });
+        if active_profile.is_none() {
+            active_profile = profiles.first().and_then(|profile| profile.id.parse().ok());
+        }
+        if let Some(id) = active_profile {
+            let _ = application.dispatch(SetActiveProfile { id });
+        }
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
         let snippets = application.query(ListSnippets).unwrap_or_default();
@@ -1391,6 +1411,10 @@ impl ArkaApp {
             auth_prompt_handle,
             pending_auth: None,
             profile,
+            profiles,
+            active_profile,
+            pending_profile_delete: None,
+            profile_create_pending: false,
             onboarding,
             profile_editor: None,
             profile_avatar_error: None,
@@ -1448,6 +1472,38 @@ impl ArkaApp {
 
     /// Opens the profile editor with the saved values and requests focus on the
     /// name field (ARK-411).
+    fn reload_profiles(&mut self) {
+        self.profiles = self.application.query(ListProfiles).unwrap_or_default();
+        if self
+            .active_profile
+            .is_none_or(|id| !self.profiles.iter().any(|profile| profile.id == id.to_string()))
+        {
+            self.active_profile = self.profiles.first().and_then(|profile| profile.id.parse().ok());
+        }
+        self.profile = self.application.query(GetProfile).ok().flatten();
+    }
+
+    fn activate_profile(&mut self, id: ProfileId) {
+        match self.application.dispatch(SetActiveProfile { id }) {
+            Ok(()) => {
+                self.active_profile = Some(id);
+                self.reload_profiles();
+                let _ = theme::UiSettings::from_theme(self.theme)
+                    .with_active_profile(Some(id.to_string()))
+                    .save(&self.data_dir);
+                self.info("Perfil activo cambiado.");
+            }
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    fn open_new_profile_editor(&mut self) {
+        self.profile_create_pending = true;
+        self.profile_editor = Some(ProfileDraft::onboarding());
+        self.profile_avatar_error = None;
+        self.profile_focus_pending = true;
+    }
+
     fn open_profile_editor(&mut self) {
         if let Some(profile) = self.profile.clone() {
             self.profile_editor = Some(ProfileDraft::from_view(&profile));
@@ -2642,8 +2698,12 @@ impl ArkaApp {
             return;
         };
         match self.application.dispatch(draft.command()) {
-            Ok(_) => {
-                self.reload_profile();
+            Ok(id) => {
+                self.active_profile = Some(id);
+                self.reload_profiles();
+                let _ = theme::UiSettings::from_theme(self.theme)
+                    .with_active_profile(Some(id.to_string()))
+                    .save(&self.data_dir);
                 self.onboarding = None;
                 self.reload_hosts();
                 self.open_local();
@@ -2718,10 +2778,54 @@ impl ArkaApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let profile = self.profile.clone();
                 if let Some(profile) = profile {
-                    if ui.small_button("Editar perfil").clicked() {
+                    let profiles = self.profiles.clone();
+                    let active = self.active_profile;
+                    let can_delete = profiles.len() > 1;
+                    let mut switch = None;
+                    let mut create = false;
+                    let mut edit = false;
+                    let mut delete = false;
+                    ui.menu_button(
+                        format!("{} ▾", profile.name),
+                        |ui| {
+                            for candidate in &profiles {
+                                let selected =
+                                    active.is_some_and(|id| id.to_string() == candidate.id);
+                                if ui.selectable_label(selected, &candidate.name).clicked() {
+                                    switch = candidate.id.parse::<ProfileId>().ok();
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Nuevo perfil").clicked() {
+                                create = true;
+                                ui.close();
+                            }
+                            if ui.button("Editar perfil").clicked() {
+                                edit = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(can_delete, egui::Button::new("Eliminar perfil"))
+                                .clicked()
+                            {
+                                delete = true;
+                                ui.close();
+                            }
+                        },
+                    );
+                    if let Some(id) = switch {
+                        self.activate_profile(id);
+                    }
+                    if create {
+                        self.open_new_profile_editor();
+                    }
+                    if edit {
                         self.open_profile_editor();
                     }
-                    ui.label(RichText::new(&profile.name).strong());
+                    if delete {
+                        self.pending_profile_delete = self.profile.clone();
+                    }
                     theme::avatar(
                         ui,
                         profile.avatar_url.as_deref(),
@@ -3736,10 +3840,59 @@ impl ArkaApp {
         self.render_sftp(ctx);
         self.render_forwards(ctx);
         self.render_profile_import_confirm(ctx);
+        self.render_profile_delete_confirm(ctx);
         self.render_broadcast(ctx);
         self.render_palette(ctx);
         self.render_exec_only(ctx);
         self.render_dashboard(ctx);
+    }
+
+    fn render_profile_delete_confirm(&mut self, ctx: &egui::Context) {
+        let Some(profile) = self.pending_profile_delete.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Eliminar perfil")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("¿Eliminar el perfil «{}»?", profile.name));
+                ui.label(
+                    RichText::new("Los hosts, snippets y contraseñas no se borran.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Eliminar").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            if let Ok(id) = profile.id.parse::<ProfileId>() {
+                match self.application.dispatch(DeleteProfile { id }) {
+                    Ok(()) => {
+                        self.reload_profiles();
+                        if let Some(active) = self.active_profile {
+                            let _ = theme::UiSettings::from_theme(self.theme)
+                                .with_active_profile(Some(active.to_string()))
+                                .save(&self.data_dir);
+                        }
+                        self.info("Perfil eliminado.");
+                    }
+                    Err(error) => self.error(error.to_string()),
+                }
+            }
+        }
+        if close || confirm {
+            self.pending_profile_delete = None;
+        }
     }
 
     /// Confirms replacing the current profile with an imported document
@@ -5317,7 +5470,9 @@ impl ArkaApp {
             self.theme.set_kind(kind);
             self.theme.set_font_size(size);
             theme::apply(ctx, &self.theme);
-            match theme::UiSettings::from_theme(self.theme).save(&self.data_dir) {
+            match theme::UiSettings::from_theme(self.theme)
+                .with_active_profile(self.active_profile.map(|id| id.to_string()))
+                .save(&self.data_dir) {
                 Ok(()) => self.info("Apariencia actualizada."),
                 Err(error) => self.error(format!("No se pudo guardar la apariencia: {error}")),
             }
@@ -5354,10 +5509,32 @@ impl ArkaApp {
             return;
         }
 
-        if let Err(error) = self.application.dispatch(draft.command()) {
-            draft.error = Some(error.to_string());
-            self.profile_editor = Some(draft);
-            return;
+        let result: Result<ProfileId, arka_application::ApplicationError> =
+            if self.profile_create_pending {
+                self.application.dispatch(CreateProfile {
+                    name: draft.name.clone(),
+                    email: Some(draft.email.clone()).filter(|email| !email.trim().is_empty()),
+                    accent_hex: Some(draft.accent.clone()),
+                })
+            } else {
+                self.application.dispatch(draft.command())
+            };
+        match result {
+            Ok(id) => {
+                if self.profile_create_pending {
+                    self.profile_create_pending = false;
+                    self.active_profile = Some(id);
+                    self.reload_profiles();
+                    let _ = theme::UiSettings::from_theme(self.theme)
+                        .with_active_profile(Some(id.to_string()))
+                        .save(&self.data_dir);
+                }
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.profile_editor = Some(draft);
+                return;
+            }
         }
 
         let local = draft.avatar_local.trim().to_owned();

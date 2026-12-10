@@ -132,6 +132,9 @@ const CURRENT_SCHEMA_VERSION: u32 = 8;
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     recovered_from: Option<PathBuf>,
+    /// Active profile id (ARK-405). It is an in-memory selection: the UI
+    /// persists the chosen id in `ui-settings.conf` and re-applies it on start.
+    active_profile: Mutex<Option<ProfileId>>,
 }
 
 impl SqliteStore {
@@ -166,7 +169,11 @@ impl SqliteStore {
 
     pub fn in_memory() -> Result<Self, RepositoryError> {
         let conn = Connection::open_in_memory().map_err(db_error)?;
-        let store = Self { conn: Mutex::new(conn), recovered_from: None };
+        let store = Self {
+            conn: Mutex::new(conn),
+            recovered_from: None,
+            active_profile: Mutex::new(None),
+        };
         store.init(false).map_err(OpenFailure::into_error)?;
         Ok(store)
     }
@@ -205,7 +212,8 @@ impl SqliteStore {
             validate_key(&conn)?;
         }
         let encrypted = passphrase.is_some();
-        let store = Self { conn: Mutex::new(conn), recovered_from };
+        let store =
+            Self { conn: Mutex::new(conn), recovered_from, active_profile: Mutex::new(None) };
         // The database may contain host metadata and secrets references, so it
         // is only readable by the owner.
         restrict_permissions(path, 0o600).map_err(OpenFailure::other)?;
@@ -740,13 +748,20 @@ impl ProfileRepository for SqliteStore {
             AvatarSource::Initials => ("initials", None),
             AvatarSource::LocalFile { path } => ("local_file", Some(path.clone())),
         };
-        let mut conn = self.connection()?;
-        let transaction = conn.transaction().map_err(db_error)?;
-        transaction.execute("DELETE FROM profile", []).map_err(db_error)?;
-        transaction
+        self.connection()?
             .execute(
                 "INSERT INTO profile (id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    email = excluded.email,
+                    accent = excluded.accent,
+                    avatar_kind = excluded.avatar_kind,
+                    avatar_value = excluded.avatar_value,
+                    avatar_local = excluded.avatar_local,
+                    avatar_cache = excluded.avatar_cache,
+                    use_gravatar = excluded.use_gravatar,
+                    updated_at = excluded.updated_at",
                 params![
                     profile.id().to_string(),
                     profile.name(),
@@ -762,22 +777,76 @@ impl ProfileRepository for SqliteStore {
                 ],
             )
             .map_err(db_error)?;
-        transaction.commit().map_err(db_error)?;
         Ok(())
     }
 
     fn find(&self) -> Result<Option<Profile>, RepositoryError> {
-        let raw = self
-            .connection()?
-            .query_row(
-                "SELECT id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at
-                 FROM profile LIMIT 1",
-                [],
-                RawProfile::from_row,
-            )
-            .optional()
-            .map_err(db_error)?;
+        const COLUMNS: &str = "id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at";
+        let active = self.active_profile.lock().ok().and_then(|id| *id);
+        let selected = match active {
+            Some(id) => self
+                .connection()?
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM profile WHERE id = ?1"),
+                    params![id.to_string()],
+                    RawProfile::from_row,
+                )
+                .optional()
+                .map_err(db_error)?,
+            None => None,
+        };
+        let raw = match selected {
+            Some(raw) => Some(raw),
+            None => self
+                .connection()?
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM profile ORDER BY created_at ASC, name COLLATE NOCASE ASC LIMIT 1"
+                    ),
+                    [],
+                    RawProfile::from_row,
+                )
+                .optional()
+                .map_err(db_error)?,
+        };
         raw.map(RawProfile::into_profile).transpose()
+    }
+
+    fn list(&self) -> Result<Vec<Profile>, RepositoryError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at
+                 FROM profile ORDER BY created_at ASC, name COLLATE NOCASE ASC",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], RawProfile::from_row)
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        rows.into_iter().map(RawProfile::into_profile).collect()
+    }
+
+    fn delete(&self, id: ProfileId) -> Result<(), RepositoryError> {
+        self.connection()?
+            .execute("DELETE FROM profile WHERE id = ?1", params![id.to_string()])
+            .map_err(db_error)?;
+        if self.active_profile.lock().ok().and_then(|active| *active) == Some(id) {
+            *self
+                .active_profile
+                .lock()
+                .map_err(|_| RepositoryError::new("selección de perfil bloqueada"))? = None;
+        }
+        Ok(())
+    }
+
+    fn set_active(&self, id: Option<ProfileId>) -> Result<(), RepositoryError> {
+        *self
+            .active_profile
+            .lock()
+            .map_err(|_| RepositoryError::new("selección de perfil bloqueada"))? = id;
+        Ok(())
     }
 }
 
@@ -1306,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_roundtrips_and_replaces_previous_row() {
+    fn profile_upserts_by_id_and_lists_every_profile() {
         let store = store();
         let profile = Profile::new(
             ProfileId::new(),
@@ -1324,11 +1393,48 @@ mod tests {
         assert!(matches!(loaded.avatar(), AvatarSource::Gravatar { .. }));
         assert_eq!(loaded.accent().to_hex(), "#2dd4bf");
 
+        // Saving the same id updates the row instead of duplicating it.
+        let mut renamed = profile.clone();
+        renamed.update("José A.", None, None, Utc::now()).unwrap();
+        ProfileRepository::save(&store, &renamed).unwrap();
+        let listed = ProfileRepository::list(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name(), "José A.");
+
         let second =
-            Profile::new(ProfileId::new(), "Otra", None, Some("#f97316".into()), Utc::now())
+            Profile::new(ProfileId::new(), "Trabajo", None, Some("#f97316".into()), Utc::now())
                 .unwrap();
         ProfileRepository::save(&store, &second).unwrap();
+        let listed = ProfileRepository::list(&store).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|saved| saved.id() == second.id()));
+    }
+
+    #[test]
+    fn active_profile_is_returned_and_deletion_falls_back_to_the_first() {
+        let store = store();
+        let first =
+            Profile::new(ProfileId::new(), "Personal", None, None, Utc::now()).unwrap();
+        let second =
+            Profile::new(ProfileId::new(), "Trabajo", None, None, Utc::now()).unwrap();
+        ProfileRepository::save(&store, &first).unwrap();
+        ProfileRepository::save(&store, &second).unwrap();
+
+        ProfileRepository::set_active(&store, Some(second.id())).unwrap();
         assert_eq!(ProfileRepository::find(&store).unwrap().unwrap().id(), second.id());
+
+        // A dangling selection falls back to the first saved profile.
+        ProfileRepository::set_active(&store, Some(ProfileId::new())).unwrap();
+        assert!(ProfileRepository::find(&store).unwrap().is_some());
+
+        ProfileRepository::set_active(&store, Some(first.id())).unwrap();
+        ProfileRepository::delete(&store, first.id()).unwrap();
+        assert_eq!(ProfileRepository::list(&store).unwrap().len(), 1);
+        assert_eq!(
+            ProfileRepository::find(&store).unwrap().unwrap().id(),
+            second.id(),
+            "al borrar el perfil activo se elige el primero que queda"
+        );
     }
 
     #[test]

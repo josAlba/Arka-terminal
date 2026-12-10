@@ -99,6 +99,31 @@ impl QueryHandler<GetProfile> for GetProfileHandler {
     }
 }
 
+/// Lists every saved profile (ARK-405). The active one is not marked here: the
+/// UI compares ids against the selection it persisted in `ui-settings.conf`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListProfiles;
+
+impl Query for ListProfiles {
+    type Output = Vec<ProfileView>;
+}
+
+pub struct ListProfilesHandler {
+    profiles: Arc<dyn ProfileRepository>,
+}
+
+impl ListProfilesHandler {
+    pub fn new(profiles: Arc<dyn ProfileRepository>) -> Self {
+        Self { profiles }
+    }
+}
+
+impl QueryHandler<ListProfiles> for ListProfilesHandler {
+    fn handle(&self, _query: ListProfiles) -> Result<Vec<ProfileView>, ApplicationError> {
+        Ok(self.profiles.list()?.iter().map(ProfileView::from_profile).collect())
+    }
+}
+
 /// Lists every known session (live or persisted).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListSessions;

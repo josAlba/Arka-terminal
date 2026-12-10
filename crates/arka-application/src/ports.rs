@@ -216,10 +216,18 @@ pub trait HostRepository: Send + Sync {
     fn delete(&self, id: HostId) -> Result<(), RepositoryError>;
 }
 
-/// Persistence port for the single local profile.
+/// Persistence port for the local profiles (ARK-405).
+///
+/// `save` upserts one profile by its id, so several profiles can coexist.
+/// `find` returns the profile currently selected as active (falling back to the
+/// first one) while `list` returns every saved profile.
 pub trait ProfileRepository: Send + Sync {
     fn save(&self, profile: &Profile) -> Result<(), RepositoryError>;
     fn find(&self) -> Result<Option<Profile>, RepositoryError>;
+    fn list(&self) -> Result<Vec<Profile>, RepositoryError>;
+    fn delete(&self, id: ProfileId) -> Result<(), RepositoryError>;
+    /// Marks which profile `find` should return. `None` clears the selection.
+    fn set_active(&self, id: Option<ProfileId>) -> Result<(), RepositoryError>;
 }
 
 /// Persistence port for live terminal sessions.

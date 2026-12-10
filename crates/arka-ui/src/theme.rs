@@ -194,27 +194,39 @@ pub const AMBER: Color32 = DARK.amber;
 pub const RED: Color32 = DARK.red;
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
 
-/// Appearance chosen by the user: theme family plus font size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Appearance chosen by the user: theme family plus font size, and the active
+/// profile id (ARK-405) persisted so the same profile is selected on restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSettings {
     pub theme: ThemeKind,
     pub font_size: u16,
+    pub active_profile: Option<String>,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { theme: ThemeKind::Oscuro, font_size: DEFAULT_FONT_SIZE }
+        Self { theme: ThemeKind::Oscuro, font_size: DEFAULT_FONT_SIZE, active_profile: None }
     }
 }
 
 impl UiSettings {
     #[must_use]
-    pub fn from_theme(theme: Theme) -> Self {
-        Self { theme: theme.kind, font_size: clamp_font_size(theme.font_size) }
+    pub fn with_active_profile(mut self, id: Option<String>) -> Self {
+        self.active_profile = id;
+        self
     }
 
     #[must_use]
-    pub fn to_theme(self) -> Theme {
+    pub fn from_theme(theme: Theme) -> Self {
+        Self {
+            theme: theme.kind,
+            font_size: clamp_font_size(theme.font_size),
+            active_profile: None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_theme(&self) -> Theme {
         Theme::of(self.theme).with_font_size(self.font_size)
     }
 
@@ -238,6 +250,12 @@ impl UiSettings {
                         settings.font_size = clamp_font_size(size);
                     }
                 }
+                "active_profile" | "active-profile" | "perfil_activo" => {
+                    let id = value.trim();
+                    if !id.is_empty() {
+                        settings.active_profile = Some(id.to_owned());
+                    }
+                }
                 _ => {}
             }
         }
@@ -247,8 +265,12 @@ impl UiSettings {
     /// Serializes the settings file. The format is intentionally trivial: no
     /// extra dependency is needed and unknown future keys can be ignored.
     #[must_use]
-    pub fn render(self) -> String {
-        format!("theme={}\nfont_size={}\n", self.theme.id(), self.font_size)
+    pub fn render(&self) -> String {
+        let mut text = format!("theme={}\nfont_size={}\n", self.theme.id(), self.font_size);
+        if let Some(id) = self.active_profile.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+            text.push_str(&format!("active_profile={id}\n"));
+        }
+        text
     }
 
     /// Loads `<data_dir>/ui-settings.conf`.
@@ -258,7 +280,7 @@ impl UiSettings {
     }
 
     /// Persists the settings file, creating the data directory if needed.
-    pub fn save(self, data_dir: &Path) -> io::Result<()> {
+    pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(data_dir)?;
         std::fs::write(settings_path(data_dir), self.render())
     }
@@ -683,8 +705,26 @@ mod tests {
 
     #[test]
     fn settings_roundtrip_through_text() {
-        let settings = UiSettings { theme: ThemeKind::AltoContraste, font_size: 16 };
+        let settings = UiSettings {
+            theme: ThemeKind::AltoContraste,
+            font_size: 16,
+            active_profile: Some("6f2c1f0e-1111-4222-8333-944455556666".into()),
+        };
         assert_eq!(UiSettings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn settings_persist_and_drop_the_active_profile_id() {
+        let settings = UiSettings::parse("theme=claro\nactive_profile=  abc-123  \n");
+        assert_eq!(settings.active_profile.as_deref(), Some("abc-123"));
+        assert!(
+            settings.render().contains("active_profile=abc-123"),
+            "el id activo se escribe sin espacios"
+        );
+
+        let empty = UiSettings::parse("active_profile=\n");
+        assert_eq!(empty.active_profile, None);
+        assert!(!empty.render().contains("active_profile="));
     }
 
     #[test]
