@@ -20,6 +20,8 @@ egui_extras = { version = "0.38", features = ["http", "image"] }
 vt100 = "0.18"
 chrono.workspace = true
 serde_json.workspace = true
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
 [dev-dependencies]
 proptest = "1"

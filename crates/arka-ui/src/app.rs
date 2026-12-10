@@ -20,7 +20,7 @@ use arka_application::{
     SetActiveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
     WriteToSession,
 };
-use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
+use arka_domain::profile::{ProfileDocument, MAX_AVATAR_BYTES, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{
     AlertThresholds, AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext,
 };
@@ -62,6 +62,7 @@ pub struct ArkaApp {
     /// Every saved profile and the active one (ARK-405).
     profiles: Vec<ProfileView>,
     active_profile: Option<ProfileId>,
+    gravatar: GravatarCache,
     pending_profile_delete: Option<ProfileView>,
     profile_create_pending: bool,
     onboarding: Option<ProfileDraft>,
@@ -855,6 +856,10 @@ const MAX_ATTACHMENTS: usize = 20;
 const MAX_ATTACHMENT_PATH_LEN: usize = 4096;
 /// Inserted by «Adjuntar» so the user sees the expected shape of a dropped path.
 const ATTACHMENT_PLACEHOLDER: &str = "ruta/al/archivo";
+/// Gravatar fetches are best-effort and must never stall the UI thread.
+const GRAVATAR_TIMEOUT: Duration = Duration::from_secs(5);
+/// Side of the square avatar produced by «Recortar cuadrado».
+const CROP_SIDE: u32 = 256;
 
 /// Minimal, secret-free description of a tab for `tabs.json`.
 ///
@@ -1421,6 +1426,7 @@ impl ArkaApp {
             profile,
             profiles,
             active_profile,
+            gravatar: GravatarCache::default(),
             pending_profile_delete: None,
             profile_create_pending: false,
             onboarding,
@@ -1763,6 +1769,94 @@ impl ArkaApp {
         };
         append_snippet(&mut tab.input, command);
         self.info(format!("Snippet «{label}» insertado en el composer."));
+    }
+
+    /// Center-crops the local avatar to a 256×256 PNG (ARK-406).
+    fn crop_local_avatar(&mut self, draft: &mut ProfileDraft) {
+        let source = draft.avatar_local.trim().to_owned();
+        if source.is_empty() {
+            self.profile_avatar_error =
+                Some("Elige un avatar local antes de recortarlo.".to_owned());
+            return;
+        }
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.profile_avatar_error = Some(format!("No se pudo leer {source}: {error}"));
+                return;
+            }
+        };
+        let cropped = match cropped_avatar(&bytes) {
+            Ok(cropped) => cropped,
+            Err(error) => {
+                self.profile_avatar_error = Some(error);
+                return;
+            }
+        };
+        let Some(profile) = self.profile.clone() else {
+            self.profile_avatar_error = Some("Guarda el perfil antes de recortar.".to_owned());
+            return;
+        };
+        let path = self.data_dir.join("avatars").join(format!("{}-crop.png", profile.id));
+        match write_private_atomic(&path, &cropped) {
+            Ok(()) => {
+                draft.avatar_local = path.display().to_string();
+                self.profile_avatar_error = None;
+                self.info("Avatar recortado. Guarda el perfil para aplicarlo.");
+            }
+            Err(error) => self.profile_avatar_error = Some(error),
+        }
+    }
+
+    /// Downloads and caches the Gravatar once per profile (ARK-403).
+    fn sync_gravatar(&mut self) {
+        if let Some(rx) = self.gravatar.rx.take() {
+            match rx.try_recv() {
+                Ok((id, Ok(bytes))) => {
+                    let path = gravatar_cache_path(&self.data_dir, &id);
+                    match write_private_atomic(&path, &bytes) {
+                        Ok(()) => {
+                            self.reload_profile();
+                            self.info("Avatar de Gravatar guardado en caché.");
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+                Ok((id, Err(error))) => {
+                    self.gravatar.attempted.insert(id);
+                    self.error(format!("No se pudo descargar Gravatar: {error}"));
+                }
+                Err(TryRecvError::Empty) => self.gravatar.rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let cache = gravatar_cache_path(&self.data_dir, &profile.id);
+        if cache.exists() {
+            let url = format!("file://{}", cache.display());
+            if let Some(current) = self.profile.as_mut() {
+                if current.avatar_url.as_deref() != Some(url.as_str()) {
+                    current.avatar_url = Some(url);
+                }
+            }
+            return;
+        }
+        if self.gravatar.rx.is_some() {
+            return;
+        }
+        if let Some(request) = gravatar_request(&profile, &self.gravatar.attempted, false) {
+            self.gravatar.attempted.insert(request.profile_id.clone());
+            let (sender, receiver) = mpsc::channel();
+            let id = request.profile_id.clone();
+            let url = request.url.clone();
+            std::thread::spawn(move || {
+                let result = fetch_gravatar_bytes(&url);
+                let _ = sender.send((id, result));
+            });
+            self.gravatar.rx = Some(receiver);
+        }
     }
 
     fn reload_profile(&mut self) {
@@ -5326,6 +5420,7 @@ impl ArkaApp {
         let mut kind = self.theme.kind;
         let mut size = self.theme.font_size;
         let mut action = None;
+        let mut crop_requested = false;
         let mut reset_requested = false;
         egui::Window::new("Tu perfil")
             .collapsible(false)
@@ -5407,6 +5502,13 @@ impl ArkaApp {
                     {
                         draft.avatar_local.clear();
                     }
+                    if ui
+                        .button("Recortar cuadrado")
+                        .on_hover_text("Recorta al centro y guarda 256×256")
+                        .clicked()
+                    {
+                        crop_requested = true;
+                    }
                     ui.label(
                         RichText::new("png, jpg, webp o gif · máx. 2 MiB")
                             .small()
@@ -5482,6 +5584,10 @@ impl ArkaApp {
                     });
                 });
             });
+
+        if crop_requested {
+            self.crop_local_avatar(&mut draft);
+        }
 
         if kind != self.theme.kind || size != self.theme.font_size {
             self.theme.set_kind(kind);
@@ -5849,6 +5955,7 @@ impl eframe::App for ArkaApp {
             self.render_shell(ui);
         }
 
+        self.sync_gravatar();
         self.drain_tab_events(&ctx);
         self.render_modals(&ctx);
         self.render_toast(&ctx);
@@ -6182,6 +6289,117 @@ fn field(
 /// label (AccessKit exposes it as text for screen readers).
 fn announce_error(ui: &mut Ui, palette: &theme::Theme, message: &str) {
     ui.label(RichText::new(format!("Error: {message}")).small().color(palette.red));
+}
+
+type GravatarFetch = (String, Result<Vec<u8>, String>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GravatarRequest {
+    profile_id: String,
+    url: String,
+}
+
+#[derive(Default)]
+struct GravatarCache {
+    attempted: BTreeSet<String>,
+    rx: Option<Receiver<GravatarFetch>>,
+}
+
+fn gravatar_cache_path(data_dir: &Path, profile_id: &str) -> PathBuf {
+    data_dir.join("avatars").join(format!("gravatar-{profile_id}.img"))
+}
+
+fn avatar_size_allowed(size: u64) -> bool {
+    size <= MAX_AVATAR_BYTES
+}
+
+fn content_length_allowed(header: Option<&str>) -> bool {
+    match header {
+        None => true,
+        Some(value) => value.trim().parse::<u64>().is_ok_and(|length| length <= MAX_AVATAR_BYTES),
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn gravatar_request(
+    profile: &ProfileView,
+    attempted: &BTreeSet<String>,
+    cached: bool,
+) -> Option<GravatarRequest> {
+    if !profile.use_gravatar
+        || profile.avatar_local.is_some()
+        || cached
+        || attempted.contains(&profile.id)
+    {
+        return None;
+    }
+    let url = profile.avatar_url.as_deref()?;
+    if !is_http_url(url) {
+        return None;
+    }
+    Some(GravatarRequest { profile_id: profile.id.clone(), url: url.to_owned() })
+}
+
+fn center_crop(width: u32, height: u32) -> (u32, u32, u32) {
+    let side = width.min(height);
+    ((width - side) / 2, (height - side) / 2, side)
+}
+
+fn cropped_avatar(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if !avatar_size_allowed(bytes.len() as u64) {
+        return Err("El avatar supera el límite de 2 MiB.".to_owned());
+    }
+    let image = image::load_from_memory(bytes)
+        .map_err(|error| format!("No se pudo decodificar el avatar: {error}"))?;
+    let (x, y, side) = center_crop(image.width(), image.height());
+    if side == 0 {
+        return Err("El avatar no tiene tamaño válido.".to_owned());
+    }
+    let cropped = image.crop_imm(x, y, side, side).resize_exact(
+        CROP_SIDE,
+        CROP_SIDE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut out = Vec::new();
+    cropped
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|error| format!("No se pudo codificar el avatar: {error}"))?;
+    Ok(out)
+}
+
+fn fetch_gravatar_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(GRAVATAR_TIMEOUT)).build().into();
+    let mut response = agent.get(url).call().map_err(|error| error.to_string())?;
+    let length = response.headers().get("content-length").and_then(|value| value.to_str().ok());
+    if !content_length_allowed(length) {
+        return Err("El avatar de Gravatar supera el límite de 2 MiB.".to_owned());
+    }
+    let bytes = response.body_mut().read_to_vec().map_err(|error| error.to_string())?;
+    if !avatar_size_allowed(bytes.len() as u64) {
+        return Err("El avatar de Gravatar supera el límite de 2 MiB.".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("No se pudo crear {}: {error}", parent.display()))?;
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("No se pudo escribir {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("No se pudo guardar {}: {error}", path.display()))
 }
 
 /// Copies a local avatar into `<data_dir>/avatars/<profile>.<ext>` with an
@@ -7388,5 +7606,111 @@ mod tests {
         assert_eq!(attachment_insertion(&paths).split(' ').count(), MAX_ATTACHMENTS);
         let long = PathBuf::from("a".repeat(MAX_ATTACHMENT_PATH_LEN + 1));
         assert_eq!(attachment_insertion(&[long]), "");
+    }
+
+    fn avatar_profile(id: &str) -> ProfileView {
+        ProfileView {
+            id: id.into(),
+            name: "Ana".into(),
+            email: Some("ana@example.com".into()),
+            accent_hex: "#2dd4bf".into(),
+            avatar_url: Some("https://www.gravatar.com/avatar/abc?d=identicon&s=200".into()),
+            avatar_file: None,
+            avatar_local: None,
+            avatar_cache: None,
+            use_gravatar: true,
+            initials: "A".into(),
+            is_gravatar: true,
+        }
+    }
+
+    #[test]
+    fn gravatar_cache_path_names_files_by_profile_id() {
+        assert_eq!(
+            gravatar_cache_path(Path::new("/data"), "1111"),
+            PathBuf::from("/data/avatars/gravatar-1111.img")
+        );
+    }
+
+    #[test]
+    fn avatar_size_allowed_caps_payloads_at_two_mib() {
+        assert!(avatar_size_allowed(0));
+        assert!(avatar_size_allowed(MAX_AVATAR_BYTES));
+        assert!(!avatar_size_allowed(MAX_AVATAR_BYTES + 1));
+    }
+
+    #[test]
+    fn content_length_allowed_rejects_oversized_declarations() {
+        assert!(content_length_allowed(None));
+        assert!(content_length_allowed(Some(" 1024 ")));
+        assert!(!content_length_allowed(Some("999999999")));
+        assert!(!content_length_allowed(Some("no-es-un-numero")));
+    }
+
+    #[test]
+    fn gravatar_request_skips_disabled_local_cached_and_attempted_profiles() {
+        let disabled = ProfileView { use_gravatar: false, ..avatar_profile("p1") };
+        assert_eq!(gravatar_request(&disabled, &BTreeSet::new(), false), None);
+
+        let local = ProfileView { avatar_local: Some("/tmp/a.png".into()), ..avatar_profile("p2") };
+        assert_eq!(gravatar_request(&local, &BTreeSet::new(), false), None);
+
+        let cached = avatar_profile("p3");
+        assert_eq!(gravatar_request(&cached, &BTreeSet::new(), true), None);
+
+        let attempted = avatar_profile("p4");
+        let tried = BTreeSet::from(["p4".to_owned()]);
+        assert_eq!(gravatar_request(&attempted, &tried, false), None);
+    }
+
+    #[test]
+    fn gravatar_request_fetches_an_enabled_https_avatar() {
+        let profile = avatar_profile("p5");
+        let request = gravatar_request(&profile, &BTreeSet::new(), false).expect("debe descargar");
+        assert_eq!(request.profile_id, "p5");
+        assert!(request.url.starts_with("https://"));
+
+        let file_url =
+            ProfileView { avatar_url: Some("file:///tmp/a.png".into()), ..avatar_profile("p6") };
+        assert_eq!(gravatar_request(&file_url, &BTreeSet::new(), false), None);
+    }
+
+    #[test]
+    fn center_crop_handles_wide_tall_and_square_images() {
+        assert_eq!(center_crop(90, 40), (25, 0, 40));
+        assert_eq!(center_crop(40, 90), (0, 25, 40));
+        assert_eq!(center_crop(64, 64), (0, 0, 64));
+        assert_eq!(center_crop(0, 10), (0, 5, 0));
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([20, 40, 60, 255]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("png válido");
+        bytes
+    }
+
+    #[test]
+    fn cropped_avatar_returns_a_square_png() {
+        for (width, height) in [(90, 40), (40, 90), (64, 64)] {
+            let cropped = cropped_avatar(&png_bytes(width, height)).expect("recorte válido");
+            let decoded = image::load_from_memory(&cropped).expect("png de salida");
+            assert_eq!((decoded.width(), decoded.height()), (CROP_SIDE, CROP_SIDE));
+        }
+    }
+
+    #[test]
+    fn cropped_avatar_rejects_invalid_bytes() {
+        let error = cropped_avatar(b"no es una imagen").unwrap_err();
+        assert!(error.contains("decodificar"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn cropped_avatar_rejects_oversized_inputs() {
+        let oversized = vec![0u8; MAX_AVATAR_BYTES as usize + 1];
+        let error = cropped_avatar(&oversized).unwrap_err();
+        assert!(error.contains("2 MiB"), "mensaje inesperado: {error}");
     }
 }
