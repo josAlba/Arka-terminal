@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     num::NonZeroU16,
+    ops::Range,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
@@ -123,6 +124,46 @@ pub const COLLAPSE_MAX_CHARS: usize = 4_000;
 /// reports the truncation with a `(límite)` suffix.
 pub const MAX_SEARCH_MATCHES: usize = 500;
 
+/// Number of chat messages laid out per page by the windowed renderer.
+///
+/// A huge transcript is never laid out in full: only the newest page is drawn
+/// and older pages are revealed on demand with «Cargar anteriores». Search
+/// still scans every message, so a match in hidden history expands the window
+/// automatically.
+pub const CHAT_WINDOW_MESSAGES: usize = 200;
+
+/// Byte budget of the chat transcript.
+///
+/// It counts UTF-8 bytes (not chars) because it bounds the memory the transcript
+/// keeps, and it must stay in sync with `benches/load.rs`.
+pub const CHAT_MAX_CHARS: usize = 120_000;
+
+/// Greatest number of messages evicted by one `trim_chat` pass.
+///
+/// Eviction is batched so a large overflow costs one `drain(..n)` instead of a
+/// `Vec::remove(0)` per message, which would be quadratic.
+pub const CHAT_TRIM_BATCH: usize = 64;
+
+/// Default number of scrollback lines of a session parser.
+pub const SCROLLBACK_DEFAULT: usize = 2_000;
+
+/// Smallest accepted scrollback capacity.
+pub const SCROLLBACK_MIN: usize = 100;
+
+/// Largest accepted scrollback capacity.
+pub const SCROLLBACK_MAX: usize = 100_000;
+
+/// Values offered by the toolbar selector. Kept in memory per tab only.
+pub const SCROLLBACK_OPTIONS: [usize; 4] = [1_000, 5_000, 10_000, 50_000];
+
+/// How long the terminal size must stay stable before the PTY resize is sent.
+///
+/// Dragging a window or a split delivers a new size every frame; forwarding
+/// each one floods `window_change` and may reflow the remote screen dozens of
+/// times. The final size is sent once the value has not changed for this long,
+/// or immediately when the pointer is released.
+pub const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
+
 /// One occurrence of the search query inside a chat message.
 ///
 /// `start` and `end` are char offsets (not bytes), so the range can be applied
@@ -133,6 +174,49 @@ pub struct SearchMatch {
     pub message: usize,
     pub start: usize,
     pub end: usize,
+}
+
+/// Slice of the chat that the windowed renderer must lay out.
+///
+/// `window` is the newest page size and `expanded_pages` counts the extra pages
+/// the user asked for with «Cargar anteriores». The result is always the tail
+/// `start..total`: the newest messages stay visible while old history is
+/// revealed incrementally. `window` is clamped to at least one so a bad
+/// configuration cannot make the range empty forever.
+#[must_use]
+pub fn visible_range(total: usize, window: usize, expanded_pages: usize) -> Range<usize> {
+    let window = window.max(1);
+    let visible = window.saturating_mul(expanded_pages.saturating_add(1));
+    let start = total.saturating_sub(visible);
+    start..total
+}
+
+/// Compact label for a scrollback capacity: `2k` for 2 000, or the raw number
+/// below one thousand.
+#[must_use]
+pub fn scrollback_label(lines: usize) -> String {
+    if lines >= 1_000 {
+        format!("{}k", lines / 1_000)
+    } else {
+        lines.to_string()
+    }
+}
+
+/// Size to forward to the PTY once it has been stable long enough.
+///
+/// Returns the pending size only when `now` is at least [`RESIZE_DEBOUNCE`]
+/// past the last observed change. Missing state (no pending size or no
+/// timestamp) yields `None`; a caller that must send on release flushes the
+/// pending value directly instead of waiting for this timeout.
+#[must_use]
+pub fn debounced_size(
+    now: Instant,
+    pending: Option<(u16, u16)>,
+    last_change: Option<Instant>,
+) -> Option<(u16, u16)> {
+    let pending = pending?;
+    let last_change = last_change?;
+    (now.saturating_duration_since(last_change) >= RESIZE_DEBOUNCE).then_some(pending)
 }
 
 /// Maximum number of image-placeholder chips inserted per chat block.
@@ -867,6 +951,13 @@ pub struct SessionTab {
     pub status: TabStatus,
     pub parser: Parser,
     pub chat: Vec<ChatMessage>,
+    /// Total UTF-8 bytes of `chat`, kept in sync on every append and eviction so
+    /// the trim never rescans the whole transcript.
+    chat_chars: usize,
+    /// Extra pages of older history revealed by «Cargar anteriores».
+    chat_expanded_pages: usize,
+    /// Message of the page just loaded that the next chat frame should reveal.
+    chat_load_anchor: Option<usize>,
     pub input: String,
     /// Composition preview of the platform IME in raw mode. It is rendered but
     /// never sent; `Event::Ime(ImeEvent::Commit)` clears it and sends the text.
@@ -936,6 +1027,12 @@ pub struct SessionTab {
     utf8: ansi::Utf8Sanitizer,
     filter: ChatFilter,
     last_size: (u16, u16),
+    /// Scrollback capacity of `parser`, configurable from the toolbar.
+    scrollback: usize,
+    /// Size observed locally but not yet forwarded to the PTY.
+    pending_resize: Option<(u16, u16)>,
+    /// When `pending_resize` last changed, used by the debounce.
+    resize_changed_at: Option<Instant>,
 }
 
 impl SessionTab {
@@ -951,6 +1048,8 @@ impl SessionTab {
     ) -> Self {
         let rows = rows.max(1);
         let cols = cols.max(1);
+        let chat = vec![ChatMessage::system("Conectando…")];
+        let chat_chars = chat.iter().map(|message| message.text.len()).sum();
         Self {
             id,
             host_id,
@@ -960,9 +1059,12 @@ impl SessionTab {
             parser: Parser::new(
                 NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
                 NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
-                2_000,
+                SCROLLBACK_DEFAULT,
             ),
-            chat: vec![ChatMessage::system("Conectando…")],
+            chat,
+            chat_chars,
+            chat_expanded_pages: 0,
+            chat_load_anchor: None,
             input: String::new(),
             ime_preedit: String::new(),
             raw_mode: false,
@@ -998,6 +1100,9 @@ impl SessionTab {
             utf8: ansi::Utf8Sanitizer::new(),
             filter: ChatFilter::new(),
             last_size: (rows, cols),
+            scrollback: SCROLLBACK_DEFAULT,
+            pending_resize: None,
+            resize_changed_at: None,
         }
     }
 
@@ -1101,6 +1206,7 @@ impl SessionTab {
             if let Some(command) = self.pending_command.take() {
                 message.command = Some(command);
             }
+            self.chat_chars += message.text.len();
             self.chat.push(message);
         } else if let Some(last) = self.chat.last_mut() {
             // Collapse only when the block crosses the limit for the first
@@ -1108,6 +1214,7 @@ impl SessionTab {
             // output streams in.
             let was_long = is_long_output(&last.text);
             last.text.push_str(text);
+            self.chat_chars += text.len();
             if !was_long && is_long_output(&last.text) {
                 last.collapsed = true;
             }
@@ -1177,6 +1284,52 @@ impl SessionTab {
         self.active = active;
     }
 
+    /// Changes how many lines of terminal scrollback the raw grid keeps.
+    ///
+    /// The value is clamped to [`SCROLLBACK_MIN`]..=[`SCROLLBACK_MAX`] and lives
+    /// only in memory (it is not persisted). `vt100` fixes the capacity when the
+    /// parser is built, so the parser is recreated at the current size: changing
+    /// the value — including reducing it — drops the grid contents and the
+    /// scrollback history it already had. The chat transcript is untouched.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        let lines = lines.clamp(SCROLLBACK_MIN, SCROLLBACK_MAX);
+        if lines == self.scrollback {
+            return;
+        }
+        let (rows, cols) = self.parser.screen().size();
+        self.scrollback = lines;
+        self.parser = Parser::new(rows, cols, lines);
+        self.last_size = (rows.get(), cols.get());
+        self.selection = None;
+    }
+
+    /// Current scrollback capacity of the raw grid.
+    #[must_use]
+    pub fn scrollback(&self) -> usize {
+        self.scrollback
+    }
+
+    /// Forwards the pending PTY resize now, if any.
+    ///
+    /// Used by the debounce timeout and by the pointer release so dropping a
+    /// window handle does not leave the remote side at an intermediate size.
+    fn flush_resize(&mut self, app: &Application) {
+        let Some((rows, cols)) = self.pending_resize.take() else {
+            return;
+        };
+        self.resize_changed_at = None;
+        if let Err(error) = app.dispatch(ResizeSession { session_id: self.id, cols, rows }) {
+            self.push_system(format!("No se pudo redimensionar la sesión: {error}"));
+        }
+    }
+
+    /// Flushes the pending resize once [`RESIZE_DEBOUNCE`] has elapsed.
+    fn flush_resize_if_stable(&mut self, app: &Application) {
+        if debounced_size(Instant::now(), self.pending_resize, self.resize_changed_at).is_some() {
+            self.flush_resize(app);
+        }
+    }
+
     /// Takes the pending finished-command notification, if any.
     ///
     /// The caller (`app.rs`) turns it into a toast; this method never blocks
@@ -1217,15 +1370,35 @@ impl SessionTab {
         self.push_system("Conversación exportada en Markdown y copiada al portapapeles.");
     }
 
+    /// Evicts the oldest blocks until the transcript fits the byte budget.
+    ///
+    /// `chat_chars` is a running total, so an append under the budget costs one
+    /// comparison instead of a full scan. When the budget is exceeded, eviction
+    /// removes up to [`CHAT_TRIM_BATCH`] messages with a single `drain(..n)`
+    /// instead of one `Vec::remove(0)` per message (which would be quadratic).
+    /// The last message is always kept, so a single block larger than the budget
+    /// survives; the next appends keep trimming around it.
     fn trim_chat(&mut self) {
-        const MAX_CHARS: usize = 120_000;
-        let mut total: usize = self.chat.iter().map(|message| message.text.len()).sum();
-        while total > MAX_CHARS && self.chat.len() > 1 {
-            if let Some(removed) = self.chat.first() {
-                total = total.saturating_sub(removed.text.len());
-            }
-            self.chat.remove(0);
+        if self.chat_chars <= CHAT_MAX_CHARS || self.chat.len() <= 1 {
+            return;
         }
+        let mut remove = 0;
+        let mut removed_chars = 0;
+        while remove < CHAT_TRIM_BATCH
+            && self.chat.len() - remove > 1
+            && self.chat_chars.saturating_sub(removed_chars) > CHAT_MAX_CHARS
+        {
+            let Some(message) = self.chat.get(remove) else {
+                break;
+            };
+            removed_chars += message.text.len();
+            remove += 1;
+        }
+        if remove == 0 {
+            return;
+        }
+        self.chat.drain(..remove);
+        self.chat_chars = self.chat_chars.saturating_sub(removed_chars);
     }
 
     fn push_system(&mut self, text: impl Into<String>) {
@@ -1233,6 +1406,7 @@ impl SessionTab {
         if self.chat.last().is_some_and(|last| last.role == ChatRole::System && last.text == text) {
             return;
         }
+        self.chat_chars += text.len();
         self.chat.push(ChatMessage::system(text));
     }
 
@@ -1244,6 +1418,9 @@ impl SessionTab {
         }
         if line.trim() == "clear" {
             self.chat.clear();
+            self.chat_chars = 0;
+            self.chat_expanded_pages = 0;
+            self.chat_load_anchor = None;
         }
         self.send_command(app, &line)
     }
@@ -1253,6 +1430,7 @@ impl SessionTab {
     /// commands that reached the session.
     fn send_command(&mut self, app: &Application, line: &str) -> Result<(), String> {
         self.filter.on_submit(line);
+        self.chat_chars += line.len();
         self.chat.push(ChatMessage::user(line));
         let result = app
             .dispatch(WriteToSession {
@@ -1369,6 +1547,10 @@ impl SessionTab {
         profile: Option<&ProfileView>,
         accent: Color32,
     ) {
+        // A resize observed while the user dragged is forwarded here once the
+        // size has been stable for RESIZE_DEBOUNCE, even if the pointer left the
+        // raw view before the deadline.
+        self.flush_resize_if_stable(app);
         self.render_toolbar(ui);
         ui.separator();
         self.window_focused = ui.ctx().input(|input| input.focused);
@@ -1392,6 +1574,20 @@ impl SessionTab {
             self.render_key_chip(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(self.status.label()).small().color(self.status.color()));
+                let mut scrollback = self.scrollback();
+                let selector = egui::ComboBox::from_id_salt(("scrollback", self.id))
+                    .selected_text(format!("Historial {}", scrollback_label(scrollback)))
+                    .show_ui(ui, |ui| {
+                        for option in SCROLLBACK_OPTIONS {
+                            ui.selectable_value(&mut scrollback, option, scrollback_label(option));
+                        }
+                    });
+                selector.response.on_hover_text(
+                    "Líneas de scrollback del terminal. Reducirlo descarta el historial guardado.",
+                );
+                if scrollback != self.scrollback {
+                    self.set_scrollback(scrollback);
+                }
                 if ui.selectable_label(self.raw_mode, "Terminal").clicked() {
                     self.raw_mode = true;
                 }
@@ -1487,6 +1683,21 @@ impl SessionTab {
         self.search_current.and_then(|index| self.search_matches.get(index)).copied()
     }
 
+    /// Grows the visible chat window until `message` is inside it.
+    ///
+    /// Search may land on a message older than the current page; revealing the
+    /// exact page that contains it keeps the highlight reachable without
+    /// rendering the whole transcript.
+    fn expand_chat_window_to(&mut self, message: usize) {
+        let range = visible_range(self.chat.len(), CHAT_WINDOW_MESSAGES, self.chat_expanded_pages);
+        if message >= range.start {
+            return;
+        }
+        let hidden = range.start - message;
+        let pages = hidden.div_ceil(CHAT_WINDOW_MESSAGES);
+        self.chat_expanded_pages = self.chat_expanded_pages.saturating_add(pages);
+    }
+
     /// Subtle trust chip with the accepted host key, plus a tooltip that lists
     /// every recorded fingerprint. Drawn next to the cwd so it never pushes the
     /// session title.
@@ -1520,6 +1731,11 @@ impl SessionTab {
         self.render_search(ui);
         let active = self.current_match();
         let active_message = active.map(|found| found.message);
+        // A match in hidden history must be laid out before it can be scrolled
+        // to, so the window grows until it contains the active match.
+        if let Some(message) = active_message {
+            self.expand_chat_window_to(message);
+        }
         let scroll_requested = std::mem::take(&mut self.search_scroll);
         let now = Instant::now();
         if self.rerun_confirm.as_ref().is_some_and(|pending| now > pending.expires) {
@@ -1532,18 +1748,51 @@ impl SessionTab {
         let pending = self.rerun_confirm.as_ref().map(|pending| pending.command.as_str());
         let rich = self.rich_render;
         let height = (ui.available_height() - 52.0).max(140.0);
+        let range = visible_range(self.chat.len(), CHAT_WINDOW_MESSAGES, self.chat_expanded_pages);
+        let visible = &self.chat[range.clone()];
+        // One pass over the (bounded) matches avoids rescanning them per
+        // visible message while keeping search over the full transcript.
+        let mut match_counts = vec![0usize; visible.len()];
+        for found in &self.search_matches {
+            let Some(offset) = found.message.checked_sub(range.start) else {
+                continue;
+            };
+            if let Some(slot) = match_counts.get_mut(offset) {
+                *slot += 1;
+            }
+        }
+        let load_anchor = self.chat_load_anchor;
+        let mut load_older = false;
+        let mut anchor_revealed = false;
         let mut actions = Vec::new();
         egui::ScrollArea::vertical()
-            .id_salt(("chat", self.id.to_string()))
+            .id_salt(("chat", self.id))
             .max_height(height)
             .auto_shrink([false, false])
             // Sticking to the bottom would fight scrolling to an older match.
             .stick_to_bottom(active.is_none())
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                for (index, message) in self.chat.iter().enumerate() {
-                    let message_matches =
-                        self.search_matches.iter().filter(|found| found.message == index).count();
+                if range.start > 0 {
+                    ui.horizontal(|ui| {
+                        let page = range.start.min(CHAT_WINDOW_MESSAGES);
+                        if ui
+                            .small_button(format!("Cargar {page} anteriores"))
+                            .on_hover_text("Muestra la página anterior del historial")
+                            .clicked()
+                        {
+                            load_older = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{} mensajes anteriores ocultos", range.start))
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                    });
+                }
+                for (offset, message) in visible.iter().enumerate() {
+                    let index = range.start + offset;
+                    let message_matches = match_counts.get(offset).copied().unwrap_or(0);
                     let highlighted = active
                         .filter(|found| found.message == index)
                         .map(|found| (found.start, found.end));
@@ -1563,12 +1812,24 @@ impl SessionTab {
                     if let Some(action) = rendered.inner {
                         actions.push(action);
                     }
+                    if load_anchor == Some(index) {
+                        rendered.response.scroll_to_me(Some(Align::TOP));
+                        anchor_revealed = true;
+                    }
                     if scroll_requested && active_message == Some(index) {
                         rendered.response.scroll_to_me(Some(Align::Center));
                     }
                 }
                 ui.add_space(6.0);
             });
+        if load_older {
+            // The newly revealed page sits above the old top: remember the old
+            // start so the next frame keeps the reader on the same message.
+            self.chat_load_anchor = Some(range.start);
+            self.chat_expanded_pages = self.chat_expanded_pages.saturating_add(1);
+        } else if anchor_revealed {
+            self.chat_load_anchor = None;
+        }
         for action in actions {
             self.apply_chat_action(app, action);
         }
@@ -1786,11 +2047,18 @@ impl SessionTab {
                 NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
                 NonZeroU16::new(cols).unwrap_or(NonZeroU16::MIN),
             );
-            let _ = app.dispatch(ResizeSession { session_id: self.id, cols, rows });
             self.last_size = (rows, cols);
+            // The local grid follows every pixel for an accurate preview, but
+            // the PTY only learns the final size once it stops changing.
+            self.pending_resize = Some((rows, cols));
+            self.resize_changed_at = Some(Instant::now());
+            ui.ctx().request_repaint_after(RESIZE_DEBOUNCE);
         }
 
         let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+        if ui.input(|input| input.pointer.any_released()) {
+            self.flush_resize(app);
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(6), theme::TERM_BG);
         let origin = rect.min + Vec2::new(4.0, 4.0);
@@ -2091,7 +2359,7 @@ impl SessionTab {
             ui.add_space(6.0);
         }
 
-        if let Some(metrics) = self.metrics.latest.clone() {
+        if let Some(metrics) = self.metrics.latest.as_ref() {
             metric_card(
                 ui,
                 "CPU",
@@ -4311,5 +4579,242 @@ mod tests {
         assert_eq!(classify_line("hola mundo"), LineKind::Plain);
         assert_eq!(classify_line("usa ./src/main.rs"), LineKind::Plain);
         assert_eq!(classify_line("/"), LineKind::Plain);
+    }
+
+    #[test]
+    fn visible_range_shows_the_whole_chat_when_it_fits() {
+        assert_eq!(visible_range(0, 200, 0), 0..0);
+        assert_eq!(visible_range(100, 200, 0), 0..100);
+        assert_eq!(visible_range(200, 200, 0), 0..200);
+    }
+
+    #[test]
+    fn visible_range_keeps_only_the_newest_page() {
+        assert_eq!(visible_range(500, 200, 0), 300..500);
+        assert_eq!(visible_range(10_000, 200, 0), 9_800..10_000);
+    }
+
+    #[test]
+    fn visible_range_reveals_older_pages_on_demand() {
+        assert_eq!(visible_range(500, 200, 1), 100..500);
+        assert_eq!(visible_range(500, 200, 2), 0..500, "las páginas extra se recortan");
+        assert_eq!(visible_range(10_000, 200, 49), 0..10_000);
+    }
+
+    #[test]
+    fn visible_range_never_divides_by_zero() {
+        assert_eq!(visible_range(10, 0, 0), 9..10, "la ventana mínima es un mensaje");
+        assert_eq!(visible_range(10, 0, 1), 8..10);
+    }
+
+    #[test]
+    fn visible_range_saturates_with_absurd_page_counts() {
+        assert_eq!(visible_range(10, 200, usize::MAX), 0..10);
+    }
+
+    #[test]
+    fn resize_is_sent_after_eighty_milliseconds_of_stability() {
+        let now = Instant::now();
+        let size = Some((50, 200));
+
+        assert_eq!(debounced_size(now, None, None), None);
+        assert_eq!(debounced_size(now, size, None), None);
+
+        let changed = now;
+        assert_eq!(
+            debounced_size(now + Duration::from_millis(79), size, Some(changed)),
+            None,
+            "un cambio reciente aún no se envía"
+        );
+        assert_eq!(debounced_size(now + RESIZE_DEBOUNCE, size, Some(changed)), Some((50, 200)));
+        assert_eq!(
+            debounced_size(now + Duration::from_secs(1), size, Some(changed)),
+            Some((50, 200))
+        );
+    }
+
+    #[test]
+    fn a_new_change_restarts_the_resize_debounce() {
+        let now = Instant::now();
+        let size = Some((40, 120));
+        let changed = now + Duration::from_millis(70);
+
+        assert_eq!(
+            debounced_size(now + RESIZE_DEBOUNCE, size, Some(changed)),
+            None,
+            "el temporizador se reinicia con cada tamaño"
+        );
+        assert_eq!(debounced_size(changed + RESIZE_DEBOUNCE, size, Some(changed)), Some((40, 120)));
+    }
+
+    #[test]
+    fn resize_debounce_tolerates_a_clock_that_goes_backwards() {
+        let now = Instant::now();
+        assert_eq!(
+            debounced_size(now, Some((10, 10)), Some(now + Duration::from_millis(10))),
+            None
+        );
+    }
+
+    fn test_tab() -> SessionTab {
+        let (_sender, events) = mpsc::channel();
+        SessionTab::new(
+            SessionId::new(),
+            None,
+            "test".to_owned(),
+            "host".to_owned(),
+            events,
+            24,
+            80,
+        )
+    }
+
+    fn chat_chars_of(tab: &SessionTab) -> usize {
+        tab.chat.iter().map(|message| message.text.len()).sum()
+    }
+
+    #[test]
+    fn scrollback_starts_at_the_default_capacity() {
+        let tab = test_tab();
+        assert_eq!(tab.scrollback(), SCROLLBACK_DEFAULT);
+        assert_eq!(tab.parser.screen().scrollback_capacity(), SCROLLBACK_DEFAULT);
+        assert_eq!(scrollback_label(SCROLLBACK_DEFAULT), "2k");
+        assert_eq!(scrollback_label(100_000), "100k");
+        assert_eq!(scrollback_label(500), "500");
+    }
+
+    #[test]
+    fn scrollback_is_clamped_and_rebuilds_the_parser_at_the_same_size() {
+        let mut tab = test_tab();
+        tab.set_scrollback(10);
+        assert_eq!(tab.scrollback(), SCROLLBACK_MIN);
+        assert_eq!(tab.parser.screen().scrollback_capacity(), SCROLLBACK_MIN);
+        let (rows, cols) = tab.parser.screen().size();
+        assert_eq!((rows.get(), cols.get()), (24, 80), "el tamaño no cambia");
+
+        tab.set_scrollback(1_000_000);
+        assert_eq!(tab.scrollback(), SCROLLBACK_MAX);
+        assert_eq!(tab.parser.screen().scrollback_capacity(), SCROLLBACK_MAX);
+        let (rows, cols) = tab.parser.screen().size();
+        assert_eq!((rows.get(), cols.get()), (24, 80));
+    }
+
+    #[test]
+    fn setting_the_same_scrollback_keeps_the_grid() {
+        let mut tab = test_tab();
+        tab.parser.process(b"contenido");
+        let capacity = tab.parser.screen().scrollback_capacity();
+
+        tab.set_scrollback(capacity);
+
+        assert_eq!(tab.scrollback(), capacity);
+        assert_eq!(selected_text(tab.parser.screen(), (0, 0), (0, 8)), "contenido");
+    }
+
+    #[test]
+    fn changing_scrollback_drops_the_current_grid() {
+        let mut tab = test_tab();
+        tab.parser.process(b"contenido");
+
+        tab.set_scrollback(SCROLLBACK_MIN);
+
+        assert_eq!(selected_text(tab.parser.screen(), (0, 0), (0, 8)), "");
+    }
+
+    #[test]
+    fn append_and_system_messages_keep_the_char_counter_exact() {
+        let mut tab = test_tab();
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+
+        tab.append_terminal_text("hola");
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+        assert_eq!(tab.chat_chars, "Conectando…".len() + "hola".len());
+
+        tab.append_terminal_text(" mundo");
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+
+        tab.push_system("aviso");
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+    }
+
+    #[test]
+    fn trim_evicts_in_batches_up_to_the_cap() {
+        let mut tab = test_tab();
+        tab.chat.clear();
+        tab.chat_chars = 0;
+        for index in 0..400 {
+            let text = format!("{index:0>500}");
+            tab.chat_chars += text.len();
+            tab.chat.push(ChatMessage::terminal(text));
+        }
+        assert_eq!(tab.chat_chars, 400 * 500);
+
+        // One pass may only evict CHAT_TRIM_BATCH messages, so a big overflow
+        // converges over successive appends/trims instead of blocking a frame.
+        tab.trim_chat();
+        assert_eq!(tab.chat.len(), 400 - CHAT_TRIM_BATCH);
+        assert!(tab.chat_chars > CHAT_MAX_CHARS);
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+
+        let mut passes = 0;
+        while tab.chat_chars > CHAT_MAX_CHARS && tab.chat.len() > 1 {
+            tab.trim_chat();
+            passes += 1;
+            assert!(passes < 100, "trim no converge");
+        }
+        assert_eq!(tab.chat_chars, CHAT_MAX_CHARS, "240 x 500 bytes");
+        assert_eq!(tab.chat.len(), 240);
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+    }
+
+    #[test]
+    fn trim_keeps_a_single_message_larger_than_the_budget() {
+        let mut tab = test_tab();
+        tab.chat.clear();
+        tab.chat_chars = 0;
+        let oversized = "x".repeat(CHAT_MAX_CHARS + 5_000);
+        tab.chat_chars += "ls".len();
+        tab.chat.push(ChatMessage::user("ls"));
+        tab.chat_chars += oversized.len();
+        tab.chat.push(ChatMessage::terminal(oversized.clone()));
+
+        tab.trim_chat();
+
+        assert_eq!(tab.chat.len(), 1, "nunca se vacía el chat");
+        assert_eq!(tab.chat[0].text, oversized);
+        assert_eq!(tab.chat_chars, oversized.len());
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+    }
+
+    #[test]
+    fn trim_counts_utf8_bytes_not_chars() {
+        let mut tab = test_tab();
+        tab.chat.clear();
+        tab.chat_chars = 0;
+        let chunk = "á".repeat(200);
+        for _ in 0..350 {
+            tab.chat_chars += chunk.len();
+            tab.chat.push(ChatMessage::terminal(chunk.clone()));
+        }
+        assert_eq!(tab.chat_chars, 350 * 400, "cada 'á' ocupa dos bytes");
+
+        let mut passes = 0;
+        while tab.chat_chars > CHAT_MAX_CHARS && tab.chat.len() > 1 {
+            tab.trim_chat();
+            passes += 1;
+            assert!(passes < 100, "trim no converge");
+        }
+        assert!(tab.chat_chars <= CHAT_MAX_CHARS);
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+        let chars: usize = tab.chat.iter().map(|message| message.text.chars().count()).sum();
+        assert_eq!(chars * 2, tab.chat_chars, "el presupuesto se mide en bytes");
+    }
+
+    #[test]
+    fn appending_unicode_uses_byte_lengths() {
+        let mut tab = test_tab();
+        tab.append_terminal_text(&"á".repeat(10));
+        assert_eq!(tab.chat_chars, chat_chars_of(&tab));
+        assert_eq!(tab.chat.last().map(|message| message.text.len()), Some("á".repeat(10).len()));
     }
 }
