@@ -74,6 +74,10 @@ pub struct ArkaConfig {
     /// Opt-in local counters in `<data_dir>/telemetry.json`. There is no
     /// network transport: enabling it never sends anything anywhere.
     pub telemetry: Option<bool>,
+    /// `"auto"` writes generated bash/zsh startup files that add the OSC 7 and
+    /// OSC 133 snippet to local terminals. `None` (the default) leaves the
+    /// user's shell untouched. It never affects remote shells.
+    pub shell_integration: Option<String>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -113,6 +117,9 @@ pub struct ResolvedConfig {
     /// Whether local counters are updated in `<data_dir>/telemetry.json`.
     /// Always local: no endpoint, no network.
     pub telemetry: bool,
+    /// Whether generated bash/zsh startup files add the OSC 7/133 snippet to
+    /// local terminals. Only `"auto"` enables it; remote shells are untouched.
+    pub shell_integration: bool,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -184,6 +191,8 @@ pub fn resolve_with(
         normalize_database_encryption(config.database_encryption.as_deref(), &mut warnings);
     let crash_reports = normalize_crash_reports(config.crash_reports.as_deref(), &mut warnings);
     let telemetry = config.telemetry.unwrap_or(false);
+    let shell_integration =
+        normalize_shell_integration(config.shell_integration.as_deref(), &mut warnings);
 
     let raw_metrics = config.metrics_interval_seconds.unwrap_or(DEFAULT_METRICS_INTERVAL_SECONDS);
     let metrics_interval_seconds =
@@ -206,8 +215,26 @@ pub fn resolve_with(
         database_encryption,
         crash_reports,
         telemetry,
+        shell_integration,
         source,
         warnings,
+    }
+}
+
+/// Only `"auto"` enables the opt-in bash/zsh integration. Anything else warns
+/// and leaves the user's shell untouched, so a typo never changes how the local
+/// terminal starts.
+fn normalize_shell_integration(raw: Option<&str>, warnings: &mut Vec<String>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("auto") => true,
+        Some(other) => {
+            warnings.push(format!(
+                "valor inválido para shell_integration en {CONFIG_FILE_NAME}: '{other}' (use \
+                 \"auto\"); se desactiva la integración automática del shell local."
+            ));
+            false
+        }
     }
 }
 
@@ -353,6 +380,7 @@ mod tests {
         assert!(!config.portable);
         assert!(!config.secrets_encryption, "el cifrado está desactivado por defecto");
         assert!(!config.database_encryption, "el cifrado de la DB está desactivado por defecto");
+        assert!(!config.shell_integration, "la integración del shell está apagada por defecto");
         assert_eq!(config.source, None);
         assert!(config.warnings.is_empty());
     }
@@ -625,6 +653,42 @@ mod tests {
 
         let (base, cwd) = with_config("telemetry-off", r#"{"telemetry": false}"#);
         assert!(!resolve_with(default_overrides(), &base, &cwd).telemetry);
+    }
+
+    #[test]
+    fn shell_integration_accepts_only_auto() {
+        for value in ["auto", "AUTO", " Auto "] {
+            let (base, cwd) = with_config(
+                "shell-integration-auto",
+                &format!(r#"{{"shell_integration": "{value}"}}"#),
+            );
+
+            let config = resolve_with(default_overrides(), &base, &cwd);
+
+            assert!(config.shell_integration, "'{value}' debe activar la integración");
+            assert!(
+                config.warnings.is_empty(),
+                "un valor válido no debe avisar: {:?}",
+                config.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_shell_integration_warns_and_stays_disabled() {
+        for value in ["yes", "on", "true", "automatic"] {
+            let (base, cwd) = with_config(
+                "shell-integration-bad",
+                &format!(r#"{{"shell_integration": "{value}"}}"#),
+            );
+
+            let config = resolve_with(default_overrides(), &base, &cwd);
+
+            assert!(!config.shell_integration, "'{value}' no debe activar la integración");
+            assert_eq!(config.warnings.len(), 1);
+            assert!(config.warnings[0].contains("shell_integration"));
+            assert!(config.warnings[0].contains("auto"));
+        }
     }
 
     #[test]

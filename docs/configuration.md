@@ -20,7 +20,8 @@ Ejemplo completo:
   "portable": false,
   "data_dir": null,
   "secrets_encryption": null,
-  "database_encryption": null
+  "database_encryption": null,
+  "shell_integration": null
 }
 ```
 
@@ -39,6 +40,7 @@ defecto.
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
 | `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
 | `database_encryption` | `"sqlcipher"` | Cifra la base de datos SQLite con SQLCipher (sin distinguir mayúsculas). Comparte la passphrase con `secrets_encryption`. |
+| `shell_integration` | `"auto"` | Añade OSC 7/133 a los terminales **locales** de bash/zsh con archivos generados. Apagado por defecto; no toca tus dotfiles ni las sesiones SSH. |
 
 ## Variables de entorno
 
@@ -155,6 +157,46 @@ Respaldos:
   base cuando SQLCipher está activo.
 - Guarda la passphrase: sin ella, ni la base ni sus respaldos se pueden
   descifrar. Arka no la almacena.
+
+## Integración automática del shell local (opt-in)
+
+`"shell_integration": "auto"` hace que las sesiones **locales** de bash y zsh
+emitan OSC 7 (directorio actual) y OSC 133 (inicio/fin de prompt y comando) sin
+que tengas que editar tus dotfiles. Está **apagada por defecto** y no afecta a
+las sesiones SSH.
+
+```json
+{ "shell_integration": "auto" }
+```
+
+Al arrancar, Arka escribe en el directorio de datos:
+
+- `shell-integration.bash`: rcfile que carga `~/.bashrc` (si existe) y después
+  el fragmento OSC 7/133. El terminal local arranca bash con
+  `bash --rcfile <archivo>`, que **sustituye el rc de login solo en esa
+  sesión**.
+- `shell-integration.zsh/.zshrc`: rcfile de zsh. Arka define `ZDOTDIR` a
+  `shell-integration.zsh/` y guarda tu `ZDOTDIR` original en
+  `ARKA_ORIGINAL_ZDOTDIR`; el archivo generado carga tu `.zshrc` original (o
+  `~/.zshrc`) y después el fragmento.
+
+Los archivos se escriben con permisos `0600` y se reescriben en cada arranque.
+Arka **nunca modifica** tus dotfiles. Otros shells (fish, etc.) conservan el
+comportamiento actual: se lanzan tal cual.
+
+Para desactivarla, elimina la clave o pon `null`. Cualquier valor distinto de
+`"auto"` se ignora con un aviso en la UI.
+
+Limitaciones:
+
+- Solo bash y zsh, y solo terminales locales. Los shells remotos no se tocan.
+- `bash --rcfile` carga `~/.bashrc`, pero no los rcfiles de login
+  (`~/.bash_profile`, `~/.profile`).
+- Con zsh, mientras la integración está activa los demás archivos de arranque
+  (`.zshenv`, `.zprofile`, `.zlogin`) no se leen desde tu `ZDOTDIR` original; el
+  generado carga tu `.zshrc`.
+- Si tu prompt ya emite OSC 7/133, el fragmento duplica los marcadores. No rompe
+  la terminal, pero puede generar eventos repetidos: desactívala en ese caso.
 
 ## Modo portable
 

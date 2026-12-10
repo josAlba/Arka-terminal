@@ -66,6 +66,13 @@ Abre una sesión local de cualquiera de estas formas:
 Arka lanza tu `$SHELL` en un PTY real (si no está definido, `/bin/bash`) y
 conserva colores, resize y aplicaciones interactivas.
 
+Con `"shell_integration": "auto"` en `config.json`, las sesiones locales de
+bash y zsh cargan un arranque generado por Arka que emite OSC 7 (directorio
+actual) y OSC 133 (límites de prompt y comando). Está **apagada por defecto**,
+solo afecta a terminales locales y **no modifica tus dotfiles**: los archivos
+viven en el directorio de datos. Para desactivarla, borra la clave o pon
+`null`. Ver [`configuration.md`](configuration.md).
+
 ### Chat y terminal real
 
 Cada pestaña tiene dos modos sobre la misma sesión:
@@ -302,16 +309,18 @@ detección.
 
 El objetivo es siempre la pestaña activa:
 
-- **Local**: el cwd se actualiza por **OSC 7** si tu shell lo emite. Si no, se
-  usa el directorio de trabajo del proceso (donde se lanzó Arka) o el directorio
+- **Local**: el cwd se actualiza por **OSC 7** si tu shell lo emite, o de forma
+  automática si activas `shell_integration: "auto"` en bash/zsh. Si no, se usa
+  el directorio de trabajo del proceso (donde se lanzó Arka) o el directorio
   actual cuando no hay pestaña.
 - **Remoto**: también se escucha OSC 7. Sin OSC 7, el path cae a `.`, es decir,
   el home del usuario SSH. La inspección ejecuta `git -C <path>` en el servidor,
   con timeout; el servidor debe tener `git` instalado.
 
-Arka no instala shell integration automáticamente. Si tu prompt no emite OSC 7,
-el cwd remoto puede quedarse en el home hasta que lo configures en tu shell.
-Esto solo afecta al contexto mostrado, no a la terminal.
+En remoto, Arka no instala shell integration: si tu prompt no emite OSC 7, el
+cwd remoto puede quedarse en el home hasta que lo configures en tu shell. Esto
+solo afecta al contexto mostrado, no a la terminal. La integración automática
+(`shell_integration: "auto"`) es solo para terminales locales de bash/zsh.
 
 ## 8. Snippets
 
@@ -469,11 +478,11 @@ Revisa, por este orden:
 - Reenvío local `-L` desde el panel «Reenvíos»; `-R` y SOCKS no soportados.
 - Sin jump host (en desarrollo).
 - La búsqueda cubre el chat, no el grid del terminal real.
-- La shell integration solo consume OSC 133 si tu shell/tmux lo emite; Arka no
-  lo inyecta automáticamente.
+- La shell integration OSC 133 se consume si tu shell/tmux lo emite o si
+  activas `shell_integration: "auto"` (solo bash/zsh locales).
 - La UI de worktrees/submodules está en desarrollo; el núcleo git ya existe.
-- Sin instalación automática de shell integration (OSC 7); el cwd puede quedar
-  desactualizado o caer al home remoto.
+- La integración automática de OSC 7 es opt-in, solo en terminales locales de
+  bash/zsh; en remoto el cwd puede quedar desactualizado o caer al home.
 - El replay de SSH abre una shell nueva: no se conserva el estado del proceso
   remoto.
 - Las claves privadas con passphrase necesitan el agente SSH; no hay prompt de

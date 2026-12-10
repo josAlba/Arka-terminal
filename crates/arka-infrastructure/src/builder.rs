@@ -23,7 +23,7 @@ use crate::{
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
     instance_lock::{InstanceLock, InstanceLockError},
     known_hosts_info::FileKnownHostsInspector,
-    local_terminal::LocalPtyBackend,
+    local_terminal::{LocalPtyBackend, LocalTerminalOptions, ShellIntegration},
     metrics::SystemMetricsProbe,
     paths::ensure_data_dir_at,
     port_forward::RusshPortForwarder,
@@ -330,6 +330,24 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         }
     }
     trace.mark("retention");
+    // Opt-in bash/zsh integration (ARK-604). Every generated file lives in the
+    // data directory; the user's dotfiles are never modified and remote shells
+    // are untouched. A failure only warns and keeps the historical behavior.
+    let shell_integration = if config.shell_integration {
+        match ShellIntegration::install(&data_dir) {
+            Ok(integration) => Some(integration),
+            Err(error) => {
+                warnings.push(format!(
+                    "No se pudo preparar la integración automática del shell ({error}); se abre \
+                     el terminal local sin ella."
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    trace.mark("shell-integration");
     // The SSH adapter reads its policy from the environment when it is built.
     // A policy coming from `config.json` is bridged here, before construction;
     // the environment always wins when it is already set.
@@ -358,7 +376,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let ssh_manager: Arc<dyn SshConnectionManager> = concrete_manager;
 
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
-        Arc::new(LocalPtyBackend::new()),
+        Arc::new(LocalPtyBackend::with_options(LocalTerminalOptions { shell_integration })),
         Arc::new(SshTerminalBackend::new(Arc::clone(&ssh_manager))),
     ));
     // Metrics reuse the same connection manager as the terminal: one transport
