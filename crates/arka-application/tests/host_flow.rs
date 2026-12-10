@@ -9,18 +9,20 @@ use std::{
 };
 
 use arka_application::{
-    Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
-    DeleteSnippet, Dependencies, DuplicateHost, ExportVault, FileTransfer, FileTransferError,
-    GetHost, GetKnownHostKeys, GetProfile, GetSession, GitBranch, GitBranches, GitCheckout,
-    GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError, GitStage, GitStatus, GitUnstage,
-    HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault, ImportedHost,
-    InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
-    ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository,
-    QuickConnect, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
-    SecretError, SecretStore, SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir,
-    SftpRead, SftpRename, SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter,
-    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet,
-    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
+    ActiveForward, Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet,
+    DeleteHost, DeleteSnippet, Dependencies, DuplicateHost, ExportVault, FileTransfer,
+    FileTransferError, ForwardError, ForwardHandle, ForwardId, ForwardList, ForwardRule,
+    ForwardStart, ForwardStop, GetHost, GetKnownHostKeys, GetProfile, GetSession, GitBranch,
+    GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError,
+    GitStage, GitStatus, GitUnstage, HostRepository, IdGenerator, ImportReport, ImportSshConfig,
+    ImportVault, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError,
+    KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal,
+    PortForwarder, ProbeError, ProfileRepository, QuickConnect, RemoteAuth, RemoteEntry,
+    RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
+    SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir, SftpRead, SftpRename,
+    SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend,
+    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet, VaultDocument,
+    VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
     WorkspaceInspector,
 };
 use arka_domain::{
@@ -507,6 +509,57 @@ impl FileTransfer for FakeFileTransfer {
     }
 }
 
+/// In-memory forward registry: assigns sequential ids and records the host and
+/// rule, so the command layer can be asserted without touching the network.
+#[derive(Default)]
+struct FakePortForwarder {
+    active: Mutex<Vec<ActiveForward>>,
+    next_id: AtomicU64,
+    failure: Mutex<Option<ForwardError>>,
+}
+
+impl FakePortForwarder {
+    fn fail_with(&self, error: ForwardError) {
+        *self.failure.lock().unwrap() = Some(error);
+    }
+
+    fn fail_if_configured(&self) -> Result<(), ForwardError> {
+        match self.failure.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn active(&self) -> Vec<ActiveForward> {
+        self.active.lock().unwrap().clone()
+    }
+}
+
+impl PortForwarder for FakePortForwarder {
+    fn start(&self, host: &Host, rule: ForwardRule) -> Result<ForwardHandle, ForwardError> {
+        self.fail_if_configured()?;
+        let id = ForwardId::new(self.next_id.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+        let handle = ForwardHandle::new(id);
+        self.active.lock().unwrap().push(ActiveForward { handle, host_id: host.id(), rule });
+        Ok(handle)
+    }
+
+    fn stop(&self, handle: ForwardHandle) -> Result<(), ForwardError> {
+        self.fail_if_configured()?;
+        let mut active = self.active.lock().unwrap();
+        let before = active.len();
+        active.retain(|forward| forward.handle != handle);
+        if active.len() == before {
+            return Err(ForwardError::NotFound(handle.id));
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<ActiveForward> {
+        self.active()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -524,6 +577,7 @@ struct Fixture {
     vault: Arc<MemoryVault>,
     git_ops: Arc<FakeGitOps>,
     file_transfer: Arc<FakeFileTransfer>,
+    port_forwarder: Arc<FakePortForwarder>,
 }
 
 fn fixture() -> Fixture {
@@ -542,6 +596,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
     let known_hosts = Arc::new(FakeKnownHosts::default());
     let git_ops = Arc::new(FakeGitOps::default());
     let file_transfer = Arc::new(FakeFileTransfer::default());
+    let port_forwarder = Arc::new(FakePortForwarder::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -562,6 +617,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         vault: vault.clone(),
         git_ops: git_ops.clone(),
         file_transfer: file_transfer.clone(),
+        port_forwarder: port_forwarder.clone(),
     });
 
     Fixture {
@@ -577,6 +633,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         vault,
         git_ops,
         file_transfer,
+        port_forwarder,
     }
 }
 
@@ -1829,6 +1886,106 @@ fn sftp_errors_are_surfaced_as_spanish_application_errors() {
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// TCP port forwarding (ARK-110)
+// ---------------------------------------------------------------------------
+
+fn local_forward_rule() -> ForwardRule {
+    ForwardRule::Local {
+        bind: "127.0.0.1".into(),
+        bind_port: 8080,
+        target_host: "db.internal".into(),
+        target_port: 5432,
+    }
+}
+
+#[test]
+fn forward_start_lists_and_stops_the_rule() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let handle =
+        fixture.app.dispatch(ForwardStart { host_id: id, rule: local_forward_rule() }).unwrap();
+
+    let active = fixture.app.dispatch(ForwardList).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].handle, handle);
+    assert_eq!(active[0].host_id, id);
+    assert_eq!(active[0].rule, local_forward_rule());
+
+    fixture.app.dispatch(ForwardStop { handle }).unwrap();
+    assert!(fixture.app.dispatch(ForwardList).unwrap().is_empty());
+}
+
+#[test]
+fn forward_start_rejects_an_invalid_rule_before_the_adapter() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let rule = ForwardRule::Local {
+        bind: "0.0.0.0".into(),
+        bind_port: 8080,
+        target_host: "db.internal".into(),
+        target_port: 5432,
+    };
+
+    let error = fixture.app.dispatch(ForwardStart { host_id: id, rule }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("loopback"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(fixture.port_forwarder.active().is_empty());
+}
+
+#[test]
+fn forward_adapter_errors_are_surfaced_as_spanish_application_errors() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    fixture.port_forwarder.fail_with(ForwardError::Unsupported("reenvío remoto (-R)".into()));
+
+    let error =
+        fixture.app.dispatch(ForwardStart { host_id: id, rule: local_forward_rule() }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no soportado"), "mensaje inesperado: {message}");
+            assert!(message.contains("remoto"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
+fn forward_stop_of_an_unknown_handle_reports_the_error() {
+    let fixture = fixture();
+    let handle = ForwardHandle::new(ForwardId::new(99));
+
+    let error = fixture.app.dispatch(ForwardStop { handle }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no existe el reenvío 99"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
+fn forward_start_on_unknown_host_returns_not_found() {
+    let fixture = fixture();
+    let unknown = HostId::new();
+
+    let error = fixture
+        .app
+        .dispatch(ForwardStart { host_id: unknown, rule: local_forward_rule() })
+        .unwrap_err();
+
+    assert!(matches!(error, arka_application::ApplicationError::HostNotFound(id) if id == unknown));
+    assert!(fixture.port_forwarder.active().is_empty());
 }
 
 // Small convenience used by one test.

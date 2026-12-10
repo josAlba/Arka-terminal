@@ -25,6 +25,7 @@ pub mod known_hosts_info;
 pub mod local_terminal;
 pub mod metrics;
 pub mod paths;
+pub mod port_forward;
 pub mod remote_git;
 pub mod secrets;
 pub mod sftp;
@@ -53,6 +54,7 @@ pub use metrics::SystemMetricsProbe;
 pub use paths::{
     data_dir, database_path, default_data_dir, ensure_data_dir, ensure_data_dir_at, secrets_path,
 };
+pub use port_forward::RusshPortForwarder;
 pub use remote_git::SshRemoteGitInspector;
 pub use secrets::{FallbackSecretStore, FileSecretStore};
 pub use sftp::RusshSftpTransfer;

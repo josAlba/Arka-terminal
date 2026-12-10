@@ -5,24 +5,26 @@ use crate::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
         DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
-        DuplicateHostHandler, ExportVault, ExportVaultHandler, GitBranches, GitBranchesHandler,
-        GitCheckout, GitCheckoutHandler, GitCommit, GitCommitHandler, GitDiff, GitDiffHandler,
-        GitStage, GitStageHandler, GitStatus, GitStatusHandler, GitUnstage, GitUnstageHandler,
-        ImportSshConfig, ImportSshConfigHandler, ImportVault, ImportVaultHandler,
-        InspectRemoteWorkspace, InspectRemoteWorkspaceHandler, InspectWorkspace,
-        InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect,
-        QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler,
-        SetFavoriteHost, SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler, SftpList,
-        SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler, SftpRename,
-        SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler,
+        DuplicateHostHandler, ExportVault, ExportVaultHandler, ForwardList, ForwardListHandler,
+        ForwardStart, ForwardStartHandler, ForwardStop, ForwardStopHandler, GitBranches,
+        GitBranchesHandler, GitCheckout, GitCheckoutHandler, GitCommit, GitCommitHandler, GitDiff,
+        GitDiffHandler, GitStage, GitStageHandler, GitStatus, GitStatusHandler, GitUnstage,
+        GitUnstageHandler, ImportSshConfig, ImportSshConfigHandler, ImportVault,
+        ImportVaultHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
+        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
+        QuickConnect, QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile,
+        SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler,
+        SftpList, SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler,
+        SftpRename, SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler,
         UpdateSnippet, UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
         Clock, FileTransfer, GitOperations, HostRepository, IdGenerator, KnownHostsInspector,
-        MetricsProbe, ProfileRepository, RemoteWorkspaceInspector, SecretStore, SessionRepository,
-        SnippetRepository, SshConfigImporter, TerminalBackend, VaultStore, WorkspaceInspector,
+        MetricsProbe, PortForwarder, ProfileRepository, RemoteWorkspaceInspector, SecretStore,
+        SessionRepository, SnippetRepository, SshConfigImporter, TerminalBackend, VaultStore,
+        WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
@@ -49,6 +51,7 @@ pub struct Dependencies {
     pub vault: Arc<dyn VaultStore>,
     pub git_ops: Arc<dyn GitOperations>,
     pub file_transfer: Arc<dyn FileTransfer>,
+    pub port_forwarder: Arc<dyn PortForwarder>,
 }
 
 /// Composition root for the CQRS buses.
@@ -59,6 +62,7 @@ pub struct Application {
     metrics: Arc<dyn MetricsProbe>,
     inspector: Arc<dyn WorkspaceInspector>,
     file_transfer: Arc<dyn FileTransfer>,
+    port_forwarder: Arc<dyn PortForwarder>,
 }
 
 impl Application {
@@ -173,6 +177,14 @@ impl Application {
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.file_transfer),
         ));
+        commands.register::<ForwardStart, _>(ForwardStartHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.port_forwarder),
+        ));
+        commands
+            .register::<ForwardStop, _>(ForwardStopHandler::new(Arc::clone(&deps.port_forwarder)));
+        commands
+            .register::<ForwardList, _>(ForwardListHandler::new(Arc::clone(&deps.port_forwarder)));
         commands.register::<CreateSnippet, _>(CreateSnippetHandler::new(
             Arc::clone(&deps.snippets),
             Arc::clone(&deps.clock),
@@ -226,6 +238,7 @@ impl Application {
             metrics: deps.metrics,
             inspector: deps.inspector,
             file_transfer: deps.file_transfer,
+            port_forwarder: deps.port_forwarder,
         }
     }
 
@@ -255,6 +268,11 @@ impl Application {
     #[must_use]
     pub fn file_transfer(&self) -> &Arc<dyn FileTransfer> {
         &self.file_transfer
+    }
+
+    #[must_use]
+    pub fn port_forwarder(&self) -> &Arc<dyn PortForwarder> {
+        &self.port_forwarder
     }
 
     #[must_use]

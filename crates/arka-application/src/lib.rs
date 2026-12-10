@@ -25,14 +25,16 @@ pub use error::ApplicationError;
 pub use osc133::{Osc133Event, Osc133Parser};
 pub use osc7::{CwdUpdate, Osc7Parser};
 pub use ports::{
-    clamp_read_limit, validate_remote_path, Clock, FileTransfer, FileTransferError, GitBranch,
-    GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, ImportedHost,
-    KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe, MetricsTarget,
-    ProbeError, ProfileRepository, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector,
-    RepositoryError, SecretError, SecretStore, SessionRepository, SnippetRepository,
-    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
-    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
-    WorkspaceInspector, DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT, VAULT_VERSION,
+    clamp_read_limit, validate_forward_rule, validate_remote_path, ActiveForward, Clock,
+    FileTransfer, FileTransferError, ForwardError, ForwardHandle, ForwardId, ForwardRule,
+    GitBranch, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
+    ImportedHost, KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe,
+    MetricsTarget, PortForwarder, ProbeError, ProfileRepository, RemoteAuth, RemoteEntry,
+    RemoteWorkspaceInspector, RepositoryError, SecretError, SecretStore, SessionRepository,
+    SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend, TerminalError,
+    TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet,
+    VaultStore, WorkspaceError, WorkspaceInspector, DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT,
+    VAULT_VERSION,
 };
 pub use queries::*;
 pub use ssh_manager::{

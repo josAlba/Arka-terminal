@@ -11,12 +11,14 @@ use arka_domain::{
 use crate::{
     error::ApplicationError,
     ports::{
-        clamp_read_limit, validate_remote_path, Clock, FileTransfer, FileTransferError, GitBranch,
+        clamp_read_limit, validate_forward_rule, validate_remote_path, ActiveForward, Clock,
+        FileTransfer, FileTransferError, ForwardError, ForwardHandle, ForwardRule, GitBranch,
         GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, MetricsProbe,
-        MetricsTarget, ProfileRepository, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector,
-        SecretStore, SessionRepository, SnippetRepository, SshConfigImporter, TerminalBackend,
-        TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile,
-        VaultSnippet, VaultStore, WorkspaceInspector, DEFAULT_FILE_READ_LIMIT, VAULT_VERSION,
+        MetricsTarget, PortForwarder, ProfileRepository, RemoteAuth, RemoteEntry,
+        RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
+        SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, VaultDocument, VaultError,
+        VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceInspector,
+        DEFAULT_FILE_READ_LIMIT, VAULT_VERSION,
     },
     views::HostView,
 };
@@ -1687,6 +1689,95 @@ impl CommandHandler<SftpDelete> for SftpDeleteHandler {
         validate_remote_path(&command.path).map_err(transfer_error)?;
         let host = load_host(self.hosts.as_ref(), command.host_id)?;
         self.transfer.delete(&host, &command.path, command.is_dir).map_err(transfer_error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP port forwarding (ARK-110)
+// ---------------------------------------------------------------------------
+
+/// Maps an adapter forward failure into the command error surface.
+fn forward_error(error: ForwardError) -> ApplicationError {
+    ApplicationError::InvalidInput(error.to_string())
+}
+
+/// Starts a local or remote TCP forward over a saved host's shared transport.
+#[derive(Debug, Clone)]
+pub struct ForwardStart {
+    pub host_id: HostId,
+    pub rule: ForwardRule,
+}
+
+impl Command for ForwardStart {
+    type Output = ForwardHandle;
+}
+
+pub struct ForwardStartHandler {
+    hosts: Arc<dyn HostRepository>,
+    forwarder: Arc<dyn PortForwarder>,
+}
+
+impl ForwardStartHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, forwarder: Arc<dyn PortForwarder>) -> Self {
+        Self { hosts, forwarder }
+    }
+}
+
+impl CommandHandler<ForwardStart> for ForwardStartHandler {
+    fn handle(&self, command: ForwardStart) -> Result<ForwardHandle, ApplicationError> {
+        validate_forward_rule(&command.rule).map_err(forward_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.forwarder.start(&host, command.rule).map_err(forward_error)
+    }
+}
+
+/// Stops a forward previously returned by [`ForwardStart`].
+#[derive(Debug, Clone, Copy)]
+pub struct ForwardStop {
+    pub handle: ForwardHandle,
+}
+
+impl Command for ForwardStop {
+    type Output = ();
+}
+
+pub struct ForwardStopHandler {
+    forwarder: Arc<dyn PortForwarder>,
+}
+
+impl ForwardStopHandler {
+    pub fn new(forwarder: Arc<dyn PortForwarder>) -> Self {
+        Self { forwarder }
+    }
+}
+
+impl CommandHandler<ForwardStop> for ForwardStopHandler {
+    fn handle(&self, command: ForwardStop) -> Result<(), ApplicationError> {
+        self.forwarder.stop(command.handle).map_err(forward_error)
+    }
+}
+
+/// Lists every forward currently owned by the adapter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardList;
+
+impl Command for ForwardList {
+    type Output = Vec<ActiveForward>;
+}
+
+pub struct ForwardListHandler {
+    forwarder: Arc<dyn PortForwarder>,
+}
+
+impl ForwardListHandler {
+    pub fn new(forwarder: Arc<dyn PortForwarder>) -> Self {
+        Self { forwarder }
+    }
+}
+
+impl CommandHandler<ForwardList> for ForwardListHandler {
+    fn handle(&self, _command: ForwardList) -> Result<Vec<ActiveForward>, ApplicationError> {
+        Ok(self.forwarder.list())
     }
 }
 

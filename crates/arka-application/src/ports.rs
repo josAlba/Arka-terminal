@@ -507,6 +507,180 @@ pub trait FileTransfer: Send + Sync {
     fn delete(&self, host: &Host, path: &str, is_dir: bool) -> Result<(), FileTransferError>;
 }
 
+// ---------------------------------------------------------------------------
+// TCP port forwarding (ARK-110)
+// ---------------------------------------------------------------------------
+
+/// Direction and endpoints of one TCP forwarding rule.
+///
+/// `Local` listens on this machine and tunnels every accepted connection to
+/// `target_host:target_port` through the SSH server (`ssh -L`). `Remote` asks
+/// the SSH server to listen and connect back to the local target (`ssh -R`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardRule {
+    Local { bind: String, bind_port: u16, target_host: String, target_port: u16 },
+    Remote { bind: String, bind_port: u16, target_host: String, target_port: u16 },
+}
+
+impl ForwardRule {
+    /// Address the listener binds (locally for `Local`, on the server for `Remote`).
+    #[must_use]
+    pub fn bind(&self) -> &str {
+        match self {
+            Self::Local { bind, .. } | Self::Remote { bind, .. } => bind,
+        }
+    }
+
+    /// Port the listener binds.
+    #[must_use]
+    pub const fn bind_port(&self) -> u16 {
+        match self {
+            Self::Local { bind_port, .. } | Self::Remote { bind_port, .. } => *bind_port,
+        }
+    }
+
+    /// Host the tunneled connection is sent to.
+    #[must_use]
+    pub fn target_host(&self) -> &str {
+        match self {
+            Self::Local { target_host, .. } | Self::Remote { target_host, .. } => target_host,
+        }
+    }
+
+    /// Port the tunneled connection is sent to.
+    #[must_use]
+    pub const fn target_port(&self) -> u16 {
+        match self {
+            Self::Local { target_port, .. } | Self::Remote { target_port, .. } => *target_port,
+        }
+    }
+}
+
+/// Stable identifier for one live forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ForwardId(u64);
+
+impl ForwardId {
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for ForwardId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Opaque handle returned by [`PortForwarder::start`].
+///
+/// The handle only carries the identity: the rule and host are reported by
+/// [`PortForwarder::list`], so a stopped forward can never be resumed by
+/// guessing a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ForwardHandle {
+    pub id: ForwardId,
+}
+
+impl ForwardHandle {
+    #[must_use]
+    pub const fn new(id: ForwardId) -> Self {
+        Self { id }
+    }
+}
+
+/// One forward currently owned by the adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveForward {
+    pub handle: ForwardHandle,
+    pub host_id: HostId,
+    pub rule: ForwardRule,
+}
+
+/// Failure while starting, stopping or listing a forward.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ForwardError {
+    #[error("regla de reenvío inválida: {0}")]
+    InvalidRule(String),
+    #[error("reenvío no soportado: {0}")]
+    Unsupported(String),
+    #[error("no existe el reenvío {0}")]
+    NotFound(ForwardId),
+    #[error("error de reenvío: {0}")]
+    Backend(String),
+}
+
+/// Whether `bind` stays on this machine.
+fn is_loopback_bind(bind: &str) -> bool {
+    let bind = bind.trim();
+    bind == "localhost"
+        || bind.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+/// Validates a forwarding rule before it reaches the adapter.
+///
+/// Ports must be non-zero, both hosts must be non-empty and free of NUL bytes,
+/// and a local rule may only bind a loopback address: exposing a tunnel to the
+/// network has to be a deliberate future opt-in, not the default.
+///
+/// # Errors
+///
+/// Returns [`ForwardError::InvalidRule`] with a Spanish reason.
+pub fn validate_forward_rule(rule: &ForwardRule) -> Result<(), ForwardError> {
+    let bind = rule.bind().trim();
+    let target = rule.target_host().trim();
+
+    if bind.is_empty() {
+        return Err(ForwardError::InvalidRule(
+            "la dirección de escucha no puede estar vacía".to_owned(),
+        ));
+    }
+    if target.is_empty() {
+        return Err(ForwardError::InvalidRule(
+            "el host de destino no puede estar vacío".to_owned(),
+        ));
+    }
+    if rule.bind().contains('\0') || rule.target_host().contains('\0') {
+        return Err(ForwardError::InvalidRule(
+            "la regla de reenvío no puede contener bytes nulos".to_owned(),
+        ));
+    }
+    if rule.bind_port() == 0 {
+        return Err(ForwardError::InvalidRule(
+            "el puerto de escucha debe ser distinto de 0".to_owned(),
+        ));
+    }
+    if rule.target_port() == 0 {
+        return Err(ForwardError::InvalidRule(
+            "el puerto de destino debe ser distinto de 0".to_owned(),
+        ));
+    }
+    if matches!(rule, ForwardRule::Local { .. }) && !is_loopback_bind(bind) {
+        return Err(ForwardError::InvalidRule(format!(
+            "la escucha local debe usar una dirección loopback (127.0.0.1, ::1 o localhost): {bind}"
+        )));
+    }
+    Ok(())
+}
+
+/// Manages TCP port forwards over a host's shared SSH transport.
+///
+/// Adapters validate the rule, keep at most one bounded worker per forward and
+/// stop forwarding as soon as [`PortForwarder::stop`] returns. Remote
+/// forwarding may report [`ForwardError::Unsupported`] while the transport
+/// does not expose the server-initiated channels.
+pub trait PortForwarder: Send + Sync {
+    fn start(&self, host: &Host, rule: ForwardRule) -> Result<ForwardHandle, ForwardError>;
+    fn stop(&self, handle: ForwardHandle) -> Result<(), ForwardError>;
+    fn list(&self) -> Vec<ActiveForward>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +823,91 @@ mod tests {
     fn default_limit_is_four_mebibytes() {
         assert_eq!(DEFAULT_FILE_READ_LIMIT, 4 * 1024 * 1024);
         assert_eq!(MAX_FILE_READ_LIMIT, 16 * 1024 * 1024);
+    }
+
+    fn local(bind: &str, bind_port: u16, target_host: &str, target_port: u16) -> ForwardRule {
+        ForwardRule::Local {
+            bind: bind.to_owned(),
+            bind_port,
+            target_host: target_host.to_owned(),
+            target_port,
+        }
+    }
+
+    fn remote(bind: &str, bind_port: u16, target_host: &str, target_port: u16) -> ForwardRule {
+        ForwardRule::Remote {
+            bind: bind.to_owned(),
+            bind_port,
+            target_host: target_host.to_owned(),
+            target_port,
+        }
+    }
+
+    #[test]
+    fn accepts_a_loopback_local_rule() {
+        for bind in ["127.0.0.1", "localhost", "::1"] {
+            assert!(
+                validate_forward_rule(&local(bind, 8080, "db.internal", 5432)).is_ok(),
+                "{bind} debería ser una escucha loopback válida"
+            );
+        }
+    }
+
+    #[test]
+    fn local_forwarding_rejects_a_network_wide_bind() {
+        let error = validate_forward_rule(&local("0.0.0.0", 8080, "db.internal", 5432))
+            .expect_err("0.0.0.0 no es loopback");
+
+        assert!(
+            matches!(error, ForwardError::InvalidRule(ref reason) if reason.contains("loopback"))
+        );
+    }
+
+    #[test]
+    fn rejects_zero_ports() {
+        let error = validate_forward_rule(&local("127.0.0.1", 0, "db.internal", 5432))
+            .expect_err("el puerto de escucha no puede ser 0");
+        assert!(
+            matches!(error, ForwardError::InvalidRule(ref reason) if reason.contains("escucha"))
+        );
+
+        let error = validate_forward_rule(&local("127.0.0.1", 8080, "db.internal", 0))
+            .expect_err("el puerto de destino no puede ser 0");
+        assert!(
+            matches!(error, ForwardError::InvalidRule(ref reason) if reason.contains("destino"))
+        );
+    }
+
+    #[test]
+    fn rejects_empty_hosts() {
+        assert!(validate_forward_rule(&local("   ", 8080, "db.internal", 5432)).is_err());
+        assert!(validate_forward_rule(&local("127.0.0.1", 8080, "  ", 5432)).is_err());
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_hosts() {
+        let error = validate_forward_rule(&local("127.0.0.1", 8080, "db\0internal", 5432))
+            .expect_err("NUL no es válido");
+        assert!(matches!(error, ForwardError::InvalidRule(ref reason) if reason.contains("nulos")));
+    }
+
+    #[test]
+    fn remote_rules_skip_the_loopback_restriction() {
+        // The bind address lives on the server, so a non-loopback value is
+        // allowed by validation; the adapter still reports it as unsupported.
+        assert!(validate_forward_rule(&remote("0.0.0.0", 8080, "127.0.0.1", 3000)).is_ok());
+        assert!(validate_forward_rule(&remote("127.0.0.1", 0, "127.0.0.1", 3000)).is_err());
+    }
+
+    #[test]
+    fn handle_identity_is_the_forward_id() {
+        let first = ForwardHandle::new(ForwardId::new(7));
+        let same = ForwardHandle::new(ForwardId::new(7));
+        let other = ForwardHandle::new(ForwardId::new(8));
+
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_eq!(first.id.value(), 7);
+        assert_eq!(first.id.to_string(), "7");
     }
 }

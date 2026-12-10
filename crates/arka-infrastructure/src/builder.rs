@@ -6,9 +6,9 @@ use std::{
 
 use arka_application::{
     Application, Dependencies, FileTransfer, GitOperations, KnownHostsInspector, MetricsProbe,
-    ProbeError, RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
-    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, VaultStore,
-    WorkspaceInspector,
+    PortForwarder, ProbeError, RemoteWorkspaceInspector, RepositoryError, SecretError,
+    SshConfigImporter, SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent,
+    TerminalSpec, VaultStore, WorkspaceInspector,
 };
 use arka_domain::SessionId;
 use thiserror::Error;
@@ -23,6 +23,7 @@ use crate::{
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
     paths::ensure_data_dir_at,
+    port_forward::RusshPortForwarder,
     remote_git::SshRemoteGitInspector,
     secrets::fallback_store,
     sftp::RusshSftpTransfer,
@@ -245,6 +246,9 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // SFTP reuses the same transport as the terminal and metrics (ARK-111).
     let file_transfer: Arc<dyn FileTransfer> =
         Arc::new(RusshSftpTransfer::new(Arc::clone(&russh_manager)));
+    // Local TCP forwarding reuses the same transport (ARK-110).
+    let port_forwarder: Arc<dyn PortForwarder> =
+        Arc::new(RusshPortForwarder::new(Arc::clone(&russh_manager)));
     // Reads only host/port/user/key-path from `~/.ssh/config`; no secrets.
     let ssh_config: Arc<dyn SshConfigImporter> = Arc::new(FileSshConfigImporter::new());
     // Read-only look at `~/.ssh/known_hosts`: public fingerprints for the editor.
@@ -272,6 +276,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         vault,
         git_ops,
         file_transfer,
+        port_forwarder,
     });
 
     Ok(ArkaRuntime {
