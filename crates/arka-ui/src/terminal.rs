@@ -108,24 +108,107 @@ pub enum ChatRole {
     System,
 }
 
+/// A block of chat output longer than this many lines starts collapsed.
+pub const COLLAPSE_MAX_LINES: usize = 20;
+
+/// A block of chat output longer than this many characters starts collapsed.
+pub const COLLAPSE_MAX_CHARS: usize = 4_000;
+
+/// How long the “¿Seguro?” guard stays armed for a destructive re-run.
+pub const RERUN_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
+    /// Exact line sent to the session, kept for `ChatRole::You` blocks so the
+    /// re-run button replays what was typed and not a re-rendered copy.
+    pub command: Option<String>,
+    /// Whether a long `ChatRole::Terminal` block hides its output behind
+    /// “Ver más”. Short blocks ignore the flag.
+    pub collapsed: bool,
 }
 
 impl ChatMessage {
     fn system(text: impl Into<String>) -> Self {
-        Self { role: ChatRole::System, text: text.into() }
+        Self { role: ChatRole::System, text: text.into(), command: None, collapsed: false }
     }
 
     fn user(text: impl Into<String>) -> Self {
-        Self { role: ChatRole::You, text: text.into() }
+        let text = text.into();
+        Self { role: ChatRole::You, command: Some(text.clone()), text, collapsed: false }
     }
 
     fn terminal(text: impl Into<String>) -> Self {
-        Self { role: ChatRole::Terminal, text: text.into() }
+        let text = text.into();
+        let collapsed = is_long_output(&text);
+        Self { role: ChatRole::Terminal, text, command: None, collapsed }
     }
+}
+
+/// Whether chat text is long enough to start collapsed.
+///
+/// The character limit counts `char`s, not bytes, so a block of accented text
+/// is not collapsed twice as early as the budget suggests. The byte length is
+/// only a cheap pre-check.
+#[must_use]
+pub fn is_long_output(text: &str) -> bool {
+    if text.lines().count() > COLLAPSE_MAX_LINES {
+        return true;
+    }
+    text.len() > COLLAPSE_MAX_CHARS && text.chars().count() > COLLAPSE_MAX_CHARS
+}
+
+/// First [`COLLAPSE_MAX_LINES`] lines (and at most [`COLLAPSE_MAX_CHARS`]
+/// characters) of a long block, with a trailing ellipsis when anything was
+/// hidden. The stored message keeps the full text, so copy still copies it all.
+#[must_use]
+pub fn collapsed_preview(text: &str) -> String {
+    let mut preview = String::new();
+    let mut dropped = false;
+    for (index, line) in text.lines().enumerate() {
+        if index >= COLLAPSE_MAX_LINES {
+            dropped = true;
+            break;
+        }
+        if index > 0 {
+            preview.push('\n');
+        }
+        preview.push_str(line);
+    }
+    if preview.chars().count() > COLLAPSE_MAX_CHARS {
+        preview = preview.chars().take(COLLAPSE_MAX_CHARS).collect();
+        dropped = true;
+    }
+    if dropped {
+        preview.push('…');
+    }
+    preview
+}
+
+/// Label of the expand button, with the total line count of the hidden block.
+#[must_use]
+pub fn expand_label(lines: usize) -> String {
+    if lines == 1 {
+        "Ver más (1 línea)".to_owned()
+    } else {
+        format!("Ver más ({lines} líneas)")
+    }
+}
+
+/// Cheap heuristic for commands that can destroy data when replayed.
+///
+/// It lowercases the command and looks for a short list of dangerous
+/// substrings. It is intentionally conservative: a false positive only costs
+/// one extra click, which is cheaper than replaying `rm -rf` by accident. It
+/// does not try to parse the shell, so whitespace variants such as `rm  -rf`
+/// are not detected; a shell parser is out of scope for a chat affordance.
+#[must_use]
+pub fn is_destructive(command: &str) -> bool {
+    const DESTRUCTIVE: [&str; 6] =
+        ["rm -rf", "mkfs", "shutdown", "reboot", "git reset --hard", "dd if="];
+    let lower = command.to_lowercase();
+    DESTRUCTIVE.iter().any(|needle| lower.contains(needle))
 }
 
 #[derive(Default)]
@@ -174,6 +257,45 @@ struct Selection {
     selecting: bool,
 }
 
+/// Destructive command waiting for the second click of the re-run guard.
+#[derive(Debug, Clone)]
+struct PendingRerun {
+    command: String,
+    expires: Instant,
+}
+
+/// Why a command cannot be re-run right now, or `None` when the session is
+/// ready. A `Reconnecting` tab keeps its channel alive but cannot take input,
+/// so the click is reported in the chat instead of being dropped silently.
+#[must_use]
+fn rerun_block_reason(status: TabStatus, command: &str) -> Option<String> {
+    match status {
+        TabStatus::Connected => None,
+        TabStatus::Connecting => {
+            Some(format!("No se puede reejecutar «{command}»: la sesión aún está conectando."))
+        }
+        TabStatus::Reconnecting => Some(format!(
+            "No se puede reejecutar «{command}»: la sesión está reconectando. Espera a que vuelva."
+        )),
+        TabStatus::Closed => {
+            Some(format!("No se puede reejecutar «{command}»: la sesión está cerrada."))
+        }
+        TabStatus::Failed => {
+            Some(format!("No se puede reejecutar «{command}»: la sesión terminó con error."))
+        }
+    }
+}
+
+/// Whether a click still needs the “¿Seguro?” confirmation.
+///
+/// The first click on a destructive command arms the guard; a second click on
+/// the same command before the deadline sends. A different command or an
+/// expired deadline starts over.
+#[must_use]
+fn needs_confirmation(pending: Option<&PendingRerun>, command: &str, now: Instant) -> bool {
+    pending.is_none_or(|pending| pending.command != command || now > pending.expires)
+}
+
 pub struct SessionTab {
     pub id: SessionId,
     pub host_id: Option<HostId>,
@@ -196,6 +318,8 @@ pub struct SessionTab {
     pub key_details: Option<String>,
     pub metrics: MetricsState,
     selection: Option<Selection>,
+    /// Armed re-run confirmation for a destructive command, if any.
+    rerun_confirm: Option<PendingRerun>,
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
     utf8: ansi::Utf8Sanitizer,
@@ -239,6 +363,7 @@ impl SessionTab {
             key_details: None,
             metrics: MetricsState::new(),
             selection: None,
+            rerun_confirm: None,
             events,
             osc7: Osc7Parser::new(),
             utf8: ansi::Utf8Sanitizer::new(),
@@ -308,7 +433,14 @@ impl SessionTab {
         }
         if let Some(last) = self.chat.last_mut() {
             if last.role == ChatRole::Terminal {
+                // Collapse only when the block crosses the limit for the first
+                // time, so a block the user expanded stays expanded while more
+                // output streams in.
+                let was_long = is_long_output(&last.text);
                 last.text.push_str(text);
+                if !was_long && is_long_output(&last.text) {
+                    last.collapsed = true;
+                }
             } else {
                 self.chat.push(ChatMessage::terminal(text));
             }
@@ -342,14 +474,60 @@ impl SessionTab {
         if line.trim().is_empty() {
             return Ok(());
         }
-        self.filter.on_submit(&line);
-        self.chat.push(ChatMessage::user(line.clone()));
         if line.trim() == "clear" {
             self.chat.clear();
-            self.chat.push(ChatMessage::user(line.clone()));
         }
+        self.send_command(app, &line)
+    }
+
+    /// Shared send path for the composer and the re-run button: records the
+    /// command as a You block and writes it to the session.
+    fn send_command(&mut self, app: &Application, line: &str) -> Result<(), String> {
+        self.filter.on_submit(line);
+        self.chat.push(ChatMessage::user(line));
         app.dispatch(WriteToSession { session_id: self.id, data: format!("{line}\r").into_bytes() })
             .map_err(|error| error.to_string())
+    }
+
+    /// Re-runs a command taken from a previous You block.
+    ///
+    /// The click is ignored while the session cannot take input, and reported
+    /// in the chat instead. Destructive-looking commands need a second click
+    /// within [`RERUN_CONFIRM_WINDOW`]; the button itself turns into “¿Seguro?”
+    /// while the guard is armed, so no modal is needed.
+    fn rerun(&mut self, app: &Application, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            return;
+        }
+        if let Some(reason) = rerun_block_reason(self.status, command) {
+            self.push_system(reason);
+            return;
+        }
+        let now = Instant::now();
+        if is_destructive(command) && needs_confirmation(self.rerun_confirm.as_ref(), command, now)
+        {
+            self.rerun_confirm = Some(PendingRerun {
+                command: command.to_owned(),
+                expires: now + RERUN_CONFIRM_WINDOW,
+            });
+            return;
+        }
+        self.rerun_confirm = None;
+        if let Err(error) = self.send_command(app, command) {
+            self.push_system(format!("Error al reejecutar: {error}"));
+        }
+    }
+
+    fn apply_chat_action(&mut self, app: &Application, action: ChatAction) {
+        match action {
+            ChatAction::ToggleCollapse { index } => {
+                if let Some(message) = self.chat.get_mut(index) {
+                    message.collapsed = !message.collapsed;
+                }
+            }
+            ChatAction::Rerun { command } => self.rerun(app, &command),
+        }
     }
 
     fn send_bytes(&mut self, app: &Application, bytes: &[u8]) {
@@ -488,8 +666,18 @@ impl SessionTab {
     ) {
         self.render_alternate_hint(ui);
         self.render_search(ui);
+        let now = Instant::now();
+        if self.rerun_confirm.as_ref().is_some_and(|pending| now > pending.expires) {
+            self.rerun_confirm = None;
+        }
+        if let Some(pending) = &self.rerun_confirm {
+            // The button reverts to “Reejecutar” when the guard expires.
+            ui.ctx().request_repaint_after(pending.expires.saturating_duration_since(now));
+        }
+        let pending = self.rerun_confirm.as_ref().map(|pending| pending.command.as_str());
         let query = if self.search_open { self.search.as_str() } else { "" };
         let height = (ui.available_height() - 52.0).max(140.0);
+        let mut actions = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt(("chat", self.id.to_string()))
             .max_height(height)
@@ -497,13 +685,20 @@ impl SessionTab {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                for message in &self.chat {
+                for (index, message) in self.chat.iter().enumerate() {
                     if message_matches(&message.text, query) {
-                        render_message(ui, message, profile, accent);
+                        if let Some(action) =
+                            render_message(ui, message, index, profile, accent, pending)
+                        {
+                            actions.push(action);
+                        }
                     }
                 }
                 ui.add_space(6.0);
             });
+        for action in actions {
+            self.apply_chat_action(app, action);
+        }
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -1363,12 +1558,25 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
     out
 }
 
+/// A deferred chat interaction. Rendering never mutates the tab, so clicks are
+/// collected and applied once the scroll area has finished borrowing the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatAction {
+    /// Re-run the command of the You block at `index`.
+    Rerun { command: String },
+    /// Expand or collapse the long Terminal block at `index`.
+    ToggleCollapse { index: usize },
+}
+
 fn render_message(
     ui: &mut Ui,
     message: &ChatMessage,
+    index: usize,
     profile: Option<&ProfileView>,
     accent: Color32,
-) {
+    pending_confirm: Option<&str>,
+) -> Option<ChatAction> {
+    let mut action = None;
     match message.role {
         ChatRole::System => {
             ui.add_space(2.0);
@@ -1381,6 +1589,10 @@ fn render_message(
             ui.add_space(2.0);
         }
         ChatRole::You => {
+            // The stored command is the exact line that was sent; fall back to
+            // the rendered text for messages built without one.
+            let command = message.command.as_deref().unwrap_or(message.text.as_str());
+            let confirming = pending_confirm == Some(command);
             ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                 let (url, initials) = match profile {
                     Some(profile) => (profile.avatar_url.as_deref(), profile.initials.as_str()),
@@ -1395,14 +1607,30 @@ fn render_message(
                         ui.set_max_width((ui.available_width() * 0.72).max(160.0));
                         ui.vertical(|ui| {
                             render_linked_text(ui, &message.text, theme::TEXT);
-                            if ui.small_button("Copiar").clicked() {
-                                ui.ctx().copy_text(message.text.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Copiar").clicked() {
+                                    ui.ctx().copy_text(message.text.clone());
+                                }
+                                let label = if confirming { "¿Seguro?" } else { "Reejecutar" };
+                                let button = ui.small_button(label);
+                                let button = if confirming {
+                                    button.on_hover_text(
+                                        "Pulsa otra vez para confirmar el comando destructivo",
+                                    )
+                                } else {
+                                    button.on_hover_text("Enviar este comando otra vez al terminal")
+                                };
+                                if button.clicked() {
+                                    action =
+                                        Some(ChatAction::Rerun { command: command.to_owned() });
+                                }
+                            });
                         });
                     });
             });
         }
         ChatRole::Terminal => {
+            let long = is_long_output(&message.text);
             ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
                 theme::avatar(ui, None, ">_", Color32::from_rgb(43, 51, 64), 26.0);
                 egui::Frame::new()
@@ -1412,16 +1640,39 @@ fn render_message(
                     .show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.82).max(200.0));
                         ui.vertical(|ui| {
-                            render_linked_text(ui, &message.text, theme::TEXT);
-                            if ui.small_button("Copiar").clicked() {
-                                ui.ctx().copy_text(message.text.clone());
+                            if long && message.collapsed {
+                                render_linked_text(
+                                    ui,
+                                    &collapsed_preview(&message.text),
+                                    theme::TEXT,
+                                );
+                            } else {
+                                render_linked_text(ui, &message.text, theme::TEXT);
                             }
+                            ui.horizontal(|ui| {
+                                // Copy always takes the full block, never the
+                                // collapsed preview.
+                                if ui.small_button("Copiar").clicked() {
+                                    ui.ctx().copy_text(message.text.clone());
+                                }
+                                if long {
+                                    let label = if message.collapsed {
+                                        expand_label(message.text.lines().count())
+                                    } else {
+                                        "Ver menos".to_owned()
+                                    };
+                                    if ui.small_button(label).clicked() {
+                                        action = Some(ChatAction::ToggleCollapse { index });
+                                    }
+                                }
+                            });
                         });
                     });
             });
         }
     }
     ui.add_space(4.0);
+    action
 }
 
 /// Renders monospace chat text, turning `http(s)` URLs into Ctrl+click links.
@@ -2025,5 +2276,111 @@ mod tests {
         assert!(contains_bell(b"hola\x07mundo"));
         assert!(!contains_bell(b"sin campana"));
         assert!(!contains_bell(b"\x1b]0;titulo\x07texto"));
+    }
+
+    #[test]
+    fn long_output_collapses_by_lines_or_characters() {
+        let twenty_lines: String =
+            (0..COLLAPSE_MAX_LINES).map(|index| format!("l{index}\n")).collect();
+        assert!(!is_long_output(&twenty_lines), "20 líneas caben sin colapsar");
+
+        let twenty_one_lines: String =
+            (0..=COLLAPSE_MAX_LINES).map(|index| format!("l{index}\n")).collect();
+        assert!(is_long_output(&twenty_one_lines), "21 líneas se colapsan");
+
+        assert!(!is_long_output(&"a".repeat(COLLAPSE_MAX_CHARS)));
+        assert!(is_long_output(&"a".repeat(COLLAPSE_MAX_CHARS + 1)));
+
+        // `len` mide bytes: 2001 'á' ocupan 4002 bytes pero son 2001 caracteres.
+        assert!(!is_long_output(&"á".repeat(2_001)));
+        assert!(is_long_output(&"á".repeat(COLLAPSE_MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn collapsed_preview_keeps_twenty_lines_then_ellipsizes() {
+        let text: String = (0..25).map(|index| format!("l{index}\n")).collect();
+        let preview = collapsed_preview(&text);
+
+        assert_eq!(preview.lines().count(), COLLAPSE_MAX_LINES);
+        assert!(preview.contains("l19"));
+        assert!(!preview.contains("l20"));
+        assert!(preview.ends_with('…'), "preview inesperado: {preview}");
+    }
+
+    #[test]
+    fn collapsed_preview_caps_characters() {
+        let text = "x".repeat(COLLAPSE_MAX_CHARS + 10);
+        let preview = collapsed_preview(&text);
+
+        assert_eq!(preview.chars().count(), COLLAPSE_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+        assert_eq!(collapsed_preview("corto"), "corto");
+    }
+
+    #[test]
+    fn expand_label_uses_singular_for_one_line() {
+        assert_eq!(expand_label(1), "Ver más (1 línea)");
+        assert_eq!(expand_label(21), "Ver más (21 líneas)");
+    }
+
+    #[test]
+    fn destructive_commands_are_detected() {
+        for command in [
+            "rm -rf /tmp/x",
+            "sudo mkfs.ext4 /dev/sdb",
+            "shutdown now",
+            "reboot",
+            "git reset --hard HEAD",
+            "dd if=/dev/zero of=/dev/sda",
+        ] {
+            assert!(is_destructive(command), "{command} debería pedir confirmación");
+        }
+        for command in ["ls -la", "git status", "echo rm", "git reset --soft HEAD~1", "df -h"] {
+            assert!(!is_destructive(command), "{command} no debería pedir confirmación");
+        }
+    }
+
+    #[test]
+    fn rerunning_a_destructive_command_needs_a_second_click() {
+        let now = Instant::now();
+        let command = "rm -rf /tmp/x";
+
+        assert!(needs_confirmation(None, command, now), "el primer clic arma el aviso");
+
+        let armed =
+            PendingRerun { command: command.to_owned(), expires: now + RERUN_CONFIRM_WINDOW };
+        assert!(!needs_confirmation(Some(&armed), command, now + Duration::from_secs(1)));
+        assert!(
+            needs_confirmation(Some(&armed), command, now + Duration::from_secs(4)),
+            "el aviso caduca a los 3 s"
+        );
+        assert!(needs_confirmation(Some(&armed), "ls", now), "otro comando reinicia el aviso");
+    }
+
+    #[test]
+    fn rerun_is_blocked_while_the_session_cannot_take_input() {
+        assert_eq!(rerun_block_reason(TabStatus::Connected, "ls"), None);
+
+        let reason = rerun_block_reason(TabStatus::Reconnecting, "ls")
+            .expect("reconectar bloquea el reenvío");
+        assert!(reason.contains("reconectando"), "mensaje inesperado: {reason}");
+        assert!(rerun_block_reason(TabStatus::Connecting, "ls").is_some());
+        assert!(rerun_block_reason(TabStatus::Closed, "ls").is_some());
+        assert!(rerun_block_reason(TabStatus::Failed, "ls").is_some());
+    }
+
+    #[test]
+    fn you_messages_keep_the_exact_command() {
+        let message = ChatMessage::user("git reset --hard HEAD");
+
+        assert_eq!(message.role, ChatRole::You);
+        assert_eq!(message.command.as_deref(), Some("git reset --hard HEAD"));
+    }
+
+    #[test]
+    fn terminal_messages_start_collapsed_only_when_long() {
+        assert!(!ChatMessage::terminal("hola").collapsed);
+        assert!(ChatMessage::terminal("x".repeat(COLLAPSE_MAX_CHARS + 1)).collapsed);
+        assert_eq!(ChatMessage::terminal("hola").command, None);
     }
 }
