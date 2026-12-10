@@ -87,6 +87,9 @@ fn shell_quote(value: &str) -> String {
 
 /// One-shot remote script: emits `ARKA_*` keys for a repo and nothing for a
 /// plain directory (exit 0 either way).
+///
+/// `ARKA_UPSTREAM` is only emitted when the branch tracks something, and the
+/// divergence range is only queried in that case (ARK-608).
 fn build_script(path: &str) -> String {
     let path = shell_quote(path);
     format!(
@@ -95,11 +98,14 @@ fn build_script(path: &str) -> String {
 branch=$(git -C {path} rev-parse --abbrev-ref HEAD 2>/dev/null)
 short_head=$(git -C {path} rev-parse --short HEAD 2>/dev/null)
 dirty=$(git -C {path} status --porcelain 2>/dev/null | head -n 1)
-counts=$(git -C {path} rev-list --left-right --count "HEAD...@{{upstream}}" 2>/dev/null)
+upstream=$(git -C {path} rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null)
+counts=
+[ -z "$upstream" ] || counts=$(git -C {path} rev-list --left-right --count "HEAD...@{{upstream}}" 2>/dev/null)
 printf 'ARKA_ROOT=%s\n' "$root"
 printf 'ARKA_BRANCH=%s\n' "$branch"
 [ -z "$short_head" ] || printf 'ARKA_HEAD=%s\n' "$short_head"
 if [ -n "$dirty" ]; then printf 'ARKA_DIRTY=1\n'; else printf 'ARKA_DIRTY=0\n'; fi
+[ -z "$upstream" ] || printf 'ARKA_UPSTREAM=%s\n' "$upstream"
 [ -z "$counts" ] || printf 'ARKA_COUNTS=%s\n' "$counts"
 "#
     )
@@ -163,6 +169,7 @@ fn parse_remote_workspace(path: &str, raw: &[u8]) -> Result<WorkspaceContext, Wo
     let mut branch = None;
     let mut head = None;
     let mut dirty = None;
+    let mut upstream = None;
     let mut ahead = 0;
     let mut behind = 0;
 
@@ -177,6 +184,11 @@ fn parse_remote_workspace(path: &str, raw: &[u8]) -> Result<WorkspaceContext, Wo
             "ARKA_HEAD" => {
                 if !value.is_empty() {
                     head = Some(value.to_owned());
+                }
+            }
+            "ARKA_UPSTREAM" => {
+                if !value.is_empty() {
+                    upstream = Some(value.to_owned());
                 }
             }
             "ARKA_DIRTY" => {
@@ -213,7 +225,10 @@ fn parse_remote_workspace(path: &str, raw: &[u8]) -> Result<WorkspaceContext, Wo
     let branch = branch.filter(|branch| !branch.is_empty()).unwrap_or_else(|| "HEAD".to_owned());
     let dirty = dirty.unwrap_or(false);
 
-    Ok(WorkspaceContext::new(path, Some(GitContext::new(root, branch, head, dirty, ahead, behind))))
+    Ok(WorkspaceContext::new(
+        path,
+        Some(GitContext::new(root, branch, head, dirty, ahead, behind).with_upstream(upstream)),
+    ))
 }
 
 #[cfg(test)]
@@ -280,11 +295,22 @@ mod tests {
             format!("git -C {quoted} rev-parse --abbrev-ref HEAD"),
             format!("git -C {quoted} rev-parse --short HEAD"),
             format!("git -C {quoted} status --porcelain"),
+            format!("git -C {quoted} rev-parse --abbrev-ref --symbolic-full-name"),
             format!("git -C {quoted} rev-list --left-right --count"),
         ] {
             assert!(script.contains(&expected), "falta en el script: {expected}");
         }
         assert!(!script.contains("git -C /srv"), "el path no debe ir sin comillas");
+    }
+
+    #[test]
+    fn script_queries_divergence_only_when_an_upstream_exists() {
+        let script = build_script("/srv/app");
+        assert!(script.contains("ARKA_UPSTREAM"), "el script debe emitir el upstream");
+        assert!(
+            script.contains("[ -z \"$upstream\" ] || counts="),
+            "rev-list debe quedar condicionado al upstream"
+        );
     }
 
     #[test]
@@ -300,8 +326,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_clean_repo() {
-        let payload = b"ARKA_ROOT=/srv/app\nARKA_BRANCH=main\nARKA_HEAD=abc1234\nARKA_DIRTY=0\n";
+    fn parses_a_clean_repo_with_an_upstream() {
+        let payload = b"ARKA_ROOT=/srv/app\nARKA_BRANCH=main\nARKA_HEAD=abc1234\nARKA_DIRTY=0\nARKA_UPSTREAM=origin/main\n";
         let workspace = parse_remote_workspace("/srv/app/sub", payload).expect("repo válido");
 
         assert_eq!(workspace.path(), "/srv/app/sub");
@@ -311,17 +337,32 @@ mod tests {
         assert_eq!(git.head(), Some("abc1234"));
         assert!(!git.is_dirty());
         assert_eq!((git.ahead(), git.behind()), (0, 0));
+        assert_eq!(git.upstream(), Some("origin/main"));
+        assert!(git.has_upstream());
         assert_eq!(git.summary(), "main");
     }
 
     #[test]
+    fn a_remote_branch_without_upstream_says_so() {
+        let payload = b"ARKA_ROOT=/srv/app\nARKA_BRANCH=main\nARKA_DIRTY=0\n";
+        let workspace = parse_remote_workspace("/srv/app", payload).expect("repo válido");
+
+        let git = workspace.git().expect("repo detectado");
+        assert!(!git.has_upstream());
+        assert_eq!(git.upstream(), None);
+        assert_eq!((git.ahead(), git.behind()), (0, 0));
+        assert!(git.summary().contains("sin upstream"), "resumen: {}", git.summary());
+    }
+
+    #[test]
     fn parses_dirty_state_and_ahead_behind_counts() {
-        let payload = b"ARKA_ROOT=/srv/app\nARKA_BRANCH=feat/x\nARKA_HEAD=abc1234\nARKA_DIRTY=1\nARKA_COUNTS=2\t3\n";
+        let payload = b"ARKA_ROOT=/srv/app\nARKA_BRANCH=feat/x\nARKA_HEAD=abc1234\nARKA_DIRTY=1\nARKA_UPSTREAM=origin/feat/x\nARKA_COUNTS=2\t3\n";
         let workspace = parse_remote_workspace("/srv/app", payload).expect("repo válido");
 
         let git = workspace.git().expect("repo detectado");
         assert!(git.is_dirty());
         assert_eq!((git.ahead(), git.behind()), (2, 3));
+        assert_eq!(git.upstream(), Some("origin/feat/x"));
         assert_eq!(git.summary(), "feat/x* ↑2 ↓3");
     }
 

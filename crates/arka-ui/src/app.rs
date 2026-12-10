@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
@@ -170,6 +171,30 @@ fn local_git_target(cwd: Option<&Path>) -> Option<GitTarget> {
         .map(GitTarget::Local)
 }
 
+/// Resolves the external editor command for `root` (ARK-610).
+///
+/// `$VISUAL` wins over `$EDITOR`; `code` is the final fallback. The value is
+/// split on whitespace and passed as separate arguments (never through a
+/// shell), so a repository path with spaces or `$` stays literal.
+fn editor_command(
+    env_visual: Option<&str>,
+    env_editor: Option<&str>,
+    root: &str,
+) -> (String, Vec<String>) {
+    let configured = [env_visual, env_editor]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("code");
+
+    let mut words = configured.split_whitespace();
+    let program = words.next().unwrap_or("code").to_owned();
+    let mut args: Vec<String> = words.map(str::to_owned).collect();
+    args.push(root.to_owned());
+    (program, args)
+}
+
 /// Target of a session tab.
 ///
 /// A remote shell without OSC 7 shell integration has no known cwd, so the
@@ -237,6 +262,18 @@ impl ArkaApp {
 
     fn error(&mut self, text: impl Into<String>) {
         self.toast = Some(Toast { text: text.into(), error: true, born: Instant::now() });
+    }
+
+    /// Opens a local repository root in `$VISUAL`, `$EDITOR` or `code`,
+    /// reporting any failure in the toast so it is not only a console message.
+    fn open_in_editor(&mut self, root: &str) {
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        let (program, args) = editor_command(visual.as_deref(), editor.as_deref(), root);
+        match Command::new(&program).args(&args).spawn() {
+            Ok(_) => self.info(format!("abriendo {root} en {program}…")),
+            Err(error) => self.error(format!("no se pudo abrir el editor {program}: {error}")),
+        }
     }
 
     fn reload_hosts(&mut self) {
@@ -883,6 +920,7 @@ impl ArkaApp {
             }
         }
 
+        let mut open_root: Option<String> = None;
         if let Some(context) = &self.git.context {
             match context.git() {
                 Some(git) => {
@@ -894,6 +932,14 @@ impl ArkaApp {
                     if let Some(head) = git.head() {
                         ui.label(RichText::new(head).small().color(theme::MUTED));
                     }
+                    if !remote
+                        && ui
+                            .small_button("Abrir editor")
+                            .on_hover_text("Abre el repo con $VISUAL, $EDITOR o code")
+                            .clicked()
+                    {
+                        open_root = Some(git.root().to_owned());
+                    }
                 }
                 None => {
                     ui.label(RichText::new("sin repositorio git").small().color(theme::MUTED));
@@ -903,6 +949,10 @@ impl ArkaApp {
             ui.label(RichText::new(error).small().color(theme::RED));
         } else if !self.git.pending {
             ui.label(RichText::new("detectando git…").small().color(theme::MUTED));
+        }
+
+        if let Some(root) = open_root {
+            self.open_in_editor(&root);
         }
 
         if ui.small_button("↻").on_hover_text("Volver a detectar rama y estado").clicked() {
@@ -2261,6 +2311,22 @@ mod tests {
         panel.pending = true;
 
         assert!(!panel.should_start(&target, true));
+    }
+
+    #[test]
+    fn editor_command_prefers_visual_then_editor_then_code() {
+        assert_eq!(
+            editor_command(Some("nvim -f"), Some("vi"), "/repo"),
+            ("nvim".to_owned(), vec!["-f".to_owned(), "/repo".to_owned()])
+        );
+        assert_eq!(
+            editor_command(None, Some("  code -n "), "/repo con espacios"),
+            ("code".to_owned(), vec!["-n".to_owned(), "/repo con espacios".to_owned()])
+        );
+        assert_eq!(
+            editor_command(None, None, "/repo"),
+            ("code".to_owned(), vec!["/repo".to_owned()])
+        );
     }
 
     #[test]

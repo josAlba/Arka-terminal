@@ -11,9 +11,14 @@ pub struct GitContext {
     dirty: bool,
     ahead: usize,
     behind: usize,
+    upstream: Option<String>,
 }
 
 impl GitContext {
+    /// Builds a context whose upstream is unknown.
+    ///
+    /// Inspectors that know the tracking branch call [`GitContext::with_upstream`]
+    /// so the difference between "no upstream" and "in sync" stays visible.
     #[must_use]
     pub fn new(
         root: impl Into<String>,
@@ -23,7 +28,29 @@ impl GitContext {
         ahead: usize,
         behind: usize,
     ) -> Self {
-        Self { root: root.into(), branch: branch.into(), head, dirty, ahead, behind }
+        Self {
+            root: root.into(),
+            branch: branch.into(),
+            head,
+            dirty,
+            ahead,
+            behind,
+            upstream: None,
+        }
+    }
+
+    /// Records the tracking branch (`origin/main`, …).
+    ///
+    /// Without an upstream there is nothing to compare against, so any
+    /// divergence counters are dropped instead of reporting a fake `↑0 ↓0`.
+    #[must_use]
+    pub fn with_upstream(mut self, upstream: Option<String>) -> Self {
+        self.upstream = upstream.filter(|value| !value.trim().is_empty());
+        if self.upstream.is_none() {
+            self.ahead = 0;
+            self.behind = 0;
+        }
+        self
     }
 
     #[must_use]
@@ -56,7 +83,19 @@ impl GitContext {
         self.behind
     }
 
-    /// Short one-line summary, e.g. `main* ↑2 ↓1`.
+    /// Tracking branch, e.g. `origin/main`, or `None` when the branch does not
+    /// track anything.
+    #[must_use]
+    pub fn upstream(&self) -> Option<&str> {
+        self.upstream.as_deref()
+    }
+
+    #[must_use]
+    pub const fn has_upstream(&self) -> bool {
+        self.upstream.is_some()
+    }
+
+    /// Short one-line summary, e.g. `main* ↑2 ↓1` or `main sin upstream`.
     #[must_use]
     pub fn summary(&self) -> String {
         let mut summary = self.branch.clone();
@@ -68,6 +107,12 @@ impl GitContext {
         }
         if self.behind > 0 {
             summary.push_str(&format!(" ↓{}", self.behind));
+        }
+        // Counters without an upstream cannot happen through the inspectors;
+        // only legacy contexts built with `new` may carry them, and repeating
+        // "sin upstream" next to real numbers would be confusing.
+        if self.upstream.is_none() && self.ahead == 0 && self.behind == 0 {
+            summary.push_str(" sin upstream");
         }
         summary
     }
@@ -120,17 +165,45 @@ mod tests {
             true,
             2,
             1,
-        );
+        )
+        .with_upstream(Some("origin/feat/chat-ui".into()));
         assert_eq!(git.summary(), "feat/chat-ui* ↑2 ↓1");
         assert!(git.is_dirty());
         assert_eq!(git.ahead(), 2);
         assert_eq!(git.behind(), 1);
+        assert_eq!(git.upstream(), Some("origin/feat/chat-ui"));
+        assert!(git.has_upstream());
     }
 
     #[test]
-    fn clean_branch_summary() {
+    fn clean_branch_without_upstream_is_not_reported_as_synced() {
         let git = GitContext::new("/repo", "main", None, false, 0, 0);
+        assert_eq!(git.summary(), "main sin upstream");
+        assert_eq!(git.upstream(), None);
+        assert!(!git.has_upstream());
+    }
+
+    #[test]
+    fn clean_branch_with_an_upstream_is_up_to_date() {
+        let git = GitContext::new("/repo", "main", None, false, 0, 0)
+            .with_upstream(Some("origin/main".into()));
         assert_eq!(git.summary(), "main");
+    }
+
+    #[test]
+    fn an_absent_upstream_drops_divergence_counters() {
+        let git = GitContext::new("/repo", "main", None, false, 3, 2).with_upstream(None);
+        assert_eq!((git.ahead(), git.behind()), (0, 0));
+        assert_eq!(git.summary(), "main sin upstream");
+    }
+
+    #[test]
+    fn a_blank_upstream_is_treated_as_missing() {
+        let git =
+            GitContext::new("/repo", "main", None, false, 1, 1).with_upstream(Some("  ".into()));
+        assert_eq!(git.upstream(), None);
+        assert!(!git.has_upstream());
+        assert_eq!((git.ahead(), git.behind()), (0, 0));
     }
 
     #[test]

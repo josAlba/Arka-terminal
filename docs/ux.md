@@ -95,8 +95,10 @@ El perfil se puede editar desde la sidebar o la top bar.
 
 - Se inspecciona el cwd de la sesión local activa; si no hay, el cwd del proceso.
 - Se escucha OSC 7 (`file://host/path`) para actualizar el cwd.
-- Chip verde si limpio, ámbar si `dirty`, con `↑ahead` y `↓behind`.
-- Botón ↻ para forzar la detección.
+- Chip verde si limpio, ámbar si `dirty`, con `↑ahead` y `↓behind`; si la rama
+  no tiene upstream se muestra «sin upstream».
+- Botón ↻ para forzar la detección y «Abrir editor» (`$VISUAL`/`$EDITOR`/`code`)
+  para repos locales.
 - En sesiones remotas, el chip muestra el repo/rama del cwd remoto si el shell
   reporta OSC 7; sin shell integration usa `.` (home del exec) o muestra error.
 
