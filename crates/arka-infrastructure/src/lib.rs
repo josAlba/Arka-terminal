@@ -71,3 +71,6 @@ pub use ssh_manager::{RepositoryAuthResolver, RusshConnectionManager};
 pub use ssh_terminal::SshTerminalBackend;
 pub use vault_file::FileVaultStore;
 pub use workspace::GitCliInspector;
+/// Re-exported so UI code can build interactive-auth answers without taking a
+/// direct `zeroize` dependency.
+pub use zeroize::Zeroizing;

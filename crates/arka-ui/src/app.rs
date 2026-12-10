@@ -10,15 +10,19 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
-    GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
-    GitFileChange, GitStage, GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault,
-    InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
-    ProfileView, SaveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
+    ActiveForward, Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
+    ForwardHandle, ForwardList, ForwardRule, ForwardStart, ForwardStop, GetKnownHostKeys,
+    GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitStage,
+    GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace,
+    InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile,
+    SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{AuthMethod, HostId, ProfileId, SnippetId, WorkspaceContext};
-use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
+use arka_infrastructure::{
+    AuthPromptHandle, AuthPromptRequest, HostKeyDecision, HostKeyPromptRequest, HostKeyStatus,
+    Zeroizing, AUTH_PROMPT_TIMEOUT,
+};
 use eframe::CreationContext;
 use egui::{
     Align, Align2, Color32, Frame, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
@@ -42,6 +46,10 @@ pub struct ArkaApp {
     startup_warnings: Vec<String>,
     host_key_prompts: Receiver<HostKeyPromptRequest>,
     pending_host_key: Option<HostKeyPromptRequest>,
+    /// Pending keyboard-interactive challenges (ARK-225).
+    auth_prompts: Receiver<AuthPromptRequest>,
+    auth_prompt_handle: AuthPromptHandle,
+    pending_auth: Option<AuthPromptState>,
     profile: Option<ProfileView>,
     onboarding: Option<ProfileDraft>,
     profile_editor: Option<ProfileDraft>,
@@ -77,6 +85,7 @@ pub struct ArkaApp {
     git: GitPanel,
     changes: Option<ChangesPanel>,
     sftp: Option<SftpPanel>,
+    forwards: Option<ForwardsPanel>,
     palette: Option<PaletteState>,
     /// Last snapshot written to `tabs.json`, to avoid rewriting every frame.
     last_tabs_snapshot: String,
@@ -87,6 +96,49 @@ struct Toast {
     text: String,
     error: bool,
     born: Instant,
+}
+
+/// One keyboard-interactive challenge waiting for the user (ARK-225).
+///
+/// Answers live in [`Zeroizing`] buffers so the secret is wiped when the modal
+/// closes; the request itself never carries any answer.
+struct AuthPromptState {
+    request: AuthPromptRequest,
+    answers: Vec<Zeroizing<String>>,
+    opened: Instant,
+}
+
+impl AuthPromptState {
+    fn new(request: AuthPromptRequest) -> Self {
+        let answers = request.prompts.iter().map(|_| Zeroizing::new(String::new())).collect();
+        Self { request, answers, opened: Instant::now() }
+    }
+
+    fn id(&self) -> u64 {
+        self.request.id
+    }
+
+    /// Hands the answers out, leaving one empty buffer per field behind.
+    fn take_answers(&mut self) -> Vec<Zeroizing<String>> {
+        std::mem::take(&mut self.answers)
+    }
+
+    /// True once the transport-side answer window has elapsed, so the UI must
+    /// cancel instead of answering a challenge nobody waits for anymore.
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.opened) >= AUTH_PROMPT_TIMEOUT
+    }
+}
+
+/// Modal state for one host's TCP forwards (ARK-110).
+struct ForwardsPanel {
+    host_id: HostId,
+    host_name: String,
+    rules: Vec<ActiveForward>,
+    bind_port: String,
+    target_host: String,
+    target_port: String,
+    error: Option<String>,
 }
 
 /// UI-only state for reopening the onboarding flow from the profile editor
@@ -148,6 +200,8 @@ enum PaletteAction {
     ConnectHost { id: String, label: String },
     OpenFiles,
     OpenFilesFor { id: String, label: String },
+    Forwards,
+    ForwardsFor { id: String, label: String },
     Search,
     SplitRight,
     SplitDown,
@@ -165,6 +219,8 @@ impl PaletteAction {
             Self::ConnectHost { label, .. } => label.clone(),
             Self::OpenFiles => "Archivos".to_owned(),
             Self::OpenFilesFor { label, .. } => label.clone(),
+            Self::Forwards => "Reenvíos de la pestaña activa".to_owned(),
+            Self::ForwardsFor { label, .. } => label.clone(),
             Self::Search => "Buscar en la sesión".to_owned(),
             Self::SplitRight => "Dividir a la derecha".to_owned(),
             Self::SplitDown => "Dividir hacia abajo".to_owned(),
@@ -912,6 +968,58 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
     })
 }
 
+/// Parses the local-forward form into a validated rule (ARK-110).
+///
+/// The bind address is fixed to loopback so the UI cannot expose a tunnel to
+/// the network by accident; ports must fit in `u16` and the target host cannot
+/// be empty or contain NUL bytes.
+fn parse_forward_form(
+    bind_port: &str,
+    target_host: &str,
+    target_port: &str,
+) -> Result<ForwardRule, String> {
+    let bind_port = bind_port
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "El puerto local debe ser un número entre 1 y 65535.".to_owned())?;
+    if bind_port == 0 {
+        return Err("El puerto local debe ser distinto de 0.".to_owned());
+    }
+    let target_port = target_port
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "El puerto de destino debe ser un número entre 1 y 65535.".to_owned())?;
+    if target_port == 0 {
+        return Err("El puerto de destino debe ser distinto de 0.".to_owned());
+    }
+    let target_host = target_host.trim();
+    if target_host.is_empty() {
+        return Err("El host de destino no puede estar vacío.".to_owned());
+    }
+    if target_host.contains('\0') {
+        return Err("El host de destino no puede contener bytes nulos.".to_owned());
+    }
+    Ok(ForwardRule::Local {
+        bind: "127.0.0.1".to_owned(),
+        bind_port,
+        target_host: target_host.to_owned(),
+        target_port,
+    })
+}
+
+/// Message shown for a remote (`-R`) rule, which this build does not support.
+const REMOTE_FORWARD_UNSUPPORTED: &str = "El reenvío remoto (-R) no está soportado todavía.";
+
+/// Turns a forwarding error into a Spanish message, calling out `-R` clearly.
+fn forward_error_text(error: &str) -> String {
+    let lowered = error.to_lowercase();
+    if lowered.contains("no soportado") || lowered.contains("unsupported") {
+        REMOTE_FORWARD_UNSUPPORTED.to_owned()
+    } else {
+        format!("No se pudo gestionar el reenvío: {error}")
+    }
+}
+
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
@@ -919,6 +1027,8 @@ impl ArkaApp {
         theme::apply(&cc.egui_ctx, &theme);
         let startup_warnings = runtime.warnings;
         let host_key_prompts = runtime.host_key_prompts;
+        let auth_prompts = runtime.auth_prompts;
+        let auth_prompt_handle = runtime.auth_prompt_handle;
         let application = runtime.application;
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
@@ -931,6 +1041,9 @@ impl ArkaApp {
             startup_warnings,
             host_key_prompts,
             pending_host_key: None,
+            auth_prompts,
+            auth_prompt_handle,
+            pending_auth: None,
             profile,
             onboarding,
             profile_editor: None,
@@ -960,6 +1073,7 @@ impl ArkaApp {
             git: GitPanel::default(),
             changes: None,
             sftp: None,
+            forwards: None,
             palette: None,
             last_tabs_snapshot: String::new(),
             toast: None,
@@ -1574,9 +1688,14 @@ impl ArkaApp {
                 id: host.id.clone(),
                 label: format!("Archivos: {}", host.name),
             });
+            actions.push(PaletteAction::ForwardsFor {
+                id: host.id.clone(),
+                label: format!("Reenvíos: {}", host.name),
+            });
         }
         actions.extend([
             PaletteAction::OpenFiles,
+            PaletteAction::Forwards,
             PaletteAction::Search,
             PaletteAction::SplitRight,
             PaletteAction::SplitDown,
@@ -1618,6 +1737,28 @@ impl ArkaApp {
             PaletteAction::OpenFilesFor { id, label } => {
                 match self.hosts.iter().find(|host| host.id == id).cloned() {
                     Some(host) => self.open_sftp(&host),
+                    None => self.error(format!("No se encontró el host de «{label}».")),
+                }
+            }
+            PaletteAction::Forwards => {
+                let host = self
+                    .active
+                    .and_then(|index| self.tabs.get(index))
+                    .and_then(|tab| tab.host_id)
+                    .and_then(|id| {
+                        self.hosts
+                            .iter()
+                            .find(|host| host.id.parse::<HostId>().ok() == Some(id))
+                            .cloned()
+                    });
+                match host {
+                    Some(host) => self.open_forwards(&host),
+                    None => self.info("Abre una pestaña SSH guardada para ver sus reenvíos."),
+                }
+            }
+            PaletteAction::ForwardsFor { id, label } => {
+                match self.hosts.iter().find(|host| host.id == id).cloned() {
+                    Some(host) => self.open_forwards(&host),
                     None => self.error(format!("No se encontró el host de «{label}».")),
                 }
             }
@@ -2142,6 +2283,7 @@ impl ArkaApp {
         match action {
             Some(HostAction::Connect(host)) => self.connect_host(&host),
             Some(HostAction::OpenFiles(host)) => self.open_sftp(&host),
+            Some(HostAction::Forwards(host)) => self.open_forwards(&host),
             Some(HostAction::Edit(host)) => self.draft = Some(self.edit_draft(&host)),
             Some(HostAction::Duplicate(host)) => match host.id.parse::<HostId>() {
                 Ok(id) => {
@@ -2854,12 +2996,14 @@ impl ArkaApp {
         self.render_bulk_delete_confirm(ctx);
         self.render_bulk_group(ctx);
         self.render_host_key_prompt(ctx);
+        self.render_auth_prompt(ctx);
         self.render_snippet_editor(ctx);
         self.render_snippet_delete_confirm(ctx);
         self.render_quick_connect(ctx);
         self.render_snippet_prompt(ctx);
         self.render_changes(ctx);
         self.render_sftp(ctx);
+        self.render_forwards(ctx);
         self.render_profile_import_confirm(ctx);
         self.render_palette(ctx);
     }
@@ -2929,6 +3073,195 @@ impl ArkaApp {
             self.sftp = None;
         } else {
             self.sftp = Some(panel);
+        }
+    }
+
+    /// Opens the TCP forwarding manager for a saved host (ARK-110).
+    fn open_forwards(&mut self, host: &HostView) {
+        let Ok(host_id) = host.id.parse::<HostId>() else {
+            self.error("Identificador de host inválido.");
+            return;
+        };
+        let mut panel = ForwardsPanel {
+            host_id,
+            host_name: host.name.clone(),
+            rules: Vec::new(),
+            bind_port: String::new(),
+            target_host: String::new(),
+            target_port: String::new(),
+            error: None,
+        };
+        self.reload_forwards(&mut panel);
+        self.forwards = Some(panel);
+    }
+
+    /// Refreshes the active rules shown in the forwarding modal.
+    fn reload_forwards(&mut self, panel: &mut ForwardsPanel) {
+        match self.application.dispatch(ForwardList) {
+            Ok(rules) => {
+                panel.rules =
+                    rules.into_iter().filter(|rule| rule.host_id == panel.host_id).collect();
+            }
+            Err(error) => panel.error = Some(forward_error_text(&error.to_string())),
+        }
+    }
+
+    /// Validates the form and starts one local rule on the shared transport.
+    fn start_forward(&mut self, panel: &mut ForwardsPanel) {
+        let rule =
+            match parse_forward_form(&panel.bind_port, &panel.target_host, &panel.target_port) {
+                Ok(rule) => rule,
+                Err(message) => {
+                    panel.error = Some(message);
+                    return;
+                }
+            };
+        match self.application.dispatch(ForwardStart { host_id: panel.host_id, rule }) {
+            Ok(_) => {
+                panel.error = None;
+                panel.bind_port.clear();
+                panel.target_host.clear();
+                panel.target_port.clear();
+                self.reload_forwards(panel);
+                self.info("Reenvío iniciado.");
+            }
+            Err(error) => panel.error = Some(forward_error_text(&error.to_string())),
+        }
+    }
+
+    /// Stops one rule; the rules list is refreshed afterwards.
+    fn stop_forward(&mut self, panel: &mut ForwardsPanel, handle: ForwardHandle) {
+        match self.application.dispatch(ForwardStop { handle }) {
+            Ok(()) => {
+                panel.error = None;
+                self.reload_forwards(panel);
+                self.info("Reenvío detenido.");
+            }
+            Err(error) => panel.error = Some(forward_error_text(&error.to_string())),
+        }
+    }
+
+    /// Draws the forwarding modal: active rules above, local-rule form below.
+    fn render_forwards(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.forwards.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut start = false;
+        let mut stop: Option<ForwardHandle> = None;
+
+        egui::Window::new("Reenvíos de puertos")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new(&panel.host_name).strong().size(16.0));
+                ui.label(
+                    RichText::new("Los reenvíos usan la conexión SSH de este host.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Reglas activas").small().color(self.theme.muted));
+                if panel.rules.is_empty() {
+                    ui.label(
+                        RichText::new("No hay reenvíos activos.").small().color(self.theme.muted),
+                    );
+                } else {
+                    for active in &panel.rules {
+                        let (kind, color) = match &active.rule {
+                            ForwardRule::Local { .. } => ("local", self.theme.green),
+                            ForwardRule::Remote { .. } => ("remoto", self.theme.amber),
+                        };
+                        ui.horizontal(|ui| {
+                            theme::chip(ui, kind, color);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}:{} → {}:{}",
+                                    active.rule.bind(),
+                                    active.rule.bind_port(),
+                                    active.rule.target_host(),
+                                    active.rule.target_port()
+                                ))
+                                .monospace()
+                                .color(self.theme.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Detener").clicked() {
+                                    stop = Some(active.handle);
+                                }
+                            });
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("Nueva regla").small().color(self.theme.muted));
+                ui.horizontal(|ui| {
+                    let mut local = true;
+                    ui.selectable_value(&mut local, true, "Local");
+                    let remote = ui.add_enabled(false, egui::Button::new("Remoto"));
+                    remote.on_disabled_hover_text("no soportado todavía");
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Puerto local").small().color(self.theme.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.bind_port)
+                                .hint_text("8080")
+                                .desired_width(100.0),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Host destino").small().color(self.theme.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.target_host)
+                                .hint_text("db.internal")
+                                .desired_width(180.0),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Puerto destino").small().color(self.theme.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.target_port)
+                                .hint_text("5432")
+                                .desired_width(100.0),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new("La escucha local se fija en 127.0.0.1.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                if let Some(error) = &panel.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).small().color(self.theme.red));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Iniciar").clicked() {
+                        start = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if let Some(handle) = stop {
+            self.stop_forward(&mut panel, handle);
+        }
+        if start {
+            self.start_forward(&mut panel);
+        }
+        if close {
+            self.forwards = None;
+        } else {
+            self.forwards = Some(panel);
         }
     }
 
@@ -3551,6 +3884,100 @@ impl ArkaApp {
         }
     }
 
+    /// Drains keyboard-interactive challenges (ARK-225).
+    ///
+    /// Only one modal is shown at a time; extra challenges are cancelled so the
+    /// transport fails closed instead of waiting on a dialog the user cannot see.
+    fn poll_auth_prompts(&mut self) {
+        loop {
+            match self.auth_prompts.try_recv() {
+                Ok(request) => {
+                    if self.pending_auth.is_none() {
+                        self.pending_auth = Some(AuthPromptState::new(request));
+                    } else {
+                        self.auth_prompt_handle.cancel(request.id);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn render_auth_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.pending_auth.take() else {
+            return;
+        };
+
+        if state.expired(Instant::now()) {
+            self.auth_prompt_handle.cancel(state.id());
+            self.error("El servidor dejó de esperar la respuesta de autenticación.");
+            return;
+        }
+
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new("Autenticación interactiva")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new(&state.request.host_label).strong().size(16.0));
+                if !state.request.name.trim().is_empty() {
+                    ui.label(RichText::new(&state.request.name).small().color(self.theme.muted));
+                }
+                if !state.request.instructions.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&state.request.instructions).small().color(self.theme.text),
+                    );
+                }
+                ui.add_space(6.0);
+                for (field, answer) in state.request.prompts.iter().zip(state.answers.iter_mut()) {
+                    ui.label(RichText::new(&field.label).small().color(self.theme.muted));
+                    let edit =
+                        egui::TextEdit::singleline(&mut **answer).desired_width(f32::INFINITY);
+                    let edit = if field.echo { edit } else { edit.password(true) };
+                    ui.add(edit);
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Las respuestas no se guardan ni se registran.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Enviar").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+
+        if submit {
+            let answers = state.take_answers();
+            if !self.auth_prompt_handle.respond(state.id(), answers) {
+                self.error("La solicitud de autenticación ya no estaba activa.");
+            }
+            return;
+        }
+        if cancel {
+            self.auth_prompt_handle.cancel(state.id());
+            self.info("Autenticación cancelada.");
+            return;
+        }
+        self.pending_auth = Some(state);
+    }
+
     fn render_host_editor(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.draft.take() else {
             return;
@@ -4147,6 +4574,7 @@ impl eframe::App for ArkaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_host_key_prompts();
+        self.poll_auth_prompts();
         if self.profile.is_some() {
             self.handle_shortcuts(&ctx);
         }
@@ -4192,6 +4620,7 @@ impl eframe::App for ArkaApp {
 enum HostAction {
     Connect(HostView),
     OpenFiles(HostView),
+    Forwards(HostView),
     Edit(HostView),
     Duplicate(HostView),
     SetFavorite(HostView),
@@ -4455,6 +4884,9 @@ fn host_card(
         }
         if ui.button("Archivos").clicked() {
             action = Some(HostAction::OpenFiles(host.clone()));
+        }
+        if ui.button("Reenvíos").clicked() {
+            action = Some(HostAction::Forwards(host.clone()));
         }
         if ui.button("Editar").clicked() {
             action = Some(HostAction::Edit(host.clone()));
@@ -5407,5 +5839,59 @@ mod tests {
         assert_eq!(draft.name, "Ana");
         assert!(!draft.editing);
         assert_eq!(draft.step, 0);
+    }
+
+    #[test]
+    fn local_forward_form_builds_a_loopback_rule() {
+        let rule = parse_forward_form("8080", "db.internal", "5432").expect("regla válida");
+        assert_eq!(
+            rule,
+            ForwardRule::Local {
+                bind: "127.0.0.1".to_owned(),
+                bind_port: 8080,
+                target_host: "db.internal".to_owned(),
+                target_port: 5432,
+            }
+        );
+    }
+
+    #[test]
+    fn local_forward_form_trims_whitespace() {
+        let rule = parse_forward_form(" 8080 ", " db.internal ", " 5432 ").expect("regla válida");
+        assert_eq!(rule.bind_port(), 8080);
+        assert_eq!(rule.target_host(), "db.internal");
+        assert_eq!(rule.target_port(), 5432);
+    }
+
+    #[test]
+    fn local_forward_form_rejects_port_zero() {
+        assert!(parse_forward_form("0", "db.internal", "5432").is_err(), "puerto local 0");
+        assert!(parse_forward_form("8080", "db.internal", "0").is_err(), "puerto destino 0");
+    }
+
+    #[test]
+    fn local_forward_form_rejects_non_numeric_ports() {
+        assert!(parse_forward_form("http", "db.internal", "5432").is_err(), "local no numérico");
+        assert!(parse_forward_form("8080", "db.internal", "db").is_err(), "destino no numérico");
+    }
+
+    #[test]
+    fn local_forward_form_rejects_out_of_range_ports() {
+        assert!(parse_forward_form("65536", "db.internal", "5432").is_err(), "local fuera");
+        assert!(parse_forward_form("8080", "db.internal", "70000").is_err(), "destino fuera");
+    }
+
+    #[test]
+    fn local_forward_form_rejects_an_empty_target_host() {
+        assert!(parse_forward_form("8080", "   ", "5432").is_err(), "host vacío");
+    }
+
+    #[test]
+    fn remote_forward_errors_are_reported_as_unsupported() {
+        let message = forward_error_text(
+            "regla de reenvío inválida: reenvío no soportado: reenvío remoto (-R)",
+        );
+        assert_eq!(message, REMOTE_FORWARD_UNSUPPORTED);
+        assert!(message.contains("no está soportado"));
     }
 }

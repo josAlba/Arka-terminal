@@ -14,6 +14,7 @@ use arka_domain::SessionId;
 use thiserror::Error;
 
 use crate::{
+    auth_prompt::{prompt_channel as auth_prompt_channel, AuthPromptHandle, AuthPromptRequest},
     clock::{SystemClock, UuidIds},
     config::ResolvedConfig,
     git_ops::CliGitOperations,
@@ -61,6 +62,10 @@ pub struct ArkaRuntime {
     pub warnings: Vec<String>,
     /// Pending SSH host-key confirmations the UI must answer (ARK-204P).
     pub host_key_prompts: Receiver<HostKeyPromptRequest>,
+    /// Pending keyboard-interactive challenges the UI must answer (ARK-225).
+    pub auth_prompts: Receiver<AuthPromptRequest>,
+    /// UI-side handle used to answer or cancel pending auth challenges.
+    pub auth_prompt_handle: AuthPromptHandle,
     /// Keeps the single-instance advisory lock alive for the whole runtime.
     _instance_lock: InstanceLock,
 }
@@ -254,11 +259,17 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // One channel shared by every SSH transport: the UI drains it each frame.
     // With no UI (tests, headless), dropping the receiver makes TOFU auto-learn
     // because those transports are built without a prompter.
-    let (prompter, host_key_prompts) = prompt_channel();
+    let (host_key_prompter, host_key_prompts) = prompt_channel();
+    // Interactive auth (OTP/2FA) travels on its own channel so the UI can tell
+    // a host-key confirmation from a keyboard-interactive challenge (ARK-225).
+    let (auth_prompter, auth_prompt_handle, auth_prompts) = auth_prompt_channel();
     // Keep the concrete manager so the SFTP adapter can borrow the same
     // transport; the trait object below is for terminal/metrics/git.
-    let russh_manager =
-        Arc::new(RusshConnectionManager::with_prompter(auth_resolver, Arc::clone(&prompter))?);
+    let russh_manager = Arc::new(RusshConnectionManager::with_prompters(
+        auth_resolver,
+        Arc::clone(&host_key_prompter),
+        auth_prompter,
+    )?);
     let concrete_manager = Arc::clone(&russh_manager);
     let ssh_manager: Arc<dyn SshConnectionManager> = concrete_manager;
 
@@ -269,7 +280,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // Metrics reuse the same connection manager as the terminal: one transport
     // per host, an exec channel per poll (ARK-301).
     let metrics: Arc<dyn MetricsProbe> =
-        Arc::new(SystemMetricsProbe::with_prompter(Arc::clone(&ssh_manager), prompter)?);
+        Arc::new(SystemMetricsProbe::with_prompter(Arc::clone(&ssh_manager), host_key_prompter)?);
     let inspector: Arc<dyn WorkspaceInspector> = Arc::new(GitCliInspector);
     // Remote git context reuses the same transport: an exec channel per
     // inspection (ARK-601).
@@ -317,6 +328,8 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         config,
         warnings,
         host_key_prompts,
+        auth_prompts,
+        auth_prompt_handle,
         _instance_lock: instance_lock,
     })
 }
