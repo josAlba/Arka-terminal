@@ -42,6 +42,7 @@ pub struct ArkaApp {
     snippets: Vec<SnippetView>,
     snippet_draft: Option<SnippetDraft>,
     pending_snippet_delete: Option<SnippetView>,
+    snippet_prompt: Option<SnippetPrompt>,
     tabs: Vec<SessionTab>,
     active: Option<usize>,
     git: GitPanel,
@@ -52,6 +53,12 @@ struct Toast {
     text: String,
     error: bool,
     born: Instant,
+}
+
+struct SnippetPrompt {
+    snippet: SnippetView,
+    vars: Vec<String>,
+    values: Vec<String>,
 }
 
 /// What the git panel should inspect: a local path or a remote working copy.
@@ -202,6 +209,7 @@ impl ArkaApp {
             snippets,
             snippet_draft: None,
             pending_snippet_delete: None,
+            snippet_prompt: None,
             tabs: Vec::new(),
             active: None,
             git: GitPanel::default(),
@@ -245,6 +253,23 @@ impl ArkaApp {
     /// Appends a snippet command to the active tab composer. Nothing is sent to
     /// the shell: the user reviews and submits it.
     fn insert_snippet(&mut self, snippet: &SnippetView) {
+        let vars = snippet_variables(&snippet.command);
+        if vars.is_empty() {
+            self.append_snippet_command(snippet);
+            return;
+        }
+        self.snippet_prompt = Some(SnippetPrompt {
+            snippet: snippet.clone(),
+            values: vec![String::new(); vars.len()],
+            vars,
+        });
+    }
+
+    fn append_snippet_command(&mut self, snippet: &SnippetView) {
+        self.append_command(&snippet.command, &snippet.name);
+    }
+
+    fn append_command(&mut self, command: &str, label: &str) {
         let Some(index) = self.active else {
             self.info("Abre un terminal para insertar el snippet.");
             return;
@@ -253,8 +278,8 @@ impl ArkaApp {
             self.info("Abre un terminal para insertar el snippet.");
             return;
         };
-        append_snippet(&mut tab.input, &snippet.command);
-        self.info(format!("Snippet «{}» insertado en el composer.", snippet.name));
+        append_snippet(&mut tab.input, command);
+        self.info(format!("Snippet «{label}» insertado en el composer."));
     }
 
     fn reload_profile(&mut self) {
@@ -1032,6 +1057,49 @@ impl ArkaApp {
         self.render_host_key_prompt(ctx);
         self.render_snippet_editor(ctx);
         self.render_snippet_delete_confirm(ctx);
+        self.render_snippet_prompt(ctx);
+    }
+
+    fn render_snippet_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.snippet_prompt.take() else {
+            return;
+        };
+        let mut insert = false;
+        let mut cancel = false;
+
+        egui::Window::new("Completar snippet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(format!("Variables de «{}»", prompt.snippet.name)).strong());
+                ui.add_space(6.0);
+                for index in 0..prompt.vars.len() {
+                    let label = prompt.vars[index].clone();
+                    field(ui, &label, &mut prompt.values[index], "");
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Insertar").clicked() {
+                            insert = true;
+                        }
+                    });
+                });
+            });
+
+        if insert {
+            let pairs: Vec<(String, String)> =
+                prompt.vars.iter().cloned().zip(prompt.values.iter().cloned()).collect();
+            let command = render_snippet(&prompt.snippet.command, &pairs);
+            self.append_command(&command, &prompt.snippet.name);
+        } else if !cancel {
+            self.snippet_prompt = Some(prompt);
+        }
     }
 
     fn render_snippet_editor(&mut self, ctx: &egui::Context) {
@@ -1607,6 +1675,32 @@ fn append_snippet(input: &mut String, command: &str) {
     input.push_str(command);
 }
 
+/// Unique `{{variable}}` names in the order they first appear.
+fn snippet_variables(command: &str) -> Vec<String> {
+    let mut variables = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let name = after[..end].trim();
+        if !name.is_empty() && !variables.iter().any(|existing| existing == name) {
+            variables.push(name.to_owned());
+        }
+        rest = &after[end + 2..];
+    }
+    variables
+}
+
+fn render_snippet(command: &str, values: &[(String, String)]) -> String {
+    let mut rendered = command.to_owned();
+    for (name, value) in values {
+        rendered = rendered.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    rendered
+}
+
 fn first_line(text: &str) -> String {
     let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
     if line.chars().count() > 80 {
@@ -1999,5 +2093,22 @@ mod tests {
         let shortened = first_line(&long);
         assert_eq!(shortened.chars().count(), 80);
         assert!(shortened.ends_with('…'));
+    }
+
+    #[test]
+    fn snippet_variables_are_unique_and_ordered() {
+        assert_eq!(snippet_variables("deploy {{app}} to {{env}} and {{app}}"), vec!["app", "env"]);
+        assert!(snippet_variables("echo hola").is_empty());
+        assert!(snippet_variables("{{}} {{  }}").is_empty());
+    }
+
+    #[test]
+    fn render_snippet_replaces_every_occurrence() {
+        let values =
+            vec![("app".to_owned(), "api".to_owned()), ("env".to_owned(), "prod".to_owned())];
+        assert_eq!(
+            render_snippet("deploy {{app}} to {{env}}; restart {{app}}", &values),
+            "deploy api to prod; restart api"
+        );
     }
 }
