@@ -77,6 +77,8 @@ connect+exec. Un exit code distinto de 0 es `ProbeError`.
 
 - Abrir una conexión SSH nueva cada 2 s es caro; hay que cachear/reutilizar
   (ARK-301).
-- El script asume shell POSIX y `/proc`; BSD/macOS/Alpine necesitan variante.
+- **Resuelto parcialmente**: Linux (`/proc`) y macOS (`top`/`vm_stat`/`sysctl`)
+  soportados con fixtures y mocks; otros Unix muestran «no soportado». Falta
+  validación manual en un Mac real.
 - El cálculo de CPU remoto depende de `awk`; si falta, el sondeo falla con error.
 - No hay histórico persistente ni alertas.

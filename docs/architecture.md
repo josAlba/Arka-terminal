@@ -186,6 +186,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   `MINIMUM_CPU_UPDATE_INTERVAL`.
 - Remoto: `Exec` del script POSIX sobre el transporte SSH compartido (mismo
   handshake que la pestaña); la latencia es el tiempo total del sondeo.
+- El script detecta el SO: Linux (`/proc`) y macOS (`top`, `vm_stat`, `sysctl`).
+  FreeBSD/OpenBSD reciben un error explícito «no soportado», nunca cifras falsas.
 - Fallback: si el gestor no puede servir el host, se abre una conexión corta
   con timeout de 15 s; el panel muestra el error combinado si ambas fallan.
 - Límite: un transporte recién caído hace que el siguiente sondeo use el

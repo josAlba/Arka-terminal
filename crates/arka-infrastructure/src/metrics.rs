@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use arka_application::{
     MetricsProbe, MetricsTarget, ProbeError, RemoteAuth, SshAuthKind, SshChannelEvent,
     SshChannelRequest, SshConnectionKey, SshConnectionManager,
@@ -19,13 +19,40 @@ use sysinfo::System;
 
 use crate::{host_key_prompt::HostKeyPrompter, ssh};
 
-/// Upper bound for one metrics probe over a shared exec channel. The remote
-/// script sleeps 0.25 s, so this only trips on a hung transport.
+/// Upper bound for one metrics probe over a shared exec channel. The Linux
+/// branch sleeps 0.25 s and Darwin's `top -l 1` needs about a second, so this
+/// only trips on a hung transport.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Collected on any Linux host with `/proc` mounted. Works over a plain SSH
-/// exec channel, so it does not need an agent or shell integration.
+/// Remote probe payload. Pins `LC_ALL=C` so `awk` and `top` use `.` as the
+/// decimal separator (a Spanish locale would emit `18,54` and break parsing),
+/// then runs `uname -s` once and dispatches:
+///
+/// - `Linux`: the original `/proc` script (unchanged): two reads of
+///   `/proc/stat` 0.25 s apart for CPU, plus `meminfo`, `loadavg` and `uptime`.
+/// - `Darwin`: `top -l 1 -n 0` for CPU (`user + sys`, stripped of `%`, clamped
+///   to `0..=100`), `hw.memsize` for total RAM, `vm_stat` for used RAM,
+///   `vm.loadavg` for load and `kern.boottime` + `date +%s` for uptime.
+/// - Anything else: prints `ARKA_UNSUPPORTED=<os>` and exits 0, so the parser
+///   can show a clear Spanish error instead of a generic failure.
+///
+/// Darwin memory formula: `used = (active + wired + compressor) * page_size`,
+/// where `page_size` comes from the `vm_stat` banner and `compressor` is
+/// `Pages occupied by compressor`. Compressed pages are counted as used because
+/// they still hold physical memory. When `vm_stat` has no compressor line
+/// (older releases) it falls back to
+/// `total - (free + inactive) * page_size`, never below zero and never above
+/// the total. Both variants are documented here because the script is the only
+/// place that knows the platform.
+///
+/// Darwin was validated against fixtures (see the `remote_script` tests below),
+/// not against a live Mac.
 const REMOTE_SCRIPT: &str = r#"
+LC_ALL=C
+export LC_ALL
+os=$(uname -s 2>/dev/null)
+case "$os" in
+Linux)
 read _ u n s i w irq sirq st _ < /proc/stat
 t1=$((u+n+s+i+w+irq+sirq+st)); d1=$((i+w))
 sleep 0.25
@@ -35,6 +62,61 @@ cpu=$(awk -v t1="$t1" -v d1="$d1" -v t2="$t2" -v d2="$d2" 'BEGIN { dt=t2-t1; dd=
 awk -v cpu="$cpu" '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2} END { if (total=="") total=0; if (avail=="") avail=0; printf "ARKA_CPU=%s\nARKA_MEM_TOTAL=%d\nARKA_MEM_USED=%d\n", cpu, total*1024, (total-avail)*1024 }' /proc/meminfo
 awk '{ printf "ARKA_LOAD=%s,%s,%s\n", $1, $2, $3 }' /proc/loadavg
 awk '{ printf "ARKA_UPTIME=%d\n", $1 }' /proc/uptime
+;;
+Darwin)
+cpu=$(top -l 1 -n 0 2>/dev/null | awk '/CPU usage/ { for (i = 1; i < NF; i++) { if ($(i + 1) ~ /^user/ && $i ~ /^[0-9.]+%?$/) vuser = $i; if ($(i + 1) ~ /^sys/ && $i ~ /^[0-9.]+%?$/) vsys = $i } if (vuser != "" && vsys != "") { gsub(/%/, "", vuser); gsub(/%/, "", vsys); total = vuser + vsys; if (total < 0) total = 0; if (total > 100) total = 100; printf "%.2f", total } exit }')
+if [ -n "$cpu" ]; then
+  printf 'ARKA_CPU=%s\n' "$cpu"
+fi
+vmstat=$(vm_stat 2>/dev/null)
+page_size=$(printf '%s\n' "$vmstat" | awk '/page size of/ { for (i = 1; i < NF; i++) if ($i == "of") { print $(i + 1); exit } }')
+case "$page_size" in ''|*[!0-9]*) page_size= ;; esac
+vm_page() {
+  printf '%s\n' "$vmstat" | awk -F: -v want="$1" '$1 == want { value = $2; gsub(/[^0-9]/, "", value); print value + 0; exit }'
+}
+mem_total=$(sysctl -n hw.memsize 2>/dev/null)
+case "$mem_total" in ''|*[!0-9]*) mem_total= ;; esac
+active=$(vm_page 'Pages active')
+wired=$(vm_page 'Pages wired down')
+compressed=$(vm_page 'Pages occupied by compressor')
+free=$(vm_page 'Pages free')
+inactive=$(vm_page 'Pages inactive')
+mem_used=
+if [ -n "$page_size" ] && [ "$page_size" -gt 0 ]; then
+  if [ -n "$active" ] && [ -n "$wired" ] && [ -n "$compressed" ]; then
+    mem_used=$(( (active + wired + compressed) * page_size ))
+  elif [ -n "$mem_total" ] && [ -n "$free" ] && [ -n "$inactive" ]; then
+    mem_used=$(( mem_total - (free + inactive) * page_size ))
+    if [ "$mem_used" -lt 0 ]; then
+      mem_used=0
+    fi
+  fi
+fi
+if [ -n "$mem_used" ] && [ -n "$mem_total" ] && [ "$mem_used" -gt "$mem_total" ]; then
+  mem_used=$mem_total
+fi
+if [ -n "$mem_total" ]; then
+  printf 'ARKA_MEM_TOTAL=%s\n' "$mem_total"
+fi
+if [ -n "$mem_used" ]; then
+  printf 'ARKA_MEM_USED=%s\n' "$mem_used"
+fi
+load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{ gsub(/[{},]/, ""); if (NF >= 3) printf "%s,%s,%s", $1, $2, $3 }')
+if [ -n "$load" ]; then
+  printf 'ARKA_LOAD=%s\n' "$load"
+fi
+boot=$(sysctl -n kern.boottime 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "sec") { value = $(i + 2); gsub(/[^0-9]/, "", value); if (value != "") print value; exit } }')
+now=$(date +%s 2>/dev/null)
+case "$now" in ''|*[!0-9]*) now= ;; esac
+if [ -n "$boot" ] && [ -n "$now" ] && [ "$now" -ge "$boot" ]; then
+  printf 'ARKA_UPTIME=%s\n' "$((now - boot))"
+fi
+;;
+*)
+printf 'ARKA_UNSUPPORTED=%s\n' "${os:-unknown}"
+exit 0
+;;
+esac
 "#;
 
 /// Implements local metrics with `sysinfo` and remote metrics over SSH.
@@ -113,8 +195,7 @@ impl SystemMetricsProbe {
 
         let stdout = collected.map_err(|error| ProbeFailure::Transport(error.0))?;
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-        parse_remote_metrics(&stdout, latency_ms)
-            .map_err(|error| ProbeFailure::Output(ProbeError::new(error.to_string())))
+        parse_remote_metrics(&stdout, latency_ms).map_err(ProbeFailure::Output)
     }
 }
 
@@ -294,16 +375,17 @@ async fn probe_short_connection(
         }
     }
 
-    parse_remote_metrics(&stdout, latency_ms)
+    parse_remote_metrics(&stdout, latency_ms).map_err(|error| anyhow!(error.0))
 }
 
-fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics> {
+fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, ProbeError> {
     let text = String::from_utf8_lossy(raw);
     let mut cpu = None;
     let mut memory_total = None;
     let mut memory_used = None;
     let mut load = None;
     let mut uptime = None;
+    let mut unsupported = None;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -322,16 +404,28 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics> {
                     load = Some([parts[0], parts[1], parts[2]]);
                 }
             }
+            "ARKA_UNSUPPORTED" => unsupported = Some(value.to_string()),
             _ => {}
         }
     }
 
-    let cpu = cpu.context("la salida remota no incluye ARKA_CPU")?;
-    let memory_total = memory_total.context("la salida remota no incluye ARKA_MEM_TOTAL")?;
-    let memory_used = memory_used.context("la salida remota no incluye ARKA_MEM_USED")?;
+    // The script reports the OS instead of inventing values; surface it as a
+    // clear, actionable error rather than a missing-key message.
+    if let Some(os) = unsupported {
+        let os = if os.is_empty() { "desconocido" } else { &os };
+        return Err(ProbeError::new(format!(
+            "el sistema remoto «{os}» no está soportado: Arka mide métricas remotas solo en Linux y macOS"
+        )));
+    }
+
+    let cpu = cpu.ok_or_else(|| ProbeError::new("la salida remota no incluye ARKA_CPU"))?;
+    let memory_total = memory_total
+        .ok_or_else(|| ProbeError::new("la salida remota no incluye ARKA_MEM_TOTAL"))?;
+    let memory_used =
+        memory_used.ok_or_else(|| ProbeError::new("la salida remota no incluye ARKA_MEM_USED"))?;
 
     ServerMetrics::new(cpu, memory_used, memory_total, load, uptime, latency_ms, Utc::now())
-        .map_err(|error| anyhow!(error.to_string()))
+        .map_err(|error| ProbeError::new(error.to_string()))
 }
 
 #[cfg(test)]
@@ -589,7 +683,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_remote_metrics_output() {
+    fn parses_linux_proc_payload() {
+        // Shape emitted by the Linux branch: CPU from two /proc/stat reads,
+        // memory from meminfo, comma-separated load and uptime in seconds.
         let output = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\n";
         let metrics = parse_remote_metrics(output, 42.0).unwrap();
         assert!((metrics.cpu_percent() - 37.5).abs() < f32::EPSILON);
@@ -601,9 +697,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_darwin_payload() {
+        // Same keys as Linux, values produced by the Darwin branch.
+        let output = b"ARKA_CPU=13.63\nARKA_MEM_TOTAL=68719476736\nARKA_MEM_USED=11811160064\nARKA_LOAD=1.20,1.45,1.60\nARKA_UPTIME=10000\n";
+        let metrics = parse_remote_metrics(output, 7.5).unwrap();
+        assert!((metrics.cpu_percent() - 13.63).abs() < 0.01);
+        assert_eq!(metrics.memory_total_bytes(), 68_719_476_736);
+        assert_eq!(metrics.memory_used_bytes(), 11_811_160_064);
+        assert_eq!(metrics.load_average(), Some([1.20, 1.45, 1.60]));
+        assert_eq!(metrics.uptime_seconds(), Some(10_000));
+    }
+
+    #[test]
     fn rejects_incomplete_remote_output() {
         let error = parse_remote_metrics(b"ARKA_CPU=1.0\n", 10.0).unwrap_err();
         assert!(error.to_string().contains("ARKA_MEM_TOTAL"));
+    }
+
+    #[test]
+    fn rejects_unsupported_systems_with_a_clear_message() {
+        let error = parse_remote_metrics(b"ARKA_UNSUPPORTED=FreeBSD\n", 10.0).unwrap_err();
+        assert!(error.0.contains("FreeBSD"), "mensaje inesperado: {}", error.0);
+        assert!(error.0.contains("no está soportado"), "mensaje inesperado: {}", error.0);
+    }
+
+    #[test]
+    fn unsupported_without_an_os_name_is_still_clear() {
+        let error = parse_remote_metrics(b"ARKA_UNSUPPORTED=\n", 10.0).unwrap_err();
+        assert!(error.0.contains("desconocido"), "mensaje inesperado: {}", error.0);
+        assert!(error.0.contains("no está soportado"), "mensaje inesperado: {}", error.0);
+    }
+
+    #[test]
+    fn rejects_malformed_darwin_values_without_panicking() {
+        // Garbage numbers, out-of-range CPU, NaN and used > total must all be
+        // rejected by the parser or by `ServerMetrics`, never panic.
+        for output in [
+            "ARKA_CPU=n/a\nARKA_MEM_TOTAL=1\nARKA_MEM_USED=0\n",
+            "ARKA_CPU=120\nARKA_MEM_TOTAL=1\nARKA_MEM_USED=0\n",
+            "ARKA_CPU=NaN\nARKA_MEM_TOTAL=1\nARKA_MEM_USED=0\n",
+            "ARKA_CPU=1\nARKA_MEM_TOTAL=18446744073709551616\nARKA_MEM_USED=0\n",
+            "ARKA_CPU=1\nARKA_MEM_TOTAL=10\nARKA_MEM_USED=20\n",
+            "ARKA_CPU=1\nARKA_MEM_USED=0\n",
+        ] {
+            let error = parse_remote_metrics(output.as_bytes(), 1.0)
+                .expect_err("un valor inválido no puede producir métricas");
+            assert!(!error.0.is_empty(), "el error debe explicar el problema");
+        }
     }
 
     #[test]
@@ -613,5 +753,203 @@ mod tests {
         assert!(metrics.memory_total_bytes() > 0);
         assert!(metrics.memory_used_bytes() <= metrics.memory_total_bytes());
         assert_eq!(metrics.latency_ms(), 0.0);
+    }
+
+    /// Exercises the production script with fake `uname`/`top`/`vm_stat`/
+    /// `sysctl`/`date` executables, so the shell formulas run for real without
+    /// a Darwin host and without network.
+    #[cfg(unix)]
+    mod remote_script {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            path::PathBuf,
+            process::Command,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        use super::super::{parse_remote_metrics, REMOTE_SCRIPT};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+        /// Sandbox with mock commands; the script under test is the production
+        /// one, so CPU sum/clamp, `vm_stat` page size and boottime are covered.
+        struct Remote {
+            dir: PathBuf,
+            env: Vec<(&'static str, String)>,
+        }
+
+        impl Remote {
+            fn new(os: &str) -> Self {
+                let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("arka-metrics-script-{}-{unique}", std::process::id()));
+                fs::create_dir_all(&dir).expect("directorio de mocks del script");
+                let remote = Self { dir, env: Vec::new() }
+                    .var("ARKA_MOCK_NOW", "2000000")
+                    .var("ARKA_MOCK_TOP", "")
+                    .var("ARKA_MOCK_VM_STAT", "")
+                    .var("ARKA_MOCK_MEMSIZE", "")
+                    .var("ARKA_MOCK_LOADAVG", "")
+                    .var("ARKA_MOCK_BOOTTIME", "");
+                remote.write_exe("uname", &format!("printf '%s\\n' \"{os}\""));
+                remote.write_exe("date", "printf '%s\\n' \"$ARKA_MOCK_NOW\"");
+                remote.write_exe("top", "printf '%s\\n' \"$ARKA_MOCK_TOP\"");
+                remote.write_exe("vm_stat", "printf '%s\\n' \"$ARKA_MOCK_VM_STAT\"");
+                remote.write_exe(
+                    "sysctl",
+                    "case \"$2\" in\nhw.memsize) printf '%s\\n' \"$ARKA_MOCK_MEMSIZE\" ;;\nvm.loadavg) printf '%s\\n' \"$ARKA_MOCK_LOADAVG\" ;;\nkern.boottime) printf '%s\\n' \"$ARKA_MOCK_BOOTTIME\" ;;\nesac",
+                );
+                remote
+            }
+
+            fn var(mut self, key: &'static str, value: impl Into<String>) -> Self {
+                self.env.push((key, value.into()));
+                self
+            }
+
+            fn top(self, output: &str) -> Self {
+                self.var("ARKA_MOCK_TOP", output)
+            }
+
+            fn vm_stat(self, output: &str) -> Self {
+                self.var("ARKA_MOCK_VM_STAT", output)
+            }
+
+            fn memsize(self, bytes: u64) -> Self {
+                self.var("ARKA_MOCK_MEMSIZE", bytes.to_string())
+            }
+
+            fn loadavg(self, raw: &str) -> Self {
+                self.var("ARKA_MOCK_LOADAVG", raw)
+            }
+
+            fn boottime(self, raw: &str) -> Self {
+                self.var("ARKA_MOCK_BOOTTIME", raw)
+            }
+
+            fn write_exe(&self, name: &str, body: &str) {
+                let path = self.dir.join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("mock del script");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                    .expect("permisos del mock");
+            }
+
+            fn run(&self) -> (String, i32) {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .arg("-c")
+                    .arg(REMOTE_SCRIPT)
+                    .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()));
+                for (key, value) in &self.env {
+                    command.env(key, value);
+                }
+                let output = command.output().expect("el script de métricas se ejecuta con sh");
+                (
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    output.status.code().unwrap_or(-1),
+                )
+            }
+        }
+
+        impl Drop for Remote {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        const DARWIN_TOP: &str = "CPU usage: 4.54% user, 9.09% sys, 86.36% idle";
+        const DARWIN_VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                              262144.\nPages active:                            524288.\nPages inactive:                          262144.\nPages speculative:                        32768.\nPages wired down:                        131072.\nPages purgeable:                          16384.\nPages occupied by compressor:             65536.";
+        const DARWIN_LOADAVG: &str = "{ 1.20 1.45 1.60 }";
+        const DARWIN_BOOTTIME: &str = "{ sec = 1990000, usec = 0 } Wed Dec 10 10:00:00 2025";
+
+        fn darwin() -> Remote {
+            Remote::new("Darwin")
+                .top(DARWIN_TOP)
+                .vm_stat(DARWIN_VM_STAT)
+                .memsize(68_719_476_736)
+                .loadavg(DARWIN_LOADAVG)
+                .boottime(DARWIN_BOOTTIME)
+        }
+
+        #[test]
+        fn darwin_script_reports_cpu_memory_load_and_uptime() {
+            let (stdout, code) = darwin().run();
+            assert_eq!(code, 0, "el script debe terminar bien: {stdout}");
+
+            let metrics = parse_remote_metrics(stdout.as_bytes(), 5.0).expect("métricas de Darwin");
+
+            // 4.54 + 9.09
+            assert!((metrics.cpu_percent() - 13.63).abs() < 0.01, "cpu: {}", metrics.cpu_percent());
+            assert_eq!(metrics.memory_total_bytes(), 68_719_476_736);
+            // (524288 active + 131072 wired + 65536 compressor) * 16384
+            assert_eq!(metrics.memory_used_bytes(), 11_811_160_064);
+            assert_eq!(metrics.load_average(), Some([1.20, 1.45, 1.60]));
+            // now 2000000 - boot 1990000
+            assert_eq!(metrics.uptime_seconds(), Some(10_000));
+        }
+
+        #[test]
+        fn darwin_script_clamps_the_cpu_sum_to_one_hundred() {
+            let (stdout, code) =
+                darwin().top("CPU usage: 60.00% user, 60.00% sys, 0.00% idle").run();
+            assert_eq!(code, 0, "el script debe terminar bien: {stdout}");
+
+            let metrics = parse_remote_metrics(stdout.as_bytes(), 5.0).expect("cpu acotada");
+            assert!((metrics.cpu_percent() - 100.0).abs() < f32::EPSILON);
+        }
+
+        #[test]
+        fn darwin_script_falls_back_when_compressor_stats_are_missing() {
+            let vm_stat = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:                              1000.\nPages active:                            5000.\nPages inactive:                          2000.\nPages wired down:                         500.";
+            let (stdout, code) = darwin().vm_stat(vm_stat).memsize(20_971_520).run();
+            assert_eq!(code, 0, "el script debe terminar bien: {stdout}");
+
+            let metrics =
+                parse_remote_metrics(stdout.as_bytes(), 5.0).expect("memoria por diferencia");
+            // 20971520 - (1000 free + 2000 inactive) * 4096
+            assert_eq!(metrics.memory_used_bytes(), 8_683_520);
+        }
+
+        #[test]
+        fn darwin_script_reports_missing_memory_instead_of_zero() {
+            let remote = darwin();
+            remote.write_exe("vm_stat", "exit 1");
+            let (stdout, code) = remote.run();
+            assert_eq!(code, 0, "un vm_stat roto no debe romper el script: {stdout}");
+            assert!(!stdout.contains("ARKA_MEM_USED="), "no debe inventar memoria: {stdout}");
+
+            let error = parse_remote_metrics(stdout.as_bytes(), 5.0)
+                .expect_err("sin vm_stat no hay memoria");
+            assert!(error.0.contains("ARKA_MEM_USED"), "mensaje inesperado: {}", error.0);
+        }
+
+        #[test]
+        fn unsupported_system_reports_the_os_and_exits_zero() {
+            let (stdout, code) = Remote::new("FreeBSD").run();
+            assert_eq!(code, 0, "un sistema no soportado no es un fallo: {stdout}");
+            assert!(stdout.contains("ARKA_UNSUPPORTED=FreeBSD"), "salida: {stdout}");
+
+            let error = parse_remote_metrics(stdout.as_bytes(), 5.0)
+                .expect_err("el sistema no soportado se explica");
+            assert!(error.0.contains("FreeBSD"), "mensaje inesperado: {}", error.0);
+            assert!(error.0.contains("no está soportado"), "mensaje inesperado: {}", error.0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_branch_keeps_reading_proc() {
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(REMOTE_SCRIPT)
+                .output()
+                .expect("sh disponible");
+            assert!(output.status.success(), "el script Linux debe terminar bien");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("ARKA_CPU="), "salida: {stdout}");
+
+            let metrics = parse_remote_metrics(&output.stdout, 1.0).expect("métricas de /proc");
+            assert!(metrics.memory_total_bytes() > 0);
+        }
     }
 }
