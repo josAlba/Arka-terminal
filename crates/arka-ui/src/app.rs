@@ -3057,19 +3057,15 @@ impl ArkaApp {
 
     fn render_metrics(&mut self, ui: &mut Ui) {
         let accent = self.accent();
-        // ARK-306: this interval comes from `config.json`, but `terminal.rs`
-        // still polls every 2 s. The header shows the configured value and the
-        // tooltip documents the limitation until `MetricsState` accepts it.
+        // ARK-306: the configured interval is pushed into every tab before
+        // polling, so the header matches the real cadence.
         let _ = ui
             .label(
                 RichText::new(metrics_interval_label(self.metrics_interval_seconds))
                     .small()
                     .color(self.theme.muted),
             )
-            .on_hover_text(
-                "Intervalo configurado en config.json. El sondeo real del terminal sigue \
-                 siendo cada 2 s.",
-            );
+            .on_hover_text("Intervalo de sondeo configurado en config.json (1–300 s).");
         let Some(index) = self.active else {
             ui.add_space(12.0);
             ui.label(RichText::new("MÉTRICAS").small().color(self.theme.muted));
@@ -5280,6 +5276,7 @@ impl eframe::App for ArkaApp {
             self.info(message);
         }
         for tab in &mut self.tabs {
+            tab.set_metrics_interval(self.metrics_interval_seconds);
             tab.poll_metrics(&self.application, &ctx);
         }
         let summaries: Vec<(String, HostMetricsSummary)> = self

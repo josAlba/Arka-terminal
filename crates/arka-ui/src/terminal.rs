@@ -944,7 +944,6 @@ pub fn metrics_csv(samples: &[ServerMetrics]) -> String {
     out
 }
 
-#[derive(Default)]
 pub struct MetricsState {
     pub latest: Option<ServerMetrics>,
     pub error: Option<String>,
@@ -960,6 +959,26 @@ pub struct MetricsState {
     alert_cooldowns: HashMap<AlertKind, Instant>,
     rx: Option<Receiver<Result<ServerMetrics, String>>>,
     last_poll: Option<Instant>,
+    /// Configured poll interval in seconds (1..=300), from `config.json`.
+    interval_seconds: u64,
+}
+
+impl Default for MetricsState {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            error: None,
+            history: Vec::new(),
+            samples: Vec::new(),
+            history_times: Vec::new(),
+            pending: false,
+            last_alert: None,
+            alert_cooldowns: HashMap::new(),
+            rx: None,
+            last_poll: None,
+            interval_seconds: 2,
+        }
+    }
 }
 
 impl MetricsState {
@@ -972,7 +991,12 @@ impl MetricsState {
     }
 
     fn is_due(&self) -> bool {
-        self.last_poll.is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        let interval = Duration::from_secs(self.interval_seconds.clamp(1, 300));
+        self.last_poll.is_none_or(|last| last.elapsed() >= interval)
+    }
+
+    fn set_interval(&mut self, seconds: u64) {
+        self.interval_seconds = seconds.clamp(1, 300);
     }
 
     fn record(&mut self, metrics: ServerMetrics) {
@@ -1582,6 +1606,11 @@ impl SessionTab {
     /// background tab and notifies on command end.
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
+    }
+
+    /// Applies the configured poll interval (ARK-306).
+    pub fn set_metrics_interval(&mut self, seconds: u64) {
+        self.metrics.set_interval(seconds);
     }
 
     /// Changes how many lines of terminal scrollback the raw grid keeps.
@@ -5576,5 +5605,16 @@ mod tests {
         assert!(probe_error_hint(ProbeErrorClass::Unsupported).contains("soportado"));
         assert!(probe_error_hint(ProbeErrorClass::Network).contains("conexión"));
         assert!(probe_error_hint(ProbeErrorClass::Timeout).contains("tiempo"));
+    }
+
+    #[test]
+    fn metrics_interval_is_clamped() {
+        let mut state = MetricsState::new();
+        state.set_interval(10);
+        assert_eq!(state.interval_seconds, 10);
+        state.set_interval(0);
+        assert_eq!(state.interval_seconds, 1);
+        state.set_interval(9_999);
+        assert_eq!(state.interval_seconds, 300);
     }
 }
