@@ -13,7 +13,8 @@ use crate::{
     ports::{
         Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
         RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
-        SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, WorkspaceInspector,
+        SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, VaultDocument, VaultError,
+        VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceInspector, VAULT_VERSION,
     },
     views::HostView,
 };
@@ -1014,6 +1015,275 @@ impl CommandHandler<DeleteSnippet> for DeleteSnippetHandler {
         self.snippets.delete(command.id)?;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vault export/import (ARK-105, ARK-702)
+// ---------------------------------------------------------------------------
+
+/// Outcome of a successful vault export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportReport {
+    pub hosts: usize,
+    pub snippets: usize,
+    pub has_profile: bool,
+    pub path: String,
+}
+
+/// Exports the local vault (hosts, snippets and profile) without secrets.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportVault {}
+
+impl Command for ExportVault {
+    type Output = ExportReport;
+}
+
+pub struct ExportVaultHandler {
+    hosts: Arc<dyn HostRepository>,
+    snippets: Arc<dyn SnippetRepository>,
+    profiles: Arc<dyn ProfileRepository>,
+    vault: Arc<dyn VaultStore>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ExportVaultHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        snippets: Arc<dyn SnippetRepository>,
+        profiles: Arc<dyn ProfileRepository>,
+        vault: Arc<dyn VaultStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { hosts, snippets, profiles, vault, clock }
+    }
+}
+
+impl CommandHandler<ExportVault> for ExportVaultHandler {
+    fn handle(&self, _command: ExportVault) -> Result<ExportReport, ApplicationError> {
+        let hosts = self.hosts.list()?;
+        let snippets = self.snippets.list()?;
+        let profile = self.profiles.find()?;
+
+        let document = VaultDocument {
+            version: VAULT_VERSION,
+            exported_at: self.clock.now().to_rfc3339(),
+            hosts: hosts.iter().map(vault_host_from).collect(),
+            snippets: snippets.iter().map(vault_snippet_from).collect(),
+            profile: profile.as_ref().map(vault_profile_from),
+        };
+        let report = ExportReport {
+            hosts: document.hosts.len(),
+            snippets: document.snippets.len(),
+            has_profile: document.profile.is_some(),
+            path: self.vault.location(),
+        };
+
+        self.vault.write(&document).map_err(vault_error)?;
+        Ok(report)
+    }
+}
+
+/// Outcome of a vault import. Invalid items are counted in `errors` instead of
+/// aborting the whole operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultImportReport {
+    pub hosts_imported: usize,
+    pub hosts_skipped: usize,
+    pub snippets_imported: usize,
+    pub snippets_skipped: usize,
+    pub profile_imported: bool,
+    pub errors: Vec<String>,
+}
+
+/// Imports the portable vault document.
+///
+/// Existing endpoints (`hostname`, `port`, `username`) and snippets with the
+/// same name and command are skipped. The profile is imported when there is no
+/// local profile yet, or when `replace_profile` is set.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportVault {
+    pub replace_profile: bool,
+}
+
+impl Command for ImportVault {
+    type Output = VaultImportReport;
+}
+
+pub struct ImportVaultHandler {
+    hosts: Arc<dyn HostRepository>,
+    snippets: Arc<dyn SnippetRepository>,
+    profiles: Arc<dyn ProfileRepository>,
+    vault: Arc<dyn VaultStore>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl ImportVaultHandler {
+    pub fn new(
+        hosts: Arc<dyn HostRepository>,
+        snippets: Arc<dyn SnippetRepository>,
+        profiles: Arc<dyn ProfileRepository>,
+        vault: Arc<dyn VaultStore>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { hosts, snippets, profiles, vault, clock, ids }
+    }
+}
+
+impl CommandHandler<ImportVault> for ImportVaultHandler {
+    fn handle(&self, command: ImportVault) -> Result<VaultImportReport, ApplicationError> {
+        let document = self.vault.read().map_err(vault_error)?;
+        if document.version != VAULT_VERSION {
+            return Err(ApplicationError::InvalidInput(format!(
+                "versión de vault no soportada: {}",
+                document.version
+            )));
+        }
+
+        let now = self.clock.now();
+        let mut report = VaultImportReport::default();
+        let mut existing_hosts = self.hosts.list()?;
+
+        for candidate in document.hosts {
+            let label = candidate.name.clone();
+            let host = match Host::create(
+                self.ids.host_id(),
+                NewHost {
+                    name: candidate.name,
+                    hostname: candidate.hostname,
+                    port: Some(candidate.port),
+                    username: candidate.username,
+                    auth: candidate.auth,
+                    tags: candidate.tags,
+                    group: candidate.group,
+                },
+                now,
+            ) {
+                Ok(host) => host,
+                Err(error) => {
+                    report.errors.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+
+            let duplicated = existing_hosts.iter().any(|saved| {
+                saved.hostname() == host.hostname()
+                    && saved.port() == host.port()
+                    && saved.username() == host.username()
+            });
+            if duplicated {
+                report.hosts_skipped += 1;
+                continue;
+            }
+
+            let mut host = host;
+            if candidate.favorite {
+                host.set_favorite(true, now);
+            }
+            match self.hosts.save(&host) {
+                Ok(()) => {
+                    report.hosts_imported += 1;
+                    existing_hosts.push(host);
+                }
+                Err(error) => report.errors.push(format!("{label}: {error}")),
+            }
+        }
+
+        let mut existing_snippets = self.snippets.list()?;
+        for candidate in document.snippets {
+            let label = candidate.name.clone();
+            let snippet = match Snippet::create(
+                self.ids.snippet_id(),
+                candidate.name,
+                candidate.command,
+                candidate.tags,
+                now,
+            ) {
+                Ok(snippet) => snippet,
+                Err(error) => {
+                    report.errors.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+
+            let duplicated = existing_snippets.iter().any(|saved| {
+                saved.name() == snippet.name() && saved.command() == snippet.command()
+            });
+            if duplicated {
+                report.snippets_skipped += 1;
+                continue;
+            }
+
+            match self.snippets.save(&snippet) {
+                Ok(()) => {
+                    report.snippets_imported += 1;
+                    existing_snippets.push(snippet);
+                }
+                Err(error) => report.errors.push(format!("{label}: {error}")),
+            }
+        }
+
+        if let Some(candidate) = document.profile {
+            let current = self.profiles.find()?;
+            if current.is_none() || command.replace_profile {
+                let result = match current {
+                    Some(mut profile) => profile
+                        .update(candidate.name, candidate.email, candidate.accent, now)
+                        .map(|()| profile),
+                    None => arka_domain::Profile::new(
+                        self.ids.profile_id(),
+                        candidate.name,
+                        candidate.email,
+                        candidate.accent,
+                        now,
+                    ),
+                };
+                match result {
+                    Ok(profile) => match self.profiles.save(&profile) {
+                        Ok(()) => report.profile_imported = true,
+                        Err(error) => report.errors.push(format!("perfil: {error}")),
+                    },
+                    Err(error) => report.errors.push(format!("perfil: {error}")),
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn vault_host_from(host: &Host) -> VaultHost {
+    VaultHost {
+        name: host.name().to_owned(),
+        hostname: host.hostname().to_owned(),
+        port: host.port(),
+        username: host.username().to_owned(),
+        auth: host.auth().clone(),
+        tags: host.tags().map(str::to_owned).collect(),
+        group: host.group().map(str::to_owned),
+        favorite: host.is_favorite(),
+    }
+}
+
+fn vault_snippet_from(snippet: &Snippet) -> VaultSnippet {
+    VaultSnippet {
+        name: snippet.name().to_owned(),
+        command: snippet.command().to_owned(),
+        tags: snippet.tags().to_vec(),
+    }
+}
+
+fn vault_profile_from(profile: &arka_domain::Profile) -> VaultProfile {
+    VaultProfile {
+        name: profile.name().to_owned(),
+        email: profile.email().map(str::to_owned),
+        accent: Some(profile.accent().to_hex()),
+    }
+}
+
+fn vault_error(error: VaultError) -> ApplicationError {
+    ApplicationError::InvalidInput(error.to_string())
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ use arka_domain::{
     SnippetId, WorkspaceContext,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -119,6 +120,74 @@ impl KnownHostsError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
+}
+
+/// Version of the portable vault document understood by this build.
+pub const VAULT_VERSION: u32 = 1;
+
+/// Portable, secret-free snapshot of the local vault.
+///
+/// The document carries hosts, snippets and the profile in plain JSON. It never
+/// contains passwords, passphrases or key material; `AuthMethod::Password`
+/// only records that the user authenticates with a password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultDocument {
+    pub version: u32,
+    pub exported_at: String,
+    pub hosts: Vec<VaultHost>,
+    pub snippets: Vec<VaultSnippet>,
+    pub profile: Option<VaultProfile>,
+}
+
+/// One host inside a [`VaultDocument`]. Deliberately has no password field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultHost {
+    pub name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
+    pub tags: Vec<String>,
+    pub group: Option<String>,
+    pub favorite: bool,
+}
+
+/// One reusable snippet inside a [`VaultDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSnippet {
+    pub name: String,
+    pub command: String,
+    pub tags: Vec<String>,
+}
+
+/// Optional profile inside a [`VaultDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultProfile {
+    pub name: String,
+    pub email: Option<String>,
+    pub accent: Option<String>,
+}
+
+/// Failure while reading or writing a vault document.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error del vault: {0}")]
+pub struct VaultError(pub String);
+
+impl VaultError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Persistence port for the portable vault document.
+///
+/// `location` reports where the document lives so the UI can tell the user
+/// which file was written. Adapters must never serialize secrets.
+pub trait VaultStore: Send + Sync {
+    fn write(&self, document: &VaultDocument) -> Result<(), VaultError>;
+    fn read(&self) -> Result<VaultDocument, VaultError>;
+    fn location(&self) -> String;
 }
 
 /// Time source, injected to keep handlers deterministic in tests.

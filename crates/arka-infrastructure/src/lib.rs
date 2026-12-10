@@ -30,6 +30,7 @@ pub mod ssh;
 pub mod ssh_config;
 pub mod ssh_manager;
 pub mod ssh_terminal;
+pub mod vault_file;
 pub mod workspace;
 
 pub use builder::{bootstrap, ArkaRuntime, BootstrapError};
@@ -48,4 +49,5 @@ pub use sqlite::SqliteStore;
 pub use ssh_config::FileSshConfigImporter;
 pub use ssh_manager::{RepositoryAuthResolver, RusshConnectionManager};
 pub use ssh_terminal::SshTerminalBackend;
+pub use vault_file::FileVaultStore;
 pub use workspace::GitCliInspector;

@@ -10,14 +10,15 @@ use std::{
 
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
-    DeleteSnippet, Dependencies, DuplicateHost, GetHost, GetKnownHostKeys, GetProfile, GetSession,
-    HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportedHost,
-    InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
-    ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository,
-    QuickConnect, RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError,
-    SecretStore, SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError,
-    SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost,
-    UpdateSnippet, WorkspaceError, WorkspaceInspector,
+    DeleteSnippet, Dependencies, DuplicateHost, ExportVault, GetHost, GetKnownHostKeys, GetProfile,
+    GetSession, HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault,
+    ImportedHost, InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector,
+    ListHosts, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError,
+    ProfileRepository, QuickConnect, RemoteAuth, RemoteWorkspaceInspector, RepositoryError,
+    SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost, SnippetRepository,
+    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    UpdateHost, UpdateSnippet, VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet,
+    VaultStore, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -111,6 +112,36 @@ impl SnippetRepository for MemorySnippets {
     fn delete(&self, id: SnippetId) -> Result<(), RepositoryError> {
         self.0.lock().unwrap().remove(&id);
         Ok(())
+    }
+}
+
+/// In-memory vault file used by the export/import tests. It keeps the last
+/// document written, exactly as the JSON adapter would persist it.
+#[derive(Default)]
+struct MemoryVault(Mutex<Option<VaultDocument>>);
+
+impl MemoryVault {
+    fn document(&self) -> Option<VaultDocument> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl VaultStore for MemoryVault {
+    fn write(&self, document: &VaultDocument) -> Result<(), VaultError> {
+        *self.0.lock().unwrap() = Some(document.clone());
+        Ok(())
+    }
+
+    fn read(&self) -> Result<VaultDocument, VaultError> {
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| VaultError::new("no hay ningún vault exportado"))
+    }
+
+    fn location(&self) -> String {
+        "memoria".to_owned()
     }
 }
 
@@ -325,9 +356,14 @@ struct Fixture {
     remote: Arc<FakeRemoteInspector>,
     ssh_config: Arc<FakeSshConfig>,
     known_hosts: Arc<FakeKnownHosts>,
+    vault: Arc<MemoryVault>,
 }
 
 fn fixture() -> Fixture {
+    fixture_with_vault(Arc::new(MemoryVault::default()))
+}
+
+fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
     let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::new())));
     let profiles = Arc::new(MemoryProfiles(Mutex::new(None)));
     let sessions = Arc::new(MemorySessions(Mutex::new(HashMap::new())));
@@ -354,9 +390,21 @@ fn fixture() -> Fixture {
         remote_inspector: remote.clone(),
         ssh_config: ssh_config.clone(),
         known_hosts: known_hosts.clone(),
+        vault: vault.clone(),
     });
 
-    Fixture { app, hosts, profiles, secrets, snippets, terminal, remote, ssh_config, known_hosts }
+    Fixture {
+        app,
+        hosts,
+        profiles,
+        secrets,
+        snippets,
+        terminal,
+        remote,
+        ssh_config,
+        known_hosts,
+        vault,
+    }
 }
 
 fn create_host_command(hostname: &str) -> CreateHost {
@@ -1092,6 +1140,221 @@ fn update_snippet_on_unknown_id_fails_without_creating_it() {
 fn list_snippets_is_empty_on_a_fresh_application() {
     let fixture = fixture();
     assert!(fixture.app.query(ListSnippets).unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Vault export/import (ARK-105/ARK-702)
+// ---------------------------------------------------------------------------
+
+fn vault_host(hostname: &str, name: &str) -> VaultHost {
+    VaultHost {
+        name: name.into(),
+        hostname: hostname.into(),
+        port: 22,
+        username: "deploy".into(),
+        auth: AuthMethod::Agent,
+        tags: vec!["imported".into()],
+        group: None,
+        favorite: false,
+    }
+}
+
+#[test]
+fn vault_export_then_import_roundtrips_hosts_snippets_and_profile() {
+    let first = fixture();
+    let host_id = first.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    first.app.dispatch(SetFavoriteHost { id: host_id, favorite: true }).unwrap();
+    first
+        .app
+        .dispatch(create_snippet_command("Desplegar api", "kubectl rollout restart deploy/api"))
+        .unwrap();
+    first
+        .app
+        .dispatch(SaveProfile {
+            name: "José Alba".into(),
+            email: Some("jose@example.com".into()),
+            accent_hex: Some("#0ea5e9".into()),
+        })
+        .unwrap();
+
+    let report = first.app.dispatch(ExportVault {}).unwrap();
+    assert_eq!(report.hosts, 1);
+    assert_eq!(report.snippets, 1);
+    assert!(report.has_profile);
+    assert_eq!(report.path, "memoria");
+
+    let document = first.vault.document().expect("el export debe escribir un documento");
+    assert_eq!(document.version, 1);
+    assert_eq!(document.exported_at, "2023-11-14T22:13:20+00:00");
+    assert_eq!(document.hosts.len(), 1);
+    assert_eq!(document.hosts[0].hostname, "prod.example.com");
+    assert!(document.hosts[0].favorite);
+    assert_eq!(document.snippets[0].name, "Desplegar api");
+    assert_eq!(document.profile.as_ref().unwrap().email.as_deref(), Some("jose@example.com"));
+
+    // A second installation (fresh repositories) imports the same document.
+    let second = fixture_with_vault(Arc::clone(&first.vault));
+    let imported = second.app.dispatch(ImportVault { replace_profile: true }).unwrap();
+    assert_eq!(
+        imported,
+        arka_application::VaultImportReport {
+            hosts_imported: 1,
+            hosts_skipped: 0,
+            snippets_imported: 1,
+            snippets_skipped: 0,
+            profile_imported: true,
+            errors: Vec::new(),
+        }
+    );
+
+    let hosts = second.app.query(ListHosts).unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].name, "Producción");
+    assert_eq!(hosts[0].hostname, "prod.example.com");
+    assert_eq!(hosts[0].port, 2222);
+    assert_eq!(hosts[0].username, "deploy");
+    assert_eq!(hosts[0].auth_kind, "password");
+    assert_eq!(hosts[0].tags, vec!["prod".to_owned(), "web".to_owned()]);
+    assert_eq!(hosts[0].group.as_deref(), Some("AWS"));
+    assert!(hosts[0].favorite);
+    assert!(!hosts[0].has_password, "el vault no migra secretos");
+
+    let snippets = second.app.query(ListSnippets).unwrap();
+    assert_eq!(snippets.len(), 1);
+    assert_eq!(snippets[0].name, "Desplegar api");
+    assert_eq!(snippets[0].command, "kubectl rollout restart deploy/api");
+    assert_eq!(snippets[0].tags, vec!["ops".to_owned()]);
+
+    let profile = second.app.query(GetProfile).unwrap().unwrap();
+    assert_eq!(profile.name, "José Alba");
+    assert_eq!(profile.accent_hex, "#0ea5e9");
+    assert!(profile.is_gravatar);
+}
+
+#[test]
+fn vault_import_skips_duplicate_hosts_and_snippets() {
+    let fixture = fixture();
+    fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    fixture
+        .app
+        .dispatch(create_snippet_command("Desplegar api", "kubectl rollout restart deploy/api"))
+        .unwrap();
+
+    let document = VaultDocument {
+        version: 1,
+        exported_at: "2023-11-14T22:13:20+00:00".into(),
+        hosts: vec![
+            VaultHost {
+                name: "Producción repetida".into(),
+                hostname: "PROD.example.com".into(),
+                port: 2222,
+                username: "deploy".into(),
+                auth: AuthMethod::Password,
+                tags: vec![],
+                group: None,
+                favorite: false,
+            },
+            vault_host("staging.example.com", "Staging"),
+        ],
+        snippets: vec![
+            VaultSnippet {
+                name: "Desplegar api".into(),
+                command: "kubectl rollout restart deploy/api".into(),
+                tags: vec![],
+            },
+            VaultSnippet {
+                name: "Ver logs".into(),
+                command: "kubectl logs -f deploy/api".into(),
+                tags: vec!["k8s".into()],
+            },
+        ],
+        profile: None,
+    };
+    fixture.vault.write(&document).unwrap();
+
+    let report = fixture.app.dispatch(ImportVault { replace_profile: false }).unwrap();
+
+    assert_eq!(report.hosts_imported, 1);
+    assert_eq!(report.hosts_skipped, 1);
+    assert_eq!(report.snippets_imported, 1);
+    assert_eq!(report.snippets_skipped, 1);
+    assert!(!report.profile_imported);
+    assert!(report.errors.is_empty());
+    assert_eq!(fixture.app.query(ListHosts).unwrap().len(), 2);
+    assert_eq!(fixture.app.query(ListSnippets).unwrap().len(), 2);
+}
+
+#[test]
+fn vault_import_validates_items_and_keeps_going() {
+    let fixture = fixture();
+    let document = VaultDocument {
+        version: 1,
+        exported_at: "2023-11-14T22:13:20+00:00".into(),
+        hosts: vec![
+            VaultHost { hostname: "bad host".into(), ..vault_host("bad host", "Malo") },
+            vault_host("good.example.com", "Bueno"),
+        ],
+        snippets: vec![
+            VaultSnippet { name: "  ".into(), command: "ls".into(), tags: vec![] },
+            VaultSnippet { name: "Listar".into(), command: "ls -la".into(), tags: vec![] },
+        ],
+        profile: Some(VaultProfile { name: "  ".into(), email: None, accent: None }),
+    };
+    fixture.vault.write(&document).unwrap();
+
+    let report = fixture.app.dispatch(ImportVault { replace_profile: true }).unwrap();
+
+    assert_eq!(report.hosts_imported, 1);
+    assert_eq!(report.hosts_skipped, 0);
+    assert_eq!(report.snippets_imported, 1);
+    assert_eq!(report.snippets_skipped, 0);
+    assert!(!report.profile_imported);
+    assert_eq!(report.errors.len(), 3, "un error por host, snippet y perfil: {:?}", report.errors);
+    assert_eq!(fixture.app.query(ListHosts).unwrap()[0].name, "Bueno");
+    assert!(fixture.app.query(GetProfile).unwrap().is_none());
+}
+
+#[test]
+fn vault_import_does_not_overwrite_an_existing_profile_unless_requested() {
+    let fixture = fixture();
+    fixture
+        .app
+        .dispatch(SaveProfile { name: "Local".into(), email: None, accent_hex: None })
+        .unwrap();
+    fixture
+        .vault
+        .write(&VaultDocument {
+            version: 1,
+            exported_at: "2023-11-14T22:13:20+00:00".into(),
+            hosts: vec![],
+            snippets: vec![],
+            profile: Some(VaultProfile {
+                name: "Importado".into(),
+                email: Some("importado@example.com".into()),
+                accent: Some("#f97316".into()),
+            }),
+        })
+        .unwrap();
+
+    let report = fixture.app.dispatch(ImportVault { replace_profile: false }).unwrap();
+    assert!(!report.profile_imported);
+    assert_eq!(fixture.app.query(GetProfile).unwrap().unwrap().name, "Local");
+
+    let report = fixture.app.dispatch(ImportVault { replace_profile: true }).unwrap();
+    assert!(report.profile_imported);
+    assert_eq!(fixture.app.query(GetProfile).unwrap().unwrap().name, "Importado");
+}
+
+#[test]
+fn vault_import_without_a_document_returns_a_spanish_error() {
+    let fixture = fixture();
+    let error = fixture.app.dispatch(ImportVault { replace_profile: false }).unwrap_err();
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("vault"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
 }
 
 // Small convenience used by one test.

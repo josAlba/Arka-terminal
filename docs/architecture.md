@@ -142,6 +142,9 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   en `ArkaRuntime` y se libera al cerrar.
 - Al abrir se ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` best-effort (un checkpoint
   busy con lectores activos no impide arrancar).
+- Export/import del vault en JSON versionado (`vault-export.json`) con hosts,
+  snippets y perfil; nunca incluye secretos. Importa con deduplicación y errores
+  por elemento sin abortar.
 - Si el archivo no es una DB válida, se renombra a `<db>.corrupt-<ts>` (con sus
   sidecars) y se crea una DB nueva; `recovered_from()` alimenta el banner de
   arranque con la ruta del backup.

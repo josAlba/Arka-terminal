@@ -7,7 +7,7 @@ use std::{
 use arka_application::{
     Application, Dependencies, KnownHostsInspector, MetricsProbe, ProbeError,
     RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
-    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, VaultStore,
     WorkspaceInspector,
 };
 use arka_domain::SessionId;
@@ -27,6 +27,7 @@ use crate::{
     ssh_config::FileSshConfigImporter,
     ssh_manager::{RepositoryAuthResolver, RusshConnectionManager},
     ssh_terminal::SshTerminalBackend,
+    vault_file::FileVaultStore,
     workspace::GitCliInspector,
 };
 
@@ -202,6 +203,9 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let ssh_config: Arc<dyn SshConfigImporter> = Arc::new(FileSshConfigImporter::new());
     // Read-only look at `~/.ssh/known_hosts`: public fingerprints for the editor.
     let known_hosts: Arc<dyn KnownHostsInspector> = Arc::new(FileKnownHostsInspector::new());
+    // Portable snapshot without secrets; the UI exports and imports this file.
+    let vault: Arc<dyn VaultStore> =
+        Arc::new(FileVaultStore::new(data_dir.join("vault-export.json")));
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -217,6 +221,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         remote_inspector,
         ssh_config,
         known_hosts,
+        vault,
     });
 
     Ok(ArkaRuntime {

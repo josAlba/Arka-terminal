@@ -27,7 +27,8 @@ pub use ports::{
     KnownHostsInspector, MetricsProbe, MetricsTarget, ProbeError, ProfileRepository, RemoteAuth,
     RemoteWorkspaceInspector, RepositoryError, SecretError, SecretStore, SessionRepository,
     SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend, TerminalError,
-    TerminalEvent, TerminalSpec, WorkspaceError, WorkspaceInspector,
+    TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet,
+    VaultStore, WorkspaceError, WorkspaceInspector, VAULT_VERSION,
 };
 pub use queries::*;
 pub use ssh_manager::{

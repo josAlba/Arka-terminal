@@ -8,9 +8,10 @@ use std::{
 };
 
 use arka_application::{
-    Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, GetKnownHostKeys,
-    GetProfile, HostView, ImportSshConfig, InspectRemoteWorkspace, InspectWorkspace, ListHosts,
-    ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost, SnippetView,
+    Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
+    GetKnownHostKeys, GetProfile, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace,
+    InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost,
+    SnippetView,
 };
 use arka_domain::{HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
@@ -291,6 +292,48 @@ impl ArkaApp {
         }
     }
 
+    /// Exports the vault to the default JSON file. Local file I/O only, so it is
+    /// safe to run synchronously from the UI thread.
+    fn export_vault(&mut self) {
+        match self.application.dispatch(ExportVault {}) {
+            Ok(report) => {
+                let profile = if report.has_profile { "con perfil" } else { "sin perfil" };
+                self.info(format!(
+                    "Vault exportado: {} hosts, {} snippets, {profile}. Archivo: {}",
+                    report.hosts, report.snippets, report.path
+                ));
+            }
+            Err(error) => self.error(format!("No se pudo exportar el vault: {error}")),
+        }
+    }
+
+    /// Imports the vault, replacing an existing profile, and refreshes the
+    /// sidebar so new hosts, snippets and profile show up immediately.
+    fn import_vault(&mut self) {
+        match self.application.dispatch(ImportVault { replace_profile: true }) {
+            Ok(report) => {
+                self.reload_hosts();
+                self.reload_snippets();
+                self.reload_profile();
+                let profile =
+                    if report.profile_imported { "perfil importado" } else { "perfil sin cambios" };
+                let summary = format!(
+                    "Vault importado: {} hosts ({} omitidos), {} snippets ({} omitidos), {profile}.",
+                    report.hosts_imported,
+                    report.hosts_skipped,
+                    report.snippets_imported,
+                    report.snippets_skipped
+                );
+                if let Some(error) = report.errors.first() {
+                    self.error(format!("{summary} — primer error: {error}"));
+                } else {
+                    self.info(summary);
+                }
+            }
+            Err(error) => self.error(format!("No se pudo importar el vault: {error}")),
+        }
+    }
+
     /// Imports `~/.ssh/config`. It is a small local file read, so doing it on
     /// the UI thread keeps the code simple and the feedback immediate.
     fn import_ssh_config(&mut self) {
@@ -502,6 +545,24 @@ impl ArkaApp {
         {
             self.open_local();
         }
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("Exportar vault")
+                .on_hover_text(
+                    "Guarda hosts, snippets y perfil en vault-export.json, sin contraseñas",
+                )
+                .clicked()
+            {
+                self.export_vault();
+            }
+            if ui
+                .small_button("Importar vault")
+                .on_hover_text("Importa vault-export.json y omite hosts y snippets que ya existan")
+                .clicked()
+            {
+                self.import_vault();
+            }
+        });
         ui.add_space(12.0);
 
         ui.horizontal(|ui| {

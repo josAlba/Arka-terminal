@@ -38,6 +38,8 @@ resumen). Los datos viven en:
   `arka.db.bak-vN-<ts>`; si está corrupta, se conserva
   `arka.db.corrupt-<ts>` y se crea una base nueva. `arka.lock` impide dos
   instancias escribiendo a la vez; al abrir se hace checkpoint WAL best-effort.
+- Vault portable: `vault-export.json` con hosts/snippets/perfil, **sin
+  contraseñas**; importación con deduplicación.
 - Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
   `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`

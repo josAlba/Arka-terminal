@@ -5,7 +5,8 @@ use crate::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
         DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
-        DuplicateHostHandler, ImportSshConfig, ImportSshConfigHandler, InspectRemoteWorkspace,
+        DuplicateHostHandler, ExportVault, ExportVaultHandler, ImportSshConfig,
+        ImportSshConfigHandler, ImportVault, ImportVaultHandler, InspectRemoteWorkspace,
         InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
         OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect, QuickConnectHandler,
         ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
@@ -17,7 +18,7 @@ use crate::{
     ports::{
         Clock, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe, ProfileRepository,
         RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
-        SshConfigImporter, TerminalBackend, WorkspaceInspector,
+        SshConfigImporter, TerminalBackend, VaultStore, WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
@@ -41,6 +42,7 @@ pub struct Dependencies {
     pub remote_inspector: Arc<dyn RemoteWorkspaceInspector>,
     pub ssh_config: Arc<dyn SshConfigImporter>,
     pub known_hosts: Arc<dyn KnownHostsInspector>,
+    pub vault: Arc<dyn VaultStore>,
 }
 
 /// Composition root for the CQRS buses.
@@ -144,6 +146,22 @@ impl Application {
         ));
         commands
             .register::<DeleteSnippet, _>(DeleteSnippetHandler::new(Arc::clone(&deps.snippets)));
+
+        commands.register::<ExportVault, _>(ExportVaultHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.snippets),
+            Arc::clone(&deps.profiles),
+            Arc::clone(&deps.vault),
+            Arc::clone(&deps.clock),
+        ));
+        commands.register::<ImportVault, _>(ImportVaultHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.snippets),
+            Arc::clone(&deps.profiles),
+            Arc::clone(&deps.vault),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
 
         let mut queries = QueryBus::new();
         queries.register::<ListHosts, _>(ListHostsHandler::new(
