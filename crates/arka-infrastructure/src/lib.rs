@@ -18,6 +18,7 @@
 pub mod builder;
 pub mod clock;
 pub mod host_key_prompt;
+pub mod instance_lock;
 pub mod known_hosts_info;
 pub mod local_terminal;
 pub mod metrics;

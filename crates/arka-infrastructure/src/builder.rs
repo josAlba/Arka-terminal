@@ -16,6 +16,7 @@ use thiserror::Error;
 use crate::{
     clock::{SystemClock, UuidIds},
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
+    instance_lock::{InstanceLock, InstanceLockError},
     known_hosts_info::FileKnownHostsInspector,
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
@@ -41,6 +42,8 @@ pub enum BootstrapError {
     Terminal(#[from] TerminalError),
     #[error("error de E/S al preparar el directorio de datos: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    InstanceLock(#[from] InstanceLockError),
 }
 
 /// Fully wired application plus the data directory it uses.
@@ -51,6 +54,8 @@ pub struct ArkaRuntime {
     pub warnings: Vec<String>,
     /// Pending SSH host-key confirmations the UI must answer (ARK-204P).
     pub host_key_prompts: Receiver<HostKeyPromptRequest>,
+    /// Keeps the single-instance advisory lock alive for the whole runtime.
+    _instance_lock: InstanceLock,
 }
 
 /// Spanish warning for a corrupt database that was moved aside and replaced by
@@ -163,6 +168,8 @@ impl TerminalBackend for TerminalRouter {
 /// Composition root: opens storage, builds adapters and the CQRS application.
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let data_dir = ensure_data_dir()?;
+    // Refuse a second writer before opening the database.
+    let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
     let store = Arc::new(SqliteStore::open(&database_path())?);
     let secrets = Arc::new(fallback_store(secrets_path())?);
     // A single startup probe of the keyring decides whether to warn the user
@@ -212,7 +219,13 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         known_hosts,
     });
 
-    Ok(ArkaRuntime { application: Arc::new(application), data_dir, warnings, host_key_prompts })
+    Ok(ArkaRuntime {
+        application: Arc::new(application),
+        data_dir,
+        warnings,
+        host_key_prompts,
+        _instance_lock: instance_lock,
+    })
 }
 
 #[cfg(test)]

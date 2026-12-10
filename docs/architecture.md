@@ -138,6 +138,10 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 - Antes de migrar se copia la DB y sus sidecars a `<db>.bak-vN-<ts>` (0600); si
   el backup falla, no se migra.
 - DB y sidecars `-wal`/`-shm` a `0600`; directorio `0700`.
+- `arka.lock` con lock exclusivo evita dos instancias escribiendo; el guard vive
+  en `ArkaRuntime` y se libera al cerrar.
+- Al abrir se ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` best-effort (un checkpoint
+  busy con lectores activos no impide arrancar).
 - Si el archivo no es una DB válida, se renombra a `<db>.corrupt-<ts>` (con sus
   sidecars) y se crea una DB nueva; `recovered_from()` alimenta el banner de
   arranque con la ruta del backup.

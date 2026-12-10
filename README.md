@@ -36,7 +36,8 @@ resumen). Los datos viven en:
 - Linux: `~/.local/share/arka/`
 - Base de datos: `arka.db` (SQLite). Antes de migrar se guarda
   `arka.db.bak-vN-<ts>`; si está corrupta, se conserva
-  `arka.db.corrupt-<ts>` y se crea una base nueva.
+  `arka.db.corrupt-<ts>` y se crea una base nueva. `arka.lock` impide dos
+  instancias escribiendo a la vez; al abrir se hace checkpoint WAL best-effort.
 - Secretos: keyring del sistema (Secret Service/Keychain) con fallback a
   `secrets.json` (`0600`) si el keyring no está disponible
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`

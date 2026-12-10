@@ -130,6 +130,8 @@ impl SqliteStore {
                 restrict_permissions(&sidecar, 0o600).map_err(OpenFailure::other)?;
             }
         }
+        // Best effort: a busy checkpoint must not prevent startup.
+        let _ = store.maintenance();
         Ok(store)
     }
 
@@ -174,6 +176,16 @@ impl SqliteStore {
             .map_err(|_| OpenFailure::other(RepositoryError::new("conexión SQLite bloqueada")))?;
         conn.execute_batch(PRAGMAS).map_err(OpenFailure::from_rusqlite)?;
         migrate(&conn)
+    }
+
+    /// Best-effort WAL checkpoint on startup (ARK-704).
+    ///
+    /// A busy checkpoint is normal when another reader is active; SQLite still
+    /// returns a row, so it is not treated as a startup failure.
+    pub fn maintenance(&self) -> Result<(), RepositoryError> {
+        self.connection()?
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(db_error)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
@@ -1114,6 +1126,18 @@ mod tests {
 
     fn schema_version(store: &SqliteStore) -> u32 {
         store.connection().unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn wal_maintenance_keeps_data() {
+        let path = temp_path("wal");
+        cleanup(&path);
+        let store = SqliteStore::open(&path).unwrap();
+        let saved = host();
+        HostRepository::save(&store, &saved).unwrap();
+        store.maintenance().expect("checkpoint WAL");
+        assert!(HostRepository::find_by_id(&store, saved.id()).unwrap().is_some());
+        cleanup(&path);
     }
 
     #[test]
