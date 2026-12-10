@@ -21,8 +21,8 @@ use arka_application::{
     RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
     SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir, SftpRead, SftpRename,
     SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend,
-    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet, VaultDocument,
-    VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
+    TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateProfileAvatar, UpdateSnippet,
+    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
     WorkspaceInspector,
 };
 use arka_domain::{
@@ -1026,6 +1026,74 @@ fn first_run_profile_is_created_and_then_updated() {
     assert_eq!(updated.name, "José A.");
     assert_eq!(updated.accent_hex, "#f97316");
     assert_eq!(fixture.profiles.find().unwrap().unwrap().id(), id);
+}
+
+#[test]
+fn update_profile_avatar_persists_local_path_and_privacy() {
+    let fixture = fixture();
+    fixture
+        .app
+        .dispatch(SaveProfile {
+            name: "José".into(),
+            email: Some("jose@example.com".into()),
+            accent_hex: Some("#2dd4bf".into()),
+        })
+        .unwrap();
+
+    fixture
+        .app
+        .dispatch(UpdateProfileAvatar {
+            local_path: Some("/home/jose/foto.png".into()),
+            cache_path: Some("/data/avatars/perfil.png".into()),
+            use_gravatar: false,
+        })
+        .unwrap();
+
+    let profile = fixture.app.query(GetProfile).unwrap().unwrap();
+    assert_eq!(profile.avatar_local.as_deref(), Some("/home/jose/foto.png"));
+    assert_eq!(profile.avatar_cache.as_deref(), Some("/data/avatars/perfil.png"));
+    assert_eq!(profile.avatar_file.as_deref(), Some("/data/avatars/perfil.png"));
+    assert!(!profile.use_gravatar);
+    assert!(profile.avatar_url.as_deref().unwrap_or_default().starts_with("file://"));
+    assert!(!profile.is_gravatar);
+
+    fixture
+        .app
+        .dispatch(UpdateProfileAvatar { local_path: None, cache_path: None, use_gravatar: true })
+        .unwrap();
+    let restored = fixture.app.query(GetProfile).unwrap().unwrap();
+    assert!(restored.avatar_file.is_none());
+    assert!(restored.use_gravatar);
+    assert!(restored.avatar_url.unwrap().contains("gravatar.com"));
+}
+
+#[test]
+fn update_profile_avatar_rejects_invalid_paths_and_missing_profile() {
+    let fixture = fixture();
+    let error = fixture
+        .app
+        .dispatch(UpdateProfileAvatar {
+            local_path: Some("foto.png".into()),
+            cache_path: None,
+            use_gravatar: true,
+        })
+        .unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::InvalidInput(_)));
+
+    fixture
+        .app
+        .dispatch(SaveProfile { name: "José".into(), email: None, accent_hex: None })
+        .unwrap();
+    let error = fixture
+        .app
+        .dispatch(UpdateProfileAvatar {
+            local_path: Some("/home/jose/foto.bmp".into()),
+            cache_path: None,
+            use_gravatar: true,
+        })
+        .unwrap_err();
+    assert!(matches!(error, arka_application::ApplicationError::Profile(_)));
+    assert!(fixture.app.query(GetProfile).unwrap().unwrap().avatar_local.is_none());
 }
 
 #[test]

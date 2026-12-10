@@ -87,8 +87,17 @@ pub struct ProfileView {
     pub name: String,
     pub email: Option<String>,
     pub accent_hex: String,
+    /// Image URL the avatar renderer should load: a `file://` URI for a local
+    /// avatar or the Gravatar URL when enabled.
     pub avatar_url: Option<String>,
+    /// Raw path of the avatar rendered, if it is local (cache first).
     pub avatar_file: Option<String>,
+    /// Local avatar chosen by the user (before caching).
+    pub avatar_local: Option<String>,
+    /// Cached copy under the data directory, when present.
+    pub avatar_cache: Option<String>,
+    /// Whether Gravatar may be contacted at all (ARK-404).
+    pub use_gravatar: bool,
     pub initials: String,
     pub is_gravatar: bool,
 }
@@ -96,24 +105,33 @@ pub struct ProfileView {
 impl ProfileView {
     #[must_use]
     pub fn from_profile(profile: &Profile) -> Self {
-        let avatar_file = match profile.gravatar_url(256) {
-            Some(_) => None,
-            None => match profile.avatar() {
-                arka_domain::AvatarSource::LocalFile { path } => Some(path.clone()),
-                _ => None,
-            },
+        let avatar_file = profile.avatar_display_path().map(str::to_owned);
+        let avatar_url = match &avatar_file {
+            Some(path) => Some(file_uri(path)),
+            None => profile.gravatar_url(256),
         };
         Self {
             id: profile.id().to_string(),
             name: profile.name().to_owned(),
             email: profile.email().map(str::to_owned),
             accent_hex: profile.accent().to_hex(),
-            avatar_url: profile.gravatar_url(256),
+            avatar_url,
             avatar_file,
+            avatar_local: profile.avatar_local().map(str::to_owned),
+            avatar_cache: profile.avatar_cache().map(str::to_owned),
+            use_gravatar: profile.use_gravatar(),
             initials: profile.initials(),
-            is_gravatar: matches!(profile.avatar(), arka_domain::AvatarSource::Gravatar { .. }),
+            is_gravatar: profile.gravatar_url(256).is_some(),
         }
     }
+}
+
+/// Builds a `file://` URI understood by the egui image loaders.
+///
+/// Paths are already absolute; this only prepends the scheme. It is best effort
+/// and never panics: a path with spaces is passed through unchanged.
+fn file_uri(path: &str) -> String {
+    format!("file://{path}")
 }
 
 /// Read model for a live terminal tab.
@@ -152,5 +170,61 @@ impl SessionView {
             cwd: session.cwd().map(str::to_owned),
             opened_at: session.opened_at().to_rfc3339(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arka_domain::{Profile, ProfileId};
+    use chrono::DateTime;
+
+    fn profile() -> Profile {
+        Profile::new(
+            ProfileId::new(),
+            "José Alba",
+            Some("jose@example.com".into()),
+            Some("#0ea5e9".into()),
+            DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
+        )
+        .expect("perfil válido")
+    }
+
+    #[test]
+    fn profile_view_uses_gravatar_when_enabled() {
+        let view = ProfileView::from_profile(&profile());
+        assert!(view.use_gravatar);
+        assert!(view.is_gravatar);
+        assert!(view.avatar_url.unwrap().contains("gravatar.com"));
+        assert!(view.avatar_file.is_none());
+    }
+
+    #[test]
+    fn profile_view_without_gravatar_never_exposes_a_url() {
+        let mut profile = profile();
+        profile.set_use_gravatar(false, profile.updated_at());
+        let view = ProfileView::from_profile(&profile);
+        assert!(!view.use_gravatar);
+        assert!(!view.is_gravatar);
+        assert!(view.avatar_url.is_none());
+        assert_eq!(view.initials, "JA");
+    }
+
+    #[test]
+    fn profile_view_prefers_the_cached_local_avatar() {
+        let mut profile = profile();
+        profile
+            .set_local_avatar(
+                Some("/home/jose/foto.png".into()),
+                Some("/data/avatars/perfil.png".into()),
+                profile.updated_at(),
+            )
+            .expect("avatar válido");
+        let view = ProfileView::from_profile(&profile);
+        assert_eq!(view.avatar_local.as_deref(), Some("/home/jose/foto.png"));
+        assert_eq!(view.avatar_cache.as_deref(), Some("/data/avatars/perfil.png"));
+        assert_eq!(view.avatar_file.as_deref(), Some("/data/avatars/perfil.png"));
+        assert_eq!(view.avatar_url.as_deref(), Some("file:///data/avatars/perfil.png"));
+        assert!(!view.is_gravatar);
     }
 }

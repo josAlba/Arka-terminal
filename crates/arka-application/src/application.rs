@@ -16,7 +16,8 @@ use crate::{
         SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler,
         SftpList, SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler,
         SftpRename, SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler,
-        UpdateSnippet, UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
+        UpdateProfileAvatar, UpdateProfileAvatarHandler, UpdateSnippet, UpdateSnippetHandler,
+        WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -104,6 +105,10 @@ impl Application {
             Arc::clone(&deps.profiles),
             Arc::clone(&deps.clock),
             Arc::clone(&deps.ids),
+        ));
+        commands.register::<UpdateProfileAvatar, _>(UpdateProfileAvatarHandler::new(
+            Arc::clone(&deps.profiles),
+            Arc::clone(&deps.clock),
         ));
         commands.register::<ConnectHost, _>(ConnectHostHandler::new(
             Arc::clone(&deps.hosts),

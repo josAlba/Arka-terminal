@@ -19,6 +19,10 @@ pub struct ProfileDraft {
     pub name: String,
     pub email: String,
     pub accent: String,
+    /// Absolute path to a local avatar chosen by the user (ARK-402).
+    pub avatar_local: String,
+    /// Whether Gravatar may be contacted at all (ARK-404).
+    pub use_gravatar: bool,
     pub error: Option<String>,
 }
 
@@ -31,6 +35,8 @@ impl ProfileDraft {
             name: String::new(),
             email: String::new(),
             accent: "#2dd4bf".into(),
+            avatar_local: String::new(),
+            use_gravatar: true,
             error: None,
         }
     }
@@ -43,6 +49,8 @@ impl ProfileDraft {
             name: view.name.clone(),
             email: view.email.clone().unwrap_or_default(),
             accent: view.accent_hex.clone(),
+            avatar_local: view.avatar_local.clone().unwrap_or_default(),
+            use_gravatar: view.use_gravatar,
             error: None,
         }
     }
@@ -56,14 +64,21 @@ impl ProfileDraft {
         }
         match self.step {
             0 => "¿Cómo te llamas?",
-            1 => "Tu avatar de Gravatar",
+            1 => "Tu avatar",
             2 => "Elige tu color",
             _ => "Todo listo",
         }
     }
 
+    /// Gravatar URL for the live preview.
+    ///
+    /// Returns `None` when the user disabled Gravatar (ARK-404) or picked a
+    /// local avatar (which always wins, ARK-402).
     #[must_use]
     pub fn gravatar_url(&self) -> Option<String> {
+        if !self.use_gravatar || !self.avatar_local.trim().is_empty() {
+            return None;
+        }
         let email = self.email.trim();
         if !email.is_empty() && email.contains('@') {
             Some(format!(
@@ -75,8 +90,30 @@ impl ProfileDraft {
         }
     }
 
+    /// Whether the draft points at a usable local image path. Pure shape check;
+    /// `app.rs` also verifies the file exists and its size.
+    #[must_use]
+    pub fn has_local_avatar(&self) -> bool {
+        !self.avatar_local.trim().is_empty()
+    }
+
+    /// Pure path-shape validation for the local avatar field.
+    pub fn validate_avatar_path(&self) -> Result<(), String> {
+        let path = self.avatar_local.trim();
+        if path.is_empty() {
+            return Ok(());
+        }
+        arka_domain::profile::validate_avatar_path(path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     pub fn validate_current(&mut self) -> bool {
         self.error = None;
+        if let Err(error) = self.validate_avatar_path() {
+            self.error = Some(error);
+            return false;
+        }
         match self.step {
             0 => {
                 if self.name.trim().is_empty() {
@@ -573,6 +610,29 @@ mod tests {
         let url = draft.gravatar_url().unwrap();
         assert!(url.contains("gravatar.com"));
         assert!(url.contains("s=200"));
+    }
+
+    #[test]
+    fn profile_draft_disables_gravatar_for_privacy_or_local_avatar() {
+        let mut draft = ProfileDraft::onboarding();
+        draft.email = "jose@example.com".into();
+        draft.use_gravatar = false;
+        assert!(draft.gravatar_url().is_none(), "Gravatar desactivado no genera URL");
+
+        draft.use_gravatar = true;
+        draft.avatar_local = "/home/jose/foto.png".into();
+        assert!(draft.gravatar_url().is_none(), "el avatar local gana a Gravatar");
+        assert!(draft.has_local_avatar());
+        assert!(draft.validate_avatar_path().is_ok());
+    }
+
+    #[test]
+    fn profile_draft_rejects_a_relative_avatar_path() {
+        let mut draft = ProfileDraft::onboarding();
+        draft.name = "José".into();
+        draft.avatar_local = "foto.png".into();
+        assert!(!draft.validate_current());
+        assert!(draft.error.unwrap().contains("absoluta"));
     }
 
     #[test]

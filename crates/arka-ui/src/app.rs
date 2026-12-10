@@ -14,9 +14,10 @@ use arka_application::{
     GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
     GitFileChange, GitStage, GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault,
     InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
-    ProfileView, SetFavoriteHost, SnippetView, UpdateHost,
+    ProfileView, SaveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
 };
-use arka_domain::{AuthMethod, HostId, SnippetId, WorkspaceContext};
+use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
+use arka_domain::{AuthMethod, HostId, ProfileId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
 use eframe::CreationContext;
 use egui::{
@@ -44,6 +45,14 @@ pub struct ArkaApp {
     profile: Option<ProfileView>,
     onboarding: Option<ProfileDraft>,
     profile_editor: Option<ProfileDraft>,
+    /// Validation announcement shown inside the profile modal (ARK-411).
+    profile_avatar_error: Option<String>,
+    /// Requests keyboard focus on the name field the next time the modal opens.
+    profile_focus_pending: bool,
+    /// Imported profile waiting for the user to confirm replacing the current one.
+    profile_import_pending: Option<ProfileDocument>,
+    /// UI-only state for «Repetir onboarding» (ARK-410).
+    onboarding_reset: OnboardingReset,
     hosts: Vec<HostView>,
     host_search: String,
     /// Sidebar group branch filter (ARK-103).
@@ -78,6 +87,33 @@ struct Toast {
     text: String,
     error: bool,
     born: Instant,
+}
+
+/// UI-only state for reopening the onboarding flow from the profile editor
+/// (ARK-410). It never touches the stored profile: the existing data stays
+/// until the user finishes the assistant again.
+#[derive(Debug, Default)]
+struct OnboardingReset {
+    requested: bool,
+}
+
+impl OnboardingReset {
+    fn request(&mut self) {
+        self.requested = true;
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.requested)
+    }
+
+    /// Reopens the assistant prefilled with the saved profile, keeping
+    /// `editing = false` and returning to the first step.
+    fn reopen(profile: &ProfileView) -> ProfileDraft {
+        let mut draft = ProfileDraft::from_view(profile);
+        draft.editing = false;
+        draft.step = 0;
+        draft
+    }
 }
 
 struct SnippetPrompt {
@@ -898,6 +934,10 @@ impl ArkaApp {
             profile,
             onboarding,
             profile_editor: None,
+            profile_avatar_error: None,
+            profile_focus_pending: false,
+            profile_import_pending: None,
+            onboarding_reset: OnboardingReset::default(),
             hosts,
             host_search: String::new(),
             host_group_filter: GroupFilter::All,
@@ -938,6 +978,87 @@ impl ArkaApp {
             .as_ref()
             .map(|profile| theme::accent_from_hex(&profile.accent_hex))
             .unwrap_or(theme::DEFAULT_ACCENT)
+    }
+
+    /// Opens the profile editor with the saved values and requests focus on the
+    /// name field (ARK-411).
+    fn open_profile_editor(&mut self) {
+        if let Some(profile) = self.profile.clone() {
+            self.profile_editor = Some(ProfileDraft::from_view(&profile));
+            self.profile_avatar_error = None;
+            self.profile_focus_pending = true;
+        }
+    }
+
+    /// Writes the current profile to `<data_dir>/profile-export.json`, without
+    /// secrets (ARK-412).
+    fn export_profile(&mut self) {
+        let Some(profile) = self.profile.clone() else {
+            self.error("No hay un perfil para exportar.");
+            return;
+        };
+        let document = ProfileDocument {
+            version: PROFILE_DOCUMENT_VERSION,
+            name: profile.name.clone(),
+            email: profile.email.clone(),
+            accent: Some(profile.accent_hex.clone()),
+            avatar_local: profile.avatar_local.clone(),
+            use_gravatar: profile.use_gravatar,
+        };
+        let path = self.data_dir.join("profile-export.json");
+        match write_profile_document(&path, &document) {
+            Ok(()) => self.info(format!("Perfil exportado en {}.", path.display())),
+            Err(error) => self.error(format!("No se pudo exportar el perfil: {error}")),
+        }
+    }
+
+    /// Reads `<data_dir>/profile-export.json`. When a profile already exists it
+    /// asks for confirmation before replacing it (ARK-412).
+    fn import_profile(&mut self) {
+        let path = self.data_dir.join("profile-export.json");
+        let document = match read_profile_document(&path) {
+            Ok(document) => document,
+            Err(error) => {
+                self.error(format!("No se pudo importar el perfil: {error}"));
+                return;
+            }
+        };
+        if self.profile.is_some() {
+            self.profile_import_pending = Some(document);
+        } else {
+            self.apply_profile_document(&document);
+        }
+    }
+
+    /// Validates and persists an imported document, then refreshes the view.
+    fn apply_profile_document(&mut self, document: &ProfileDocument) {
+        // Validate the public fields through the domain before touching storage.
+        match document.into_profile(ProfileId::new(), chrono::Utc::now()) {
+            Ok(_) => {}
+            Err(error) => {
+                self.error(format!("El perfil importado no es válido: {error}"));
+                return;
+            }
+        }
+        let save = SaveProfile {
+            name: document.name.clone(),
+            email: document.email.clone(),
+            accent_hex: document.accent.clone(),
+        };
+        if let Err(error) = self.application.dispatch(save) {
+            self.error(format!("No se pudo guardar el perfil importado: {error}"));
+            return;
+        }
+        if let Err(error) = self.application.dispatch(UpdateProfileAvatar {
+            local_path: document.avatar_local.clone(),
+            cache_path: None,
+            use_gravatar: document.use_gravatar,
+        }) {
+            self.error(format!("No se pudo aplicar el avatar importado: {error}"));
+            return;
+        }
+        self.reload_profile();
+        self.info("Perfil importado.");
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -1507,12 +1628,12 @@ impl ArkaApp {
                 None => self.info("No hay pestaña que cerrar."),
             },
             PaletteAction::Profile => match self.profile.clone() {
-                Some(profile) => self.profile_editor = Some(ProfileDraft::from_view(&profile)),
+                Some(_) => self.open_profile_editor(),
                 None => self.info("Crea tu perfil para editarlo."),
             },
             PaletteAction::Appearance => {
-                if let Some(profile) = self.profile.clone() {
-                    self.profile_editor = Some(ProfileDraft::from_view(&profile));
+                if self.profile.is_some() {
+                    self.open_profile_editor();
                     self.info("La apariencia está en «Tu perfil».");
                 } else {
                     self.info("Completa el onboarding para cambiar la apariencia.");
@@ -1739,7 +1860,7 @@ impl ArkaApp {
                 let profile = self.profile.clone();
                 if let Some(profile) = profile {
                     if ui.small_button("Editar perfil").clicked() {
-                        self.profile_editor = Some(ProfileDraft::from_view(&profile));
+                        self.open_profile_editor();
                     }
                     ui.label(RichText::new(&profile.name).strong());
                     theme::avatar(
@@ -2739,7 +2860,45 @@ impl ArkaApp {
         self.render_snippet_prompt(ctx);
         self.render_changes(ctx);
         self.render_sftp(ctx);
+        self.render_profile_import_confirm(ctx);
         self.render_palette(ctx);
+    }
+
+    /// Confirms replacing the current profile with an imported document
+    /// (ARK-412). Hosts, snippets and secrets are never touched.
+    fn render_profile_import_confirm(&mut self, ctx: &egui::Context) {
+        let Some(document) = self.profile_import_pending.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Importar perfil")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("¿Reemplazar el perfil actual por «{}»?", document.name));
+                ui.label(
+                    RichText::new("Tus hosts, snippets y contraseñas se conservan.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Reemplazar").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            self.apply_profile_document(&document);
+        }
+        if close || confirm {
+            self.profile_import_pending = None;
+        }
     }
 
     /// Opens the SFTP manager for a saved host. Quick-connect tabs are not
@@ -3547,19 +3706,39 @@ impl ArkaApp {
             return;
         };
         let accent = theme::accent_from_hex(&draft.accent);
+        let (hover, active, _soft) = theme::accent_variants(accent);
+        let preview_url = if draft.has_local_avatar() {
+            Some(format!("file://{}", draft.avatar_local.trim()))
+        } else {
+            draft.gravatar_url()
+        };
         let mut kind = self.theme.kind;
         let mut size = self.theme.font_size;
         let mut action = None;
+        let mut reset_requested = false;
         egui::Window::new("Tu perfil")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(430.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.add(egui::Button::new("✕").frame(false));
+                    close.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            "Cerrar el editor de perfil",
+                        )
+                    });
+                    if close.on_hover_text("Cerrar").clicked() {
+                        action = Some(false);
+                    }
+                });
                 ui.horizontal(|ui| {
                     theme::avatar(
                         ui,
-                        draft.gravatar_url().as_deref(),
+                        preview_url.as_deref(),
                         &theme::initials(&draft.name),
                         accent,
                         64.0,
@@ -3575,12 +3754,54 @@ impl ArkaApp {
                             .small()
                             .color(self.theme.muted),
                         );
+                        if draft.has_local_avatar() {
+                            let name = Path::new(draft.avatar_local.trim())
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("avatar local");
+                            ui.label(
+                                RichText::new(format!("avatar local: {name}"))
+                                    .small()
+                                    .color(hover),
+                            );
+                        }
                     });
                 });
                 ui.add_space(8.0);
-                field(ui, &self.theme, "Nombre", &mut draft.name, "José Alba");
+                let name_field = field(ui, &self.theme, "Nombre", &mut draft.name, "José Alba");
+                if self.profile_focus_pending {
+                    name_field.request_focus();
+                    self.profile_focus_pending = false;
+                }
                 field(ui, &self.theme, "Email para Gravatar", &mut draft.email, "tu@email.com");
                 field(ui, &self.theme, "Color de acento", &mut draft.accent, "#2dd4bf");
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut draft.use_gravatar,
+                    "Permitir Gravatar (envía el hash MD5 del email)",
+                )
+                .on_hover_text(
+                    "Si lo desactivas, Arka nunca construye la URL de Gravatar y usa tus iniciales o el avatar local.",
+                );
+                ui.add_space(4.0);
+                field(
+                    ui,
+                    &self.theme,
+                    "Avatar local (ruta absoluta)",
+                    &mut draft.avatar_local,
+                    "/home/tu/foto.png",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Quitar avatar").on_hover_text("Volver a iniciales o Gravatar").clicked()
+                    {
+                        draft.avatar_local.clear();
+                    }
+                    ui.label(
+                        RichText::new("png, jpg, webp o gif · máx. 2 MiB")
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                });
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("Apariencia").strong());
@@ -3607,16 +3828,44 @@ impl ArkaApp {
                     .small()
                     .color(self.theme.muted),
                 );
-                if let Some(error) = &draft.error {
-                    ui.label(RichText::new(error).small().color(self.theme.red));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    theme::chip(ui, &draft.accent, hover);
+                    if ui
+                        .button("Exportar perfil")
+                        .on_hover_text("Escribe profile-export.json en el directorio de datos")
+                        .clicked()
+                    {
+                        self.export_profile();
+                    }
+                    if ui
+                        .button("Importar perfil")
+                        .on_hover_text("Lee profile-export.json del directorio de datos")
+                        .clicked()
+                    {
+                        self.import_profile();
+                    }
+                });
+                if let Some(error) = self.profile_avatar_error.as_deref() {
+                    announce_error(ui, &self.theme, error);
+                } else if let Some(error) = &draft.error {
+                    announce_error(ui, &self.theme, error);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancelar").clicked() {
                         action = Some(false);
                     }
+                    if ui
+                        .button("Repetir onboarding")
+                        .on_hover_text("Vuelve a ver el asistente sin borrar tu perfil")
+                        .clicked()
+                    {
+                        reset_requested = true;
+                        action = Some(false);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Guardar perfil").clicked() {
+                        if theme::accent_button(ui, "Guardar perfil", accent).clicked() {
                             action = Some(true);
                         }
                     });
@@ -3633,19 +3882,79 @@ impl ArkaApp {
             }
         }
 
+        // «Repetir onboarding» keeps the stored profile: it only reopens the
+        // assistant, prefilled from the saved data (ARK-410).
+        if reset_requested {
+            self.onboarding_reset.request();
+        }
+        if self.onboarding_reset.take() {
+            if let Some(profile) = self.profile.clone() {
+                self.onboarding = Some(OnboardingReset::reopen(&profile));
+                self.profile_editor = None;
+                self.profile_avatar_error = None;
+                self.info("Onboarding reabierto; tu perfil sigue guardado.");
+            }
+            return;
+        }
+
         match action {
             None => self.profile_editor = Some(draft),
             Some(false) => {}
-            Some(true) => match self.application.dispatch(draft.command()) {
-                Ok(_) => {
-                    self.reload_profile();
-                    self.info("Perfil actualizado.");
-                }
-                Err(error) => {
-                    draft.error = Some(error.to_string());
+            Some(true) => self.save_profile_draft(draft, active),
+        }
+    }
+
+    /// Persists the editor draft and its avatar options, caching the local image
+    /// first (ARK-402/403/404).
+    fn save_profile_draft(&mut self, mut draft: ProfileDraft, _accent_active: Color32) {
+        if !draft.validate_current() {
+            self.profile_avatar_error = draft.error.clone();
+            self.profile_editor = Some(draft);
+            return;
+        }
+
+        if let Err(error) = self.application.dispatch(draft.command()) {
+            draft.error = Some(error.to_string());
+            self.profile_editor = Some(draft);
+            return;
+        }
+
+        let local = draft.avatar_local.trim().to_owned();
+        let (local_path, cache_path) = if local.is_empty() {
+            (None, None)
+        } else {
+            match self.profile.clone() {
+                Some(profile) => match cache_local_avatar(&self.data_dir, &profile.id, &local) {
+                    Ok(cache) => (Some(local.clone()), Some(cache)),
+                    Err(error) => {
+                        draft.error = Some(error.clone());
+                        self.profile_avatar_error = Some(error);
+                        self.profile_editor = Some(draft);
+                        return;
+                    }
+                },
+                None => {
+                    draft.error = Some("Guarda el perfil antes de elegir un avatar.".to_owned());
                     self.profile_editor = Some(draft);
+                    return;
                 }
-            },
+            }
+        };
+
+        match self.application.dispatch(UpdateProfileAvatar {
+            local_path,
+            cache_path,
+            use_gravatar: draft.use_gravatar,
+        }) {
+            Ok(()) => {
+                self.profile_avatar_error = None;
+                self.reload_profile();
+                self.info("Perfil actualizado.");
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.profile_editor = Some(draft);
+            }
         }
     }
 
@@ -4160,9 +4469,60 @@ fn host_card(
     action
 }
 
-fn field(ui: &mut Ui, palette: &theme::Theme, label: &str, value: &mut String, hint: &str) {
+fn field(
+    ui: &mut Ui,
+    palette: &theme::Theme,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+) -> egui::Response {
     ui.label(RichText::new(label).small().color(palette.muted));
-    ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY));
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY))
+}
+
+/// Announces a profile error next to the form with a readable, high-contrast
+/// label (AccessKit exposes it as text for screen readers).
+fn announce_error(ui: &mut Ui, palette: &theme::Theme, message: &str) {
+    ui.label(RichText::new(format!("Error: {message}")).small().color(palette.red));
+}
+
+/// Copies a local avatar into `<data_dir>/avatars/<profile>.<ext>` with an
+/// atomic rename and `0600` permissions. Returns the cached path.
+fn cache_local_avatar(data_dir: &Path, profile_id: &str, source: &str) -> Result<String, String> {
+    let source_path = Path::new(source);
+    let extension = source_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".to_owned());
+    let dir = data_dir.join("avatars");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("No se pudo crear {}: {error}", dir.display()))?;
+    let bytes =
+        std::fs::read(source_path).map_err(|error| format!("No se pudo leer {source}: {error}"))?;
+    let target = dir.join(format!("{profile_id}.{extension}"));
+    let temporary = dir.join(format!(".{profile_id}.{extension}.tmp"));
+    std::fs::write(&temporary, &bytes)
+        .map_err(|error| format!("No se pudo escribir {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temporary, &target)
+        .map_err(|error| format!("No se pudo guardar {}: {error}", target.display()))?;
+    Ok(target.display().to_string())
+}
+
+fn write_profile_document(path: &Path, document: &ProfileDocument) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(document)
+        .map_err(|error| format!("JSON inválido: {error}"))?;
+    std::fs::write(path, json).map_err(|error| format!("{error}"))
+}
+
+fn read_profile_document(path: &Path) -> Result<ProfileDocument, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{error}"))?;
+    serde_json::from_str(&text).map_err(|error| format!("JSON inválido: {error}"))
 }
 
 /// Extracts the backup path from a database-recovery warning.
@@ -5020,5 +5380,32 @@ mod tests {
         host_view.key_path = None;
         host_view.auth_kind = "private_key".into();
         assert!(update_for_group(&host_view, None).is_err(), "clave sin ruta");
+    }
+
+    #[test]
+    fn onboarding_reset_reopens_without_deleting_the_profile() {
+        let mut reset = OnboardingReset::default();
+        assert!(!reset.take());
+        reset.request();
+        assert!(reset.take());
+        assert!(!reset.take());
+
+        let profile = ProfileView {
+            id: "p".into(),
+            name: "Ana".into(),
+            email: Some("ana@example.com".into()),
+            accent_hex: "#2dd4bf".into(),
+            avatar_url: None,
+            avatar_file: None,
+            use_gravatar: true,
+            avatar_local: None,
+            avatar_cache: None,
+            initials: "A".into(),
+            is_gravatar: false,
+        };
+        let draft = OnboardingReset::reopen(&profile);
+        assert_eq!(draft.name, "Ana");
+        assert!(!draft.editing);
+        assert_eq!(draft.step, 0);
     }
 }

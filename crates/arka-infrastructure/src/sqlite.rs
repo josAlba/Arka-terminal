@@ -83,15 +83,26 @@ CREATE TABLE IF NOT EXISTS snippets (
 );
 "#;
 
+/// v4 → v5: avatar options for the profile (ARK-402/403/404).
+///
+/// Existing rows keep working: the local avatar is `NULL` and Gravatar stays
+/// enabled, which matches the pre-v5 behaviour.
+const MIGRATION_V4: &str = r#"
+ALTER TABLE profile ADD COLUMN avatar_local TEXT;
+ALTER TABLE profile ADD COLUMN avatar_cache TEXT;
+ALTER TABLE profile ADD COLUMN use_gravatar INTEGER NOT NULL DEFAULT 1;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration::Sql(MIGRATION_V1),
     Migration::Sql(MIGRATION_V2),
     Migration::Sql(MIGRATION_V3),
     Migration::NormalizeTagsAndGroups,
+    Migration::Sql(MIGRATION_V4),
 ];
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 4;
+const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -698,8 +709,8 @@ impl ProfileRepository for SqliteStore {
         transaction.execute("DELETE FROM profile", []).map_err(db_error)?;
         transaction
             .execute(
-                "INSERT INTO profile (id, name, email, accent, avatar_kind, avatar_value, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO profile (id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     profile.id().to_string(),
                     profile.name(),
@@ -707,6 +718,9 @@ impl ProfileRepository for SqliteStore {
                     profile.accent().to_hex(),
                     avatar_kind,
                     avatar_value,
+                    profile.avatar_local(),
+                    profile.avatar_cache(),
+                    i64::from(profile.use_gravatar()),
                     profile.created_at().to_rfc3339(),
                     profile.updated_at().to_rfc3339(),
                 ],
@@ -720,7 +734,7 @@ impl ProfileRepository for SqliteStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT id, name, email, accent, avatar_kind, avatar_value, created_at, updated_at
+                "SELECT id, name, email, accent, avatar_kind, avatar_value, avatar_local, avatar_cache, use_gravatar, created_at, updated_at
                  FROM profile LIMIT 1",
                 [],
                 RawProfile::from_row,
@@ -971,6 +985,9 @@ struct RawProfile {
     accent: String,
     avatar_kind: String,
     avatar_value: Option<String>,
+    avatar_local: Option<String>,
+    avatar_cache: Option<String>,
+    use_gravatar: bool,
     created_at: String,
     updated_at: String,
 }
@@ -984,8 +1001,11 @@ impl RawProfile {
             accent: row.get(3)?,
             avatar_kind: row.get(4)?,
             avatar_value: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
+            avatar_local: row.get(6)?,
+            avatar_cache: row.get(7)?,
+            use_gravatar: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
         })
     }
 
@@ -1006,13 +1026,16 @@ impl RawProfile {
                 return Err(RepositoryError::new(format!("tipo de avatar inválido {other:?}")));
             }
         };
-        Profile::restore(
+        Profile::restore_with_avatar(
             ProfileId::from_str(&self.id)
                 .map_err(|_| RepositoryError::new("id de perfil inválido"))?,
             self.name,
             self.email,
             &self.accent,
             avatar,
+            self.avatar_local,
+            self.avatar_cache,
+            self.use_gravatar,
             parse_time(&self.created_at)?,
             parse_time(&self.updated_at)?,
         )
@@ -1233,6 +1256,73 @@ mod tests {
                 .unwrap();
         ProfileRepository::save(&store, &second).unwrap();
         assert_eq!(ProfileRepository::find(&store).unwrap().unwrap().id(), second.id());
+    }
+
+    #[test]
+    fn profile_roundtrips_avatar_options_and_privacy() {
+        let store = store();
+        let mut profile = Profile::new(
+            ProfileId::new(),
+            "José Alba",
+            Some("jose@example.com".into()),
+            Some("#0ea5e9".into()),
+            Utc::now(),
+        )
+        .unwrap();
+        profile
+            .set_local_avatar(
+                Some("/home/jose/foto.png".into()),
+                Some("/data/avatars/perfil.png".into()),
+                Utc::now(),
+            )
+            .unwrap();
+        profile.set_use_gravatar(false, Utc::now());
+        ProfileRepository::save(&store, &profile).unwrap();
+
+        let loaded = ProfileRepository::find(&store).unwrap().unwrap();
+        assert_eq!(loaded.avatar_local(), Some("/home/jose/foto.png"));
+        assert_eq!(loaded.avatar_cache(), Some("/data/avatars/perfil.png"));
+        assert!(!loaded.use_gravatar());
+        assert_eq!(loaded.gravatar_url(200), None, "Gravatar desactivado no genera URL");
+        assert!(matches!(loaded.avatar(), AvatarSource::LocalFile { .. }));
+    }
+
+    #[test]
+    fn version_four_database_migrates_profile_avatar_columns_with_defaults() {
+        let path = temp_path("v4-profile");
+        cleanup(&path);
+        let profile_id = ProfileId::new();
+        {
+            // Schema v4: profile exists but has no avatar options yet.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+            conn.execute(
+                "INSERT INTO profile
+                 (id, name, email, accent, avatar_kind, avatar_value, created_at, updated_at)
+                 VALUES (?1, 'Viejo', 'viejo@example.com', '#2dd4bf', 'gravatar', 'hash', ?2, ?2)",
+                params![profile_id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        let backups = {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+
+            let loaded = ProfileRepository::find(&store).unwrap().unwrap();
+            assert_eq!(loaded.id(), profile_id);
+            assert_eq!(loaded.name(), "Viejo");
+            assert_eq!(loaded.avatar_local(), None);
+            assert_eq!(loaded.avatar_cache(), None);
+            assert!(loaded.use_gravatar(), "Gravatar queda activo por defecto");
+            migration_backups_of(&path)
+        };
+
+        remove_backups(&backups);
+        cleanup(&path);
     }
 
     #[test]

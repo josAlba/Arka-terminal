@@ -370,6 +370,35 @@ pub fn accent_from_hex(hex: &str) -> Color32 {
     }
 }
 
+/// Linearly mixes `from` toward `to` by `t` in `0.0..=1.0`.
+fn mix_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let mix_channel = |a: u8, b: u8| {
+        let value = f32::from(a) * (1.0 - t) + f32::from(b) * t;
+        value.round().clamp(0.0, 255.0) as u8
+    };
+    let [fr, fg, fb, _] = from.to_array();
+    let [tr, tg, tb, _] = to.to_array();
+    Color32::from_rgb(mix_channel(fr, tr), mix_channel(fg, tg), mix_channel(fb, tb))
+}
+
+/// Derives the interactive shades of the profile accent (ARK-408).
+///
+/// Returns `(hover, active, soft)`, all deterministic for a given accent:
+/// * `hover` — 16 % lighter, used for hovered buttons and outlined chips.
+/// * `active` — 16 % darker, used for pressed buttons and selected swatches.
+/// * `soft` — the accent with a translucent alpha, used for chip backgrounds.
+///
+/// The hue is preserved; the tests check the resulting contrast on the dark
+/// surface so the shades stay legible instead of drifting to grey.
+#[must_use]
+pub fn accent_variants(accent: Color32) -> (Color32, Color32, Color32) {
+    let hover = mix_color(accent, Color32::WHITE, 0.16);
+    let active = mix_color(accent, Color32::BLACK, 0.16);
+    let [r, g, b, _] = accent.to_array();
+    let soft = Color32::from_rgba_unmultiplied(r, g, b, 64);
+    (hover, active, soft)
+}
+
 /// Colours offered to tags. Every entry keeps WCAG AA on the dark surfaces
 /// (`DARK.bg` and `DARK.card`); groups keep the accent colour instead.
 const TAG_COLORS: [Color32; 10] = [
@@ -415,6 +444,21 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(10.5).color(color));
         });
+}
+
+/// Primary action button tinted with the profile accent (ARK-408).
+///
+/// The fill uses the `hover` shade and the border the `active` shade, so the
+/// derived palette is visible in the profile editor instead of a single flat
+/// accent colour. Text stays dark for contrast on the light accent.
+pub fn accent_button(ui: &mut Ui, text: &str, accent: Color32) -> egui::Response {
+    let (hover, active, _soft) = accent_variants(accent);
+    ui.add(
+        egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(8, 12, 15)))
+            .fill(hover)
+            .stroke(Stroke::new(1.0, active))
+            .corner_radius(egui::CornerRadius::same(6)),
+    )
 }
 
 /// Renders a Gravatar when available, otherwise initials on an accent circle.
@@ -683,5 +727,41 @@ mod tests {
             let terminal = contrast_ratio(theme.term_fg, theme.term_bg);
             assert!(terminal >= 4.5, "{}: terminal = {terminal:.2}", kind.id());
         }
+    }
+
+    #[test]
+    fn accent_variants_are_deterministic_and_distinct() {
+        let first = accent_variants(DEFAULT_ACCENT);
+        let second = accent_variants(DEFAULT_ACCENT);
+        assert_eq!(first, second, "el mismo acento produce siempre los mismos tonos");
+
+        let (hover, active, soft) = first;
+        assert_ne!(hover, DEFAULT_ACCENT, "hover debe aclarar el acento");
+        assert_ne!(active, DEFAULT_ACCENT, "active debe oscurecer el acento");
+        assert_ne!(hover, active);
+        assert_eq!(soft.to_array()[3], 64, "el tono suave conserva su alfa");
+        let [r, g, b, _] = soft.to_srgba_unmultiplied();
+        let [ar, ag, ab, _] = DEFAULT_ACCENT.to_srgba_unmultiplied();
+        assert!(
+            r.abs_diff(ar) <= 1 && g.abs_diff(ag) <= 1 && b.abs_diff(ab) <= 1,
+            "el tono suave conserva el matiz (redondeo alfa): {r},{g},{b} vs {ar},{ag},{ab}"
+        );
+    }
+
+    #[test]
+    fn accent_variants_keep_contrast_on_the_dark_surface() {
+        let (hover, active, _soft) = accent_variants(DEFAULT_ACCENT);
+        assert!(
+            contrast_ratio(DEFAULT_ACCENT, DARK.bg) >= 4.5,
+            "el acento base debe leerse sobre el fondo oscuro"
+        );
+        assert!(
+            contrast_ratio(hover, DARK.bg) >= 4.5,
+            "hover debe seguir legible sobre el fondo oscuro"
+        );
+        assert!(
+            contrast_ratio(active, DARK.bg) >= 3.0,
+            "active debe mantener un contraste razonable sobre el fondo oscuro"
+        );
     }
 }

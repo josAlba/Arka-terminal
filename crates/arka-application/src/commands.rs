@@ -434,6 +434,46 @@ impl CommandHandler<SaveProfile> for SaveProfileHandler {
     }
 }
 
+/// Updates the avatar options of the existing profile (ARK-402/403/404).
+///
+/// The UI resolves the local file metadata and writes the cached copy; the
+/// command only persists the validated paths and the Gravatar switch.
+#[derive(Debug, Clone)]
+pub struct UpdateProfileAvatar {
+    pub local_path: Option<String>,
+    pub cache_path: Option<String>,
+    pub use_gravatar: bool,
+}
+
+impl Command for UpdateProfileAvatar {
+    type Output = ();
+}
+
+pub struct UpdateProfileAvatarHandler {
+    profiles: Arc<dyn ProfileRepository>,
+    clock: Arc<dyn Clock>,
+}
+
+impl UpdateProfileAvatarHandler {
+    pub fn new(profiles: Arc<dyn ProfileRepository>, clock: Arc<dyn Clock>) -> Self {
+        Self { profiles, clock }
+    }
+}
+
+impl CommandHandler<UpdateProfileAvatar> for UpdateProfileAvatarHandler {
+    fn handle(&self, command: UpdateProfileAvatar) -> Result<(), ApplicationError> {
+        let now = self.clock.now();
+        let mut profile = self
+            .profiles
+            .find()?
+            .ok_or_else(|| ApplicationError::InvalidInput("todavía no hay perfil".to_owned()))?;
+        profile.set_use_gravatar(command.use_gravatar, now);
+        profile.set_local_avatar(command.local_path, command.cache_path, now)?;
+        self.profiles.save(&profile)?;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Terminal sessions
 // ---------------------------------------------------------------------------
