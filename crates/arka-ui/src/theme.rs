@@ -1,41 +1,360 @@
-use egui::{Align2, Color32, Context, FontId, Frame, RichText, Sense, Ui, Vec2, Visuals};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
-pub const BG: Color32 = Color32::from_rgb(8, 10, 14);
-pub const PANEL: Color32 = Color32::from_rgb(13, 16, 22);
-pub const CARD: Color32 = Color32::from_rgb(20, 24, 33);
-pub const INPUT: Color32 = Color32::from_rgb(16, 20, 28);
-pub const TEXT: Color32 = Color32::from_rgb(227, 233, 243);
-pub const MUTED: Color32 = Color32::from_rgb(137, 148, 166);
-pub const TERM_BG: Color32 = Color32::from_rgb(9, 11, 16);
-pub const TERM_FG: Color32 = Color32::from_rgb(214, 222, 235);
-pub const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
+use egui::{Align2, Color32, Context, FontId, Frame, RichText, Sense, Stroke, Ui, Vec2, Visuals};
+
+/// File name of the persisted appearance settings.
+pub const SETTINGS_FILE: &str = "ui-settings.conf";
+
+/// Smallest monospace/body font size accepted by the settings UI.
+pub const MIN_FONT_SIZE: u16 = 10;
+/// Largest monospace/body font size accepted by the settings UI.
+pub const MAX_FONT_SIZE: u16 = 24;
+/// Default font size for the body text and the terminal/chat monospace.
+pub const DEFAULT_FONT_SIZE: u16 = 14;
+/// Sizes offered by the appearance combo box. Any value in
+/// [`MIN_FONT_SIZE`]..=[`MAX_FONT_SIZE`] is nevertheless accepted.
+pub const FONT_SIZE_CHOICES: [u16; 6] = [12, 14, 16, 18, 20, 24];
+
+/// Runtime-selectable palette family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeKind {
+    /// The original dark, Termius/iTerm2-inspired look.
+    #[default]
+    Oscuro,
+    /// Light surfaces with dark text.
+    Claro,
+    /// Black background and maximum-contrast foreground colours.
+    AltoContraste,
+}
+
+impl ThemeKind {
+    /// Every theme offered in the appearance combo box, in display order.
+    pub const ALL: [Self; 3] = [Self::Oscuro, Self::Claro, Self::AltoContraste];
+
+    /// Stable identifier used by the persisted settings file.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Oscuro => "oscuro",
+            Self::Claro => "claro",
+            Self::AltoContraste => "alto-contraste",
+        }
+    }
+
+    /// Spanish label shown in the UI.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Oscuro => "Oscuro",
+            Self::Claro => "Claro",
+            Self::AltoContraste => "Alto contraste",
+        }
+    }
+
+    /// Parses a persisted identifier or label. Unknown values return `None` so
+    /// callers can keep the previous theme instead of failing to start.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_lowercase().replace(['_', ' '], "-");
+        match normalized.as_str() {
+            "oscuro" | "dark" => Some(Self::Oscuro),
+            "claro" | "light" => Some(Self::Claro),
+            "alto-contraste" | "altocontraste" | "high-contrast" => Some(Self::AltoContraste),
+            _ => None,
+        }
+    }
+}
+
+/// A complete palette plus the typography size used by the UI and terminals.
+///
+/// The palette is a value type: `ArkaApp` stores the selected theme and passes
+/// it to [`apply`], so there is no global mutable appearance state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub kind: ThemeKind,
+    pub font_size: u16,
+    pub bg: Color32,
+    pub panel: Color32,
+    pub card: Color32,
+    pub input: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub term_bg: Color32,
+    pub term_fg: Color32,
+    pub green: Color32,
+    pub amber: Color32,
+    pub red: Color32,
+    pub hover: Color32,
+    pub active: Color32,
+}
+
+const DARK: Theme = Theme {
+    kind: ThemeKind::Oscuro,
+    font_size: DEFAULT_FONT_SIZE,
+    bg: Color32::from_rgb(8, 10, 14),
+    panel: Color32::from_rgb(13, 16, 22),
+    card: Color32::from_rgb(20, 24, 33),
+    input: Color32::from_rgb(16, 20, 28),
+    text: Color32::from_rgb(227, 233, 243),
+    muted: Color32::from_rgb(137, 148, 166),
+    term_bg: Color32::from_rgb(9, 11, 16),
+    term_fg: Color32::from_rgb(214, 222, 235),
+    green: Color32::from_rgb(52, 211, 153),
+    amber: Color32::from_rgb(251, 191, 36),
+    red: Color32::from_rgb(248, 113, 113),
+    hover: Color32::from_rgb(31, 37, 48),
+    active: Color32::from_rgb(40, 47, 61),
+};
+
+const LIGHT: Theme = Theme {
+    kind: ThemeKind::Claro,
+    font_size: DEFAULT_FONT_SIZE,
+    bg: Color32::from_rgb(245, 247, 250),
+    panel: Color32::from_rgb(255, 255, 255),
+    card: Color32::from_rgb(238, 241, 246),
+    input: Color32::from_rgb(255, 255, 255),
+    // All pairs below keep WCAG AA (>= 4.5:1) against bg/panel/card/input.
+    text: Color32::from_rgb(20, 26, 36),
+    muted: Color32::from_rgb(84, 95, 112),
+    term_bg: Color32::from_rgb(250, 251, 253),
+    term_fg: Color32::from_rgb(20, 26, 36),
+    green: Color32::from_rgb(5, 122, 85),
+    amber: Color32::from_rgb(140, 90, 0),
+    red: Color32::from_rgb(176, 32, 32),
+    hover: Color32::from_rgb(224, 229, 238),
+    active: Color32::from_rgb(210, 218, 230),
+};
+
+const HIGH_CONTRAST: Theme = Theme {
+    kind: ThemeKind::AltoContraste,
+    font_size: DEFAULT_FONT_SIZE,
+    bg: Color32::BLACK,
+    panel: Color32::BLACK,
+    card: Color32::from_rgb(16, 16, 16),
+    input: Color32::BLACK,
+    text: Color32::WHITE,
+    muted: Color32::from_rgb(210, 210, 210),
+    term_bg: Color32::BLACK,
+    term_fg: Color32::WHITE,
+    green: Color32::from_rgb(0, 255, 140),
+    amber: Color32::from_rgb(255, 214, 0),
+    red: Color32::from_rgb(255, 90, 90),
+    hover: Color32::from_rgb(40, 40, 40),
+    active: Color32::from_rgb(70, 70, 70),
+};
+
+impl Theme {
+    /// Returns the palette for `kind` with the default font size.
+    #[must_use]
+    pub const fn of(kind: ThemeKind) -> Self {
+        match kind {
+            ThemeKind::Oscuro => DARK,
+            ThemeKind::Claro => LIGHT,
+            ThemeKind::AltoContraste => HIGH_CONTRAST,
+        }
+    }
+
+    /// Replaces the palette while preserving the selected font size.
+    pub fn set_kind(&mut self, kind: ThemeKind) {
+        let size = self.font_size;
+        *self = Self::of(kind);
+        self.font_size = clamp_font_size(size);
+    }
+
+    /// Replaces the font size, clamping it to the accepted range.
+    pub fn set_font_size(&mut self, size: u16) {
+        self.font_size = clamp_font_size(size);
+    }
+}
+
+/// Clamps a font size into [`MIN_FONT_SIZE`]..=[`MAX_FONT_SIZE`].
+#[must_use]
+pub fn clamp_font_size(size: u16) -> u16 {
+    size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy constants
+//
+// terminal.rs is owned by another change and still reads these constants.
+// Keep them pointing at the dark palette so that file compiles; new UI code
+// should use the `Theme` value stored in `ArkaApp` instead.
+// ---------------------------------------------------------------------------
+
+pub const CARD: Color32 = DARK.card;
+pub const TEXT: Color32 = DARK.text;
+pub const MUTED: Color32 = DARK.muted;
+pub const TERM_BG: Color32 = DARK.term_bg;
+pub const TERM_FG: Color32 = DARK.term_fg;
+pub const GREEN: Color32 = DARK.green;
+pub const AMBER: Color32 = DARK.amber;
+pub const RED: Color32 = DARK.red;
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
 
-/// Applies the dark, Termius/iTerm2-inspired visual language.
-pub fn install(ctx: &Context) {
-    let mut visuals = Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = INPUT;
-    visuals.faint_bg_color = CARD;
-    visuals.override_text_color = Some(TEXT);
-    visuals.widgets.inactive.bg_fill = CARD;
-    visuals.widgets.inactive.weak_bg_fill = CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 37, 48);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(40, 47, 61);
+/// Appearance chosen by the user: theme family plus font size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiSettings {
+    pub theme: ThemeKind,
+    pub font_size: u16,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self { theme: ThemeKind::Oscuro, font_size: DEFAULT_FONT_SIZE }
+    }
+}
+
+impl UiSettings {
+    #[must_use]
+    pub fn from_theme(theme: Theme) -> Self {
+        Self { theme: theme.kind, font_size: clamp_font_size(theme.font_size) }
+    }
+
+    #[must_use]
+    pub fn to_theme(self) -> Theme {
+        Theme::of(self.theme).with_font_size(self.font_size)
+    }
+
+    /// Parses the tiny `key=value` settings file. Unknown keys and invalid
+    /// values are ignored, so a damaged file never prevents startup.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim().to_lowercase().as_str() {
+                "theme" | "tema" => {
+                    if let Some(kind) = ThemeKind::parse(value) {
+                        settings.theme = kind;
+                    }
+                }
+                "font_size" | "font-size" | "fuente" | "tamaño" => {
+                    if let Ok(size) = value.trim().parse::<u16>() {
+                        settings.font_size = clamp_font_size(size);
+                    }
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    /// Serializes the settings file. The format is intentionally trivial: no
+    /// extra dependency is needed and unknown future keys can be ignored.
+    #[must_use]
+    pub fn render(self) -> String {
+        format!("theme={}\nfont_size={}\n", self.theme.id(), self.font_size)
+    }
+
+    /// Loads `<data_dir>/ui-settings.conf`.
+    pub fn load(data_dir: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(settings_path(data_dir))?;
+        Ok(Self::parse(&text))
+    }
+
+    /// Persists the settings file, creating the data directory if needed.
+    pub fn save(self, data_dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(settings_path(data_dir), self.render())
+    }
+}
+
+#[must_use]
+pub fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SETTINGS_FILE)
+}
+
+impl Theme {
+    /// Returns a copy with the font size clamped to the accepted range.
+    #[must_use]
+    pub fn with_font_size(mut self, size: u16) -> Self {
+        self.font_size = clamp_font_size(size);
+        self
+    }
+}
+
+/// Applies the palette and typography to the egui context.
+///
+/// The whole application style is replaced, so a theme change is visible on
+/// the next frame. `Monospace` is part of the style, which makes every label
+/// that does not hardcode a size follow the selected font size automatically.
+pub fn apply(ctx: &Context, theme: &Theme) {
+    let mut visuals = match theme.kind {
+        ThemeKind::Claro => Visuals::light(),
+        ThemeKind::Oscuro | ThemeKind::AltoContraste => Visuals::dark(),
+    };
+    visuals.panel_fill = theme.panel;
+    visuals.window_fill = theme.panel;
+    visuals.extreme_bg_color = theme.input;
+    visuals.faint_bg_color = theme.card;
+    visuals.override_text_color = Some(theme.text);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, theme.text);
+    visuals.widgets.inactive.bg_fill = theme.card;
+    visuals.widgets.inactive.weak_bg_fill = theme.card;
+    visuals.widgets.inactive.fg_stroke.color = theme.text;
+    visuals.widgets.hovered.bg_fill = theme.hover;
+    visuals.widgets.hovered.fg_stroke.color = theme.text;
+    visuals.widgets.active.bg_fill = theme.active;
+    visuals.widgets.active.fg_stroke.color = theme.text;
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(45, 212, 191, 70);
-    visuals.selection.stroke = egui::Stroke::new(1.0, DEFAULT_ACCENT);
+    visuals.selection.stroke = Stroke::new(1.0, DEFAULT_ACCENT);
+    if theme.kind == ThemeKind::AltoContraste {
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, theme.text);
+        visuals.window_stroke = Stroke::new(1.0, theme.text);
+    }
     ctx.set_visuals(visuals);
 
+    let size = f32::from(theme.font_size);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
-        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
-        style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
-        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.5));
+        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(size));
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            FontId::proportional((size - 1.0).max(MIN_FONT_SIZE as f32)),
+        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional((size * 0.82).max(9.0)));
+        style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(size));
+        style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(size + 6.0));
     });
+}
+
+/// WCAG 2.x relative luminance of an sRGB colour.
+#[cfg(test)]
+fn relative_luminance(color: Color32) -> f32 {
+    fn channel(value: u8) -> f32 {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.039_28 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let [r, g, b, _] = color.to_array();
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// WCAG contrast ratio between two opaque colours.
+#[cfg(test)]
+#[must_use]
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (lighter, darker) = {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        if la >= lb {
+            (la, lb)
+        } else {
+            (lb, la)
+        }
+    };
+    (lighter + 0.05) / (darker + 0.05)
 }
 
 #[must_use]
@@ -225,5 +544,86 @@ mod tests {
         assert_eq!(load_color(65.0), AMBER);
         assert_eq!(load_color(64.9), GREEN);
         assert_eq!(load_color(0.0), GREEN);
+    }
+
+    #[test]
+    fn theme_ids_and_labels_roundtrip() {
+        for kind in ThemeKind::ALL {
+            assert_eq!(ThemeKind::parse(kind.id()), Some(kind));
+            assert_eq!(ThemeKind::parse(kind.label()), Some(kind));
+        }
+        assert_eq!(ThemeKind::parse("ALTO_CONTRASTE"), Some(ThemeKind::AltoContraste));
+        assert_eq!(ThemeKind::parse("nope"), None);
+    }
+
+    #[test]
+    fn settings_parse_known_keys_and_ignore_noise() {
+        let settings = UiSettings::parse(
+            "# comentario\n\
+             theme = claro\n\
+             font_size=18\n\
+             desconocido=42\n\
+             linea sin igual\n",
+        );
+        assert_eq!(settings.theme, ThemeKind::Claro);
+        assert_eq!(settings.font_size, 18);
+    }
+
+    #[test]
+    fn settings_fall_back_to_defaults_on_invalid_values() {
+        let settings = UiSettings::parse("theme=neón\nfont_size=muchos\n");
+        assert_eq!(settings, UiSettings::default());
+
+        let settings = UiSettings::parse("theme=alto contraste\nfont_size=200\n");
+        assert_eq!(settings.theme, ThemeKind::AltoContraste);
+        assert_eq!(settings.font_size, MAX_FONT_SIZE);
+    }
+
+    #[test]
+    fn settings_roundtrip_through_text() {
+        let settings = UiSettings { theme: ThemeKind::AltoContraste, font_size: 16 };
+        assert_eq!(UiSettings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn font_size_is_clamped_to_the_supported_range() {
+        assert_eq!(clamp_font_size(0), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(9), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(10), 10);
+        assert_eq!(clamp_font_size(18), 18);
+        assert_eq!(clamp_font_size(24), 24);
+        assert_eq!(clamp_font_size(25), MAX_FONT_SIZE);
+        assert_eq!(clamp_font_size(u16::MAX), MAX_FONT_SIZE);
+    }
+
+    #[test]
+    fn changing_the_theme_preserves_the_font_size() {
+        let mut theme = Theme::of(ThemeKind::Oscuro).with_font_size(18);
+        theme.set_kind(ThemeKind::Claro);
+        assert_eq!(theme.kind, ThemeKind::Claro);
+        assert_eq!(theme.font_size, 18);
+
+        theme.set_font_size(999);
+        assert_eq!(theme.font_size, MAX_FONT_SIZE);
+    }
+
+    #[test]
+    fn every_text_pair_meets_wcag_aa() {
+        for kind in ThemeKind::ALL {
+            let theme = Theme::of(kind);
+            let surfaces = [theme.bg, theme.panel, theme.card, theme.input, theme.term_bg];
+            for surface in surfaces {
+                for foreground in [theme.text, theme.muted, theme.green, theme.amber, theme.red] {
+                    let ratio = contrast_ratio(foreground, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: {foreground:?} sobre {surface:?} = {ratio:.2}",
+                        kind.id()
+                    );
+                }
+            }
+            let terminal = contrast_ratio(theme.term_fg, theme.term_bg);
+            assert!(terminal >= 4.5, "{}: terminal = {terminal:.2}", kind.id());
+        }
     }
 }

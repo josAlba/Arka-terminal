@@ -178,6 +178,7 @@ dibujan iniciales con el color de acento elegido.
   reproducibles, checksums y rollback.
 - [`docs/ux.md`](docs/ux.md) — inspiración iTerm2/Termius y decisiones de chat.
 - [`docs/testing.md`](docs/testing.md) — TDD y test doubles.
+- [`docs/configuration.md`](docs/configuration.md) — `config.json`, variables y modo portable.
 - [`docs/smoke-tests.md`](docs/smoke-tests.md) — checklist manual antes de release.
 - [`docs/accessibility.md`](docs/accessibility.md) — contraste, teclado y huecos.
 - [`docs/adr/`](docs/adr/) — decisiones de arquitectura.
