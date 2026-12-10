@@ -26,11 +26,12 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
   cifrado opcional con passphrase (Argon2id + XChaCha20-Poly1305) y aviso de
   arranque si el keyring no está disponible.
 
-> Estado: **MVP funcional**. Incluye terminal local y SSH, chat/terminal real,
-> métricas en vivo, git local y remoto, perfil con Gravatar, keyring con fallback,
-> reconexión con replay, snippets, conexión rápida, paneles divididos, temas y
-> empaquetado Linux/macOS/Windows. Quedan features de producto (SFTP, port
-> forwarding, jump host, shell integration, i18n) en el backlog de GitHub.
+> Estado: **beta funcional**. Incluye terminal local y SSH (jump host, OTP/2FA),
+> chat/terminal real con búsqueda, historial, adjuntos e imágenes inline, SFTP,
+> reenvíos `-L`/`-R`, métricas con alertas/GPU, git local/remoto con worktrees y
+> submodules, perfiles múltiples, paneles divididos, temas, shell integration
+> opt-in y empaquetado Linux/macOS/Windows. Quedan tmux control, ConPTY, i18n,
+> voz, sync de perfil y auto-update firmado en el backlog de GitHub.
 
 ## Arranque rápido
 

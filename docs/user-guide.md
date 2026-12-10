@@ -475,12 +475,11 @@ Revisa, por este orden:
 ## 12. Limitaciones actuales
 
 - SFTP disponible desde el menú del host; sin subida recursiva ni selector nativo.
-- Reenvío local `-L` desde el panel «Reenvíos»; `-R` y SOCKS no soportados.
-- Sin jump host (en desarrollo).
+- Reenvíos `-L` y `-R` desde el panel «Reenvíos»; SOCKS/`-D` no soportado.
 - La búsqueda cubre el chat, no el grid del terminal real.
 - La shell integration OSC 133 se consume si tu shell/tmux lo emite o si
   activas `shell_integration: "auto"` (solo bash/zsh locales).
-- La UI de worktrees/submodules está en desarrollo; el núcleo git ya existe.
+- Worktrees y submodules se gestionan desde la pestaña correspondiente de «Cambios».
 - La integración automática de OSC 7 es opt-in, solo en terminales locales de
   bash/zsh; en remoto el cwd puede quedar desactualizado o caer al home.
 - El replay de SSH abre una shell nueva: no se conserva el estado del proceso
@@ -490,9 +489,8 @@ Revisa, por este orden:
 - El fallback `secrets.json` solo se cifra si configuras una passphrase.
 - La conexión rápida no guarda el host, así que no tiene métricas ni contexto
   git remoto.
-- El grupo del host es metadato; no hay árbol de grupos.
-- Sin avatar desde archivo local en la UI (Gravatar o iniciales).
-- Sin sincronización entre dispositivos ni integración de despliegues.
+- Los perfiles comparten hosts, snippets y secretos; solo cambian identidad, avatar y acento.
+- Sin sincronización entre dispositivos, tmux control, ConPTY, i18n, voz ni auto-update firmado.
 
 El backlog y las limitaciones se siguen en
 [GitHub Issues](https://github.com/josAlba/Arka-terminal/issues).
