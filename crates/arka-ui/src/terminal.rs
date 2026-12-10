@@ -187,6 +187,8 @@ pub struct SessionTab {
     pub search: String,
     pub search_open: bool,
     pub alternate_hint: bool,
+    /// A BEL rang since the last time the UI acknowledged it.
+    pub bell: bool,
     pub cwd: Option<std::path::PathBuf>,
     /// Compact host-key summary shown in the toolbar (`algorithm SHA256:…`).
     pub key_info: Option<String>,
@@ -231,6 +233,7 @@ impl SessionTab {
             search: String::new(),
             search_open: false,
             alternate_hint: false,
+            bell: false,
             cwd: None,
             key_info: None,
             key_details: None,
@@ -250,6 +253,9 @@ impl SessionTab {
         loop {
             match self.events.try_recv() {
                 Ok(TerminalEvent::Data(data)) => {
+                    if contains_bell(&data) {
+                        self.bell = true;
+                    }
                     self.parser.process(&data);
                     self.append_output(&data);
                     self.alternate_hint = alternate_hint_visible(
@@ -1133,6 +1139,163 @@ pub fn message_matches(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
 }
 
+/// One piece of chat text: either plain text or an `http(s)` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkSegment {
+    Text(String),
+    Link(String),
+}
+
+/// Splits chat text into plain runs and clickable `http`/`https` URLs.
+///
+/// Only those two schemes are recognised, so `file:`, `javascript:` or an
+/// arbitrary path is never turned into a link. A URL ends at whitespace or a
+/// delimiter that cannot belong to it, and trailing punctuation (`.`, `,`,
+/// `)`, …) stays in the surrounding text. Balanced parentheses are kept, so
+/// `…/Foo_(bar)` survives. Newlines stay untouched inside text runs.
+#[must_use]
+pub fn split_links(text: &str) -> Vec<LinkSegment> {
+    const HTTP: &str = "http://";
+    const HTTPS: &str = "https://";
+
+    let mut segments = Vec::new();
+    let mut text_start = 0;
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let is_url_start = (rest.starts_with(HTTPS) || rest.starts_with(HTTP))
+            && text[..cursor]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_alphanumeric() && before != '_');
+        if is_url_start {
+            if let Some(end) = url_end(text, cursor) {
+                if cursor > text_start {
+                    segments.push(LinkSegment::Text(text[text_start..cursor].to_owned()));
+                }
+                segments.push(LinkSegment::Link(text[cursor..end].to_owned()));
+                cursor = end;
+                text_start = end;
+                continue;
+            }
+        }
+        match rest.chars().next() {
+            Some(character) => cursor += character.len_utf8(),
+            None => break,
+        }
+    }
+    if text_start < text.len() {
+        segments.push(LinkSegment::Text(text[text_start..].to_owned()));
+    }
+    segments
+}
+
+/// End offset of the URL that starts at `start`, or `None` when the candidate
+/// is only a scheme without a host.
+fn url_end(text: &str, start: usize) -> Option<usize> {
+    let mut end = start;
+    for (offset, character) in text[start..].char_indices() {
+        if character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '<' | '>' | '"' | '\'' | '`' | '|' | '\\' | '^' | '{' | '}')
+        {
+            break;
+        }
+        end = start + offset + character.len_utf8();
+    }
+    end = trim_trailing_punctuation(text, start, end);
+    let candidate = &text[start..end];
+    let host = candidate
+        .strip_prefix("https://")
+        .or_else(|| candidate.strip_prefix("http://"))
+        .unwrap_or("");
+    host.chars().any(char::is_alphanumeric).then_some(end)
+}
+
+/// Drops punctuation that belongs to the sentence rather than the URL.
+fn trim_trailing_punctuation(text: &str, start: usize, mut end: usize) -> usize {
+    while let Some(character) = text[start..end].chars().next_back() {
+        let trim = match character {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            ')' => unbalanced(text, start, end, '(', ')'),
+            ']' => unbalanced(text, start, end, '[', ']'),
+            '}' => unbalanced(text, start, end, '{', '}'),
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= character.len_utf8();
+    }
+    end
+}
+
+/// Whether `text[start..end]` has more `close` characters than `open` ones.
+fn unbalanced(text: &str, start: usize, end: usize, open: char, close: char) -> bool {
+    let slice = &text[start..end];
+    let opens = slice.chars().filter(|character| *character == open).count();
+    let closes = slice.chars().filter(|character| *character == close).count();
+    closes > opens
+}
+
+/// Whether `bytes` contains a BEL that is not just an OSC terminator.
+///
+/// Shells often end an `OSC 0;title` sequence with `0x07`; treating that as a
+/// bell would fire on every prompt. A standalone BEL still counts.
+#[must_use]
+pub fn contains_bell(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            0x07 => return true,
+            0x1b => {
+                index += 1;
+                match bytes.get(index) {
+                    Some(b']') => {
+                        // OSC: the terminating BEL is not a bell.
+                        index += 1;
+                        while index < bytes.len() {
+                            if bytes[index] == 0x07 {
+                                index += 1;
+                                break;
+                            }
+                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                                index += 2;
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                    Some(b'[') => {
+                        index += 1;
+                        while index < bytes.len() {
+                            let byte = bytes[index];
+                            index += 1;
+                            if (0x40..=0x7e).contains(&byte) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(b'P') | Some(b'^') | Some(b'_') => {
+                        index += 1;
+                        while index < bytes.len() {
+                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                                index += 2;
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                    Some(_) => index += 1,
+                    None => {}
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
 /// Plain-text rendering of a conversation, one `Role: text` line per message.
 #[must_use]
 pub fn transcript(messages: &[ChatMessage]) -> String {
@@ -1182,12 +1345,7 @@ fn render_message(
                     .show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.72).max(160.0));
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&message.text)
-                                    .monospace()
-                                    .size(13.0)
-                                    .color(theme::TEXT),
-                            );
+                            render_linked_text(ui, &message.text, theme::TEXT);
                             if ui.small_button("Copiar").clicked() {
                                 ui.ctx().copy_text(message.text.clone());
                             }
@@ -1205,12 +1363,7 @@ fn render_message(
                     .show(ui, |ui| {
                         ui.set_max_width((ui.available_width() * 0.82).max(200.0));
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&message.text)
-                                    .monospace()
-                                    .size(13.0)
-                                    .color(theme::TEXT),
-                            );
+                            render_linked_text(ui, &message.text, theme::TEXT);
                             if ui.small_button("Copiar").clicked() {
                                 ui.ctx().copy_text(message.text.clone());
                             }
@@ -1220,6 +1373,44 @@ fn render_message(
         }
     }
     ui.add_space(4.0);
+}
+
+/// Renders monospace chat text, turning `http(s)` URLs into Ctrl+click links.
+///
+/// Line breaks are kept by laying out one wrapped row per line. Opening needs
+/// Ctrl so a plain click cannot launch the browser by accident.
+fn render_linked_text(ui: &mut Ui, text: &str, color: Color32) {
+    const SIZE: f32 = 13.0;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            ui.label(RichText::new(" ").monospace().size(SIZE).color(color));
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for segment in split_links(line) {
+                match segment {
+                    LinkSegment::Text(text) => {
+                        ui.label(RichText::new(text).monospace().size(SIZE).color(color));
+                    }
+                    LinkSegment::Link(url) => {
+                        let link = RichText::new(&url)
+                            .monospace()
+                            .size(SIZE)
+                            .color(ui.visuals().hyperlink_color)
+                            .underline();
+                        let response = ui
+                            .add(egui::Label::new(link).sense(Sense::click()))
+                            .on_hover_text("Ctrl+clic para abrir en el navegador");
+                        if response.clicked() && ui.input(|input| input.modifiers.ctrl) {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32) {
@@ -1640,5 +1831,91 @@ mod tests {
         assert_eq!(drag_anchor(Some(selection), (0, 9), true), (1, 2));
         assert_eq!(drag_anchor(Some(selection), (0, 9), false), (0, 9));
         assert_eq!(drag_anchor(None, (0, 9), true), (0, 9));
+    }
+
+    #[test]
+    fn split_links_detects_several_urls_and_keeps_surrounding_text() {
+        assert_eq!(
+            split_links("mira https://a.com y http://b.org/x"),
+            vec![
+                LinkSegment::Text("mira ".into()),
+                LinkSegment::Link("https://a.com".into()),
+                LinkSegment::Text(" y ".into()),
+                LinkSegment::Link("http://b.org/x".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_links_trims_trailing_punctuation() {
+        assert_eq!(
+            split_links("(https://example.com)."),
+            vec![
+                LinkSegment::Text("(".into()),
+                LinkSegment::Link("https://example.com".into()),
+                LinkSegment::Text(").".into()),
+            ]
+        );
+        assert_eq!(
+            split_links("https://example.com/a?b=c#d, next"),
+            vec![
+                LinkSegment::Link("https://example.com/a?b=c#d".into()),
+                LinkSegment::Text(", next".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_links_keeps_balanced_parentheses() {
+        assert_eq!(
+            split_links("https://en.wikipedia.org/wiki/Foo_(bar)"),
+            vec![LinkSegment::Link("https://en.wikipedia.org/wiki/Foo_(bar)".into())]
+        );
+    }
+
+    #[test]
+    fn split_links_preserves_newlines() {
+        assert_eq!(
+            split_links("uno\nhttps://a.com\ndos"),
+            vec![
+                LinkSegment::Text("uno\n".into()),
+                LinkSegment::Link("https://a.com".into()),
+                LinkSegment::Text("\ndos".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_links_handles_urls_at_the_edges() {
+        assert_eq!(
+            split_links("https://a.com fin"),
+            vec![LinkSegment::Link("https://a.com".into()), LinkSegment::Text(" fin".into()),]
+        );
+        assert_eq!(
+            split_links("fin https://a.com"),
+            vec![LinkSegment::Text("fin ".into()), LinkSegment::Link("https://a.com".into()),]
+        );
+        assert_eq!(split_links("https://a.com"), vec![LinkSegment::Link("https://a.com".into())]);
+    }
+
+    #[test]
+    fn split_links_leaves_text_without_links_untouched() {
+        assert_eq!(split_links("solo texto"), vec![LinkSegment::Text("solo texto".into())]);
+        assert_eq!(split_links(""), Vec::new());
+    }
+
+    #[test]
+    fn split_links_only_accepts_http_and_https() {
+        let text = "ftp://a.com javascript:alert(1) file:///etc/passwd";
+        assert_eq!(split_links(text), vec![LinkSegment::Text(text.into())]);
+        assert_eq!(split_links("https://"), vec![LinkSegment::Text("https://".into())]);
+    }
+
+    #[test]
+    fn contains_bell_detects_plain_bel_but_ignores_osc_terminators() {
+        assert!(contains_bell(b"\x07"));
+        assert!(contains_bell(b"hola\x07mundo"));
+        assert!(!contains_bell(b"sin campana"));
+        assert!(!contains_bell(b"\x1b]0;titulo\x07texto"));
     }
 }

@@ -692,6 +692,10 @@ impl ArkaApp {
                     {
                         select = Some(index);
                     }
+                    if tab.bell {
+                        ui.label(RichText::new("!").small().strong().color(theme::AMBER))
+                            .on_hover_text("Este terminal pide atención");
+                    }
                     if ui.small_button("×").on_hover_text("Cerrar pestaña").clicked() {
                         close = Some(index);
                     }
@@ -699,6 +703,9 @@ impl ArkaApp {
                 }
             });
             self.active = select;
+            if let Some(tab) = self.active.and_then(|index| self.tabs.get_mut(index)) {
+                tab.bell = false;
+            }
             ui.separator();
             if let Some(index) = close {
                 self.close_tab(index);
@@ -1707,6 +1714,9 @@ impl eframe::App for ArkaApp {
         for tab in &mut self.tabs {
             cwds.extend(tab.poll_events());
         }
+        if let Some(message) = take_bell_notification(&mut self.tabs, self.active) {
+            self.info(message);
+        }
         for tab in &mut self.tabs {
             tab.poll_metrics(&self.application, &ctx);
         }
@@ -1764,6 +1774,25 @@ enum SnippetEditorAction {
     Cancel,
     Save,
     Delete,
+}
+
+/// Consumes every pending bell and returns at most one toast message.
+///
+/// Bells from the active tab are acknowledged silently so a visible terminal
+/// never notifies about itself. When several background tabs ring in the same
+/// frame only the first one is announced, keeping one toast per frame.
+fn take_bell_notification(tabs: &mut [SessionTab], active: Option<usize>) -> Option<String> {
+    let mut message = None;
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        if !tab.bell {
+            continue;
+        }
+        tab.bell = false;
+        if message.is_none() && active != Some(index) {
+            message = Some(format!("El terminal «{}» pide atención", tab.title));
+        }
+    }
+    message
 }
 
 fn append_snippet(input: &mut String, command: &str) {
@@ -2208,5 +2237,55 @@ mod tests {
             render_snippet("deploy {{app}} to {{env}}; restart {{app}}", &values),
             "deploy api to prod; restart api"
         );
+    }
+
+    #[test]
+    fn bells_from_inactive_tabs_coalesce_into_one_toast() {
+        let mut tabs = vec![tab(None, None), tab(None, None)];
+        tabs[0].title = "uno".into();
+        tabs[1].title = "dos".into();
+        tabs[0].bell = true;
+        tabs[1].bell = true;
+
+        assert_eq!(
+            take_bell_notification(&mut tabs, None),
+            Some("El terminal «uno» pide atención".into()),
+            "varias campanas en el mismo frame producen un solo aviso"
+        );
+        assert!(!tabs[0].bell && !tabs[1].bell, "las campanas se consumen al avisar");
+    }
+
+    #[test]
+    fn an_active_tab_bell_is_cleared_without_a_toast() {
+        let mut tabs = vec![tab(None, None)];
+        tabs[0].bell = true;
+
+        assert_eq!(take_bell_notification(&mut tabs, Some(0)), None);
+        assert!(!tabs[0].bell, "la pestaña en foco no debe molestar");
+    }
+
+    #[test]
+    fn a_later_bell_notifies_again() {
+        let mut tabs = vec![tab(None, None)];
+        tabs[0].title = "prod".into();
+
+        tabs[0].bell = true;
+        assert_eq!(
+            take_bell_notification(&mut tabs, None),
+            Some("El terminal «prod» pide atención".into())
+        );
+
+        tabs[0].bell = true;
+        assert_eq!(
+            take_bell_notification(&mut tabs, None),
+            Some("El terminal «prod» pide atención".into()),
+            "una campana nueva vuelve a avisar"
+        );
+    }
+
+    #[test]
+    fn no_bell_means_no_notification() {
+        let mut tabs = vec![tab(None, None)];
+        assert_eq!(take_bell_notification(&mut tabs, None), None);
     }
 }
