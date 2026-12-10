@@ -1442,6 +1442,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             Utc::now(),
         )
@@ -1540,6 +1541,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             Utc::now(),
         )
@@ -2021,6 +2023,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: jump,
+                shell_enabled: true,
             },
             Utc::now(),
         )

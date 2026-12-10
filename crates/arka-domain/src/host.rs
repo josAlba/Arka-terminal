@@ -338,6 +338,9 @@ pub struct NewHost {
     pub group: Option<String>,
     /// Optional bastion used to reach this host (ProxyJump).
     pub jump_host_id: Option<HostId>,
+    /// Whether an interactive shell may be opened. `false` keeps the host
+    /// usable for exec-only tasks such as metrics, SFTP and forwards.
+    pub shell_enabled: bool,
 }
 
 /// Input required to update an existing host.
@@ -351,6 +354,7 @@ pub struct HostUpdate {
     pub tags: Vec<String>,
     pub group: Option<String>,
     pub jump_host_id: Option<HostId>,
+    pub shell_enabled: bool,
 }
 
 /// Aggregate root: a saved SSH endpoint.
@@ -366,6 +370,7 @@ pub struct Host {
     group: Option<GroupName>,
     jump_host_id: Option<HostId>,
     favorite: bool,
+    shell_enabled: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -386,6 +391,7 @@ impl Host {
             group: parse_group(new.group)?,
             jump_host_id: new.jump_host_id,
             favorite: false,
+            shell_enabled: new.shell_enabled,
             created_at: now,
             updated_at: now,
         };
@@ -414,6 +420,7 @@ impl Host {
             group: self.group.clone(),
             jump_host_id: self.jump_host_id,
             favorite: self.favorite,
+            shell_enabled: self.shell_enabled,
             created_at: now,
             updated_at: now,
         })
@@ -432,6 +439,7 @@ impl Host {
         group: Option<String>,
         jump_host_id: Option<HostId>,
         favorite: bool,
+        shell_enabled: bool,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
     ) -> Result<Self, HostError> {
@@ -449,6 +457,7 @@ impl Host {
             group: parse_group(group)?,
             jump_host_id,
             favorite,
+            shell_enabled,
             created_at,
             updated_at,
         })
@@ -477,6 +486,7 @@ impl Host {
         self.tags = tags;
         self.group = group;
         self.jump_host_id = update.jump_host_id;
+        self.shell_enabled = update.shell_enabled;
         self.updated_at = now;
         Ok(())
     }
@@ -556,6 +566,14 @@ impl Host {
     #[must_use]
     pub const fn is_favorite(&self) -> bool {
         self.favorite
+    }
+
+    /// Whether an interactive shell is allowed for this host.
+    ///
+    /// Exec-only hosts still support metrics, SFTP and port forwards.
+    #[must_use]
+    pub const fn shell_enabled(&self) -> bool {
+        self.shell_enabled
     }
 
     #[must_use]
@@ -646,6 +664,7 @@ mod tests {
             tags: vec!["prod".into(), "#web".into(), "prod".into()],
             group: Some("AWS".into()),
             jump_host_id: None,
+            shell_enabled: true,
         }
     }
 
@@ -699,6 +718,23 @@ mod tests {
     }
 
     #[test]
+    fn create_allows_disabling_the_interactive_shell() {
+        let mut input = new_host();
+        assert!(Host::create(HostId::new(), input.clone(), now()).unwrap().shell_enabled());
+        input.shell_enabled = false;
+        assert!(!Host::create(HostId::new(), input, now()).unwrap().shell_enabled());
+    }
+
+    #[test]
+    fn duplicate_copies_the_shell_flag() {
+        let mut input = new_host();
+        input.shell_enabled = false;
+        let original = Host::create(HostId::new(), input, now()).unwrap();
+        let copy = original.duplicate(HostId::new(), "copia", now()).unwrap();
+        assert!(!copy.shell_enabled(), "el duplicado debe conservar el modo solo ejecución");
+    }
+
+    #[test]
     fn set_favorite_updates_timestamp_only_on_change() {
         let mut host = Host::create(HostId::new(), new_host(), now()).unwrap();
         let later = now() + chrono::Duration::seconds(15);
@@ -740,11 +776,36 @@ mod tests {
             None,
             None,
             true,
+            true,
             now(),
             now(),
         )
         .unwrap();
         assert!(host.is_favorite());
+    }
+
+    #[test]
+    fn apply_update_toggles_the_shell_flag() {
+        let mut host = Host::create(HostId::new(), new_host(), now()).unwrap();
+        assert!(host.shell_enabled());
+        let later = now() + chrono::Duration::seconds(5);
+        host.apply_update(
+            HostUpdate {
+                name: "Prod".into(),
+                hostname: "prod.example.com".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth: AuthMethod::Agent,
+                tags: vec![],
+                group: None,
+                jump_host_id: None,
+                shell_enabled: false,
+            },
+            later,
+        )
+        .unwrap();
+        assert!(!host.shell_enabled());
+        assert_eq!(host.updated_at(), later);
     }
 
     #[test]
@@ -762,6 +823,7 @@ mod tests {
                 tags: vec!["stage".into()],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             later,
         )
@@ -866,6 +928,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: Some(id),
+                shell_enabled: true,
             },
             now(),
         );

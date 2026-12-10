@@ -17,6 +17,8 @@ pub struct HostView {
     pub jump_host_id: Option<String>,
     pub has_password: bool,
     pub favorite: bool,
+    /// Whether an interactive shell may be opened (ARK-313).
+    pub shell_enabled: bool,
     pub updated_at: String,
 }
 
@@ -41,6 +43,7 @@ impl HostView {
             jump_host_id: host.jump_host_id().map(|id| id.to_string()),
             has_password,
             favorite: host.is_favorite(),
+            shell_enabled: host.shell_enabled(),
             updated_at: host.updated_at().to_rfc3339(),
         }
     }
@@ -207,6 +210,7 @@ mod tests {
                 tags: Vec::new(),
                 group: None,
                 jump_host_id: Some(bastion),
+                shell_enabled: true,
             },
             DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         )

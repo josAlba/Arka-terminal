@@ -100,7 +100,13 @@ const MIGRATIONS: &[Migration] = &[
     Migration::NormalizeTagsAndGroups,
     Migration::Sql(MIGRATION_V4),
     Migration::Sql(MIGRATION_V5),
+    Migration::Sql(MIGRATION_V6),
 ];
+
+/// v6 → v7: exec-only hosts that never open a shell (ARK-313).
+const MIGRATION_V6: &str = r#"
+ALTER TABLE hosts ADD COLUMN shell_enabled INTEGER NOT NULL DEFAULT 1;
+"#;
 
 /// v5 → v6: optional jump host (ProxyJump, ARK-109).
 ///
@@ -111,7 +117,7 @@ ALTER TABLE hosts ADD COLUMN jump_host_id TEXT;
 "#;
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 6;
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -636,8 +642,8 @@ impl HostRepository for SqliteStore {
         self.connection()?
             .execute(
                 "INSERT INTO hosts
-                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at, jump_host_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at, jump_host_id, shell_enabled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     hostname = excluded.hostname,
@@ -649,7 +655,8 @@ impl HostRepository for SqliteStore {
                     group_name = excluded.group_name,
                     favorite = excluded.favorite,
                     updated_at = excluded.updated_at,
-                    jump_host_id = excluded.jump_host_id",
+                    jump_host_id = excluded.jump_host_id,
+                    shell_enabled = excluded.shell_enabled",
                 params![
                     host.id().to_string(),
                     host.name(),
@@ -664,6 +671,7 @@ impl HostRepository for SqliteStore {
                     host.created_at().to_rfc3339(),
                     host.updated_at().to_rfc3339(),
                     host.jump_host_id().map(|id| id.to_string()),
+                    i64::from(host.shell_enabled()),
                 ],
             )
             .map_err(db_error)?;
@@ -674,7 +682,7 @@ impl HostRepository for SqliteStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled
                  FROM hosts WHERE id = ?1",
                 params![id.to_string()],
                 RawHost::from_row,
@@ -688,7 +696,7 @@ impl HostRepository for SqliteStore {
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled
                  FROM hosts ORDER BY name COLLATE NOCASE ASC",
             )
             .map_err(db_error)?;
@@ -937,6 +945,7 @@ struct RawHost {
     updated_at: String,
     favorite: bool,
     jump_host_id: Option<String>,
+    shell_enabled: bool,
 }
 
 impl RawHost {
@@ -955,6 +964,7 @@ impl RawHost {
             updated_at: row.get(10)?,
             favorite: row.get(11)?,
             jump_host_id: row.get(12)?,
+            shell_enabled: row.get(13)?,
         })
     }
 
@@ -991,6 +1001,7 @@ impl RawHost {
             self.group_name,
             jump_host_id,
             self.favorite,
+            self.shell_enabled,
             parse_time(&self.created_at)?,
             parse_time(&self.updated_at)?,
         )
@@ -1173,6 +1184,7 @@ mod tests {
                 tags: vec!["prod".into(), "web".into()],
                 group: Some("AWS".into()),
                 jump_host_id: None,
+                shell_enabled: true,
             },
             Utc::now(),
         )
@@ -1202,6 +1214,7 @@ mod tests {
                 tags: vec![],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             Utc::now(),
         )
@@ -1809,6 +1822,7 @@ mod tests {
             target.group().map(str::to_owned),
             Some(jump.id()),
             target.is_favorite(),
+            target.shell_enabled(),
             target.created_at(),
             target.updated_at(),
         )

@@ -330,6 +330,7 @@ fn fixture_built(
             tags: vec![],
             group: None,
             jump_host_id: None,
+            shell_enabled: true,
         },
         Utc::now(),
     )
@@ -369,6 +370,7 @@ fn fixture_with_jump(jump_addr: SocketAddr, target_addr: SocketAddr) -> Fixture 
             tags: vec![],
             group: None,
             jump_host_id: None,
+            shell_enabled: true,
         },
         Utc::now(),
     )
@@ -385,6 +387,7 @@ fn fixture_with_jump(jump_addr: SocketAddr, target_addr: SocketAddr) -> Fixture 
             tags: vec![],
             group: None,
             jump_host_id: Some(jump_id),
+            shell_enabled: true,
         },
         Utc::now(),
     )

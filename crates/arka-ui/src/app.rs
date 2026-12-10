@@ -10,13 +10,14 @@ use std::{
 };
 
 use arka_application::{
-    ActiveForward, Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
-    ForwardHandle, ForwardList, ForwardRule, ForwardStart, ForwardStop, GetKnownHostKeys,
-    GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitStage,
-    GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules, GitUnstage, GitWorktree,
-    GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostView, ImportSshConfig, ImportVault,
-    InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
-    ProfileView, SaveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
+    ActiveForward, Application, CollectMetrics, ConnectHost, DeleteHost, DeleteSnippet,
+    DuplicateHost, ExportVault, ForwardHandle, ForwardList, ForwardRule, ForwardStart, ForwardStop,
+    GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
+    GitFileChange, GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules,
+    GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostView,
+    ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace, ListHosts,
+    ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile, SetFavoriteHost, SnippetView,
+    UpdateHost, UpdateProfileAvatar,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext};
@@ -98,6 +99,10 @@ pub struct ArkaApp {
     metrics_interval_seconds: u64,
     sftp: Option<SftpPanel>,
     forwards: Option<ForwardsPanel>,
+    /// Metrics-only view for exec-only hosts (ARK-313).
+    exec_only: Option<ExecOnlyPanel>,
+    /// Multi-host dashboard modal (ARK-312).
+    dashboard: bool,
     palette: Option<PaletteState>,
     /// Last snapshot written to `tabs.json`, to avoid rewriting every frame.
     last_tabs_snapshot: String,
@@ -215,6 +220,33 @@ struct ChangesPanel {
     submodule_init: bool,
     submodule_recursive: bool,
     error: Option<String>,
+}
+
+/// Metrics-only view for a host that never opens a shell (ARK-313).
+struct ExecOnlyPanel {
+    host_id: HostId,
+    host_name: String,
+    metrics: Option<ServerMetrics>,
+    error: Option<String>,
+}
+
+/// Sorts dashboard rows by CPU (desc), hosts without samples last (ARK-312).
+fn dashboard_rows(
+    hosts: &[HostView],
+    metrics: &HashMap<String, HostMetricsSummary>,
+) -> Vec<(HostView, Option<HostMetricsSummary>)> {
+    let mut rows: Vec<(HostView, Option<HostMetricsSummary>)> =
+        hosts.iter().map(|host| (host.clone(), metrics.get(&host.id).cloned())).collect();
+    rows.sort_by(|(left_host, left), (right_host, right)| match (left, right) {
+        (Some(left), Some(right)) => right
+            .cpu_percent
+            .total_cmp(&left.cpu_percent)
+            .then_with(|| left_host.name.cmp(&right_host.name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => left_host.name.cmp(&right_host.name),
+    });
+    rows
 }
 
 /// Last known git state for one saved host (ARK-609).
@@ -382,6 +414,7 @@ enum PaletteAction {
     Appearance,
     RefreshGit,
     OpenChanges,
+    Dashboard,
 }
 
 impl PaletteAction {
@@ -401,6 +434,7 @@ impl PaletteAction {
             Self::Appearance => "Configuración de apariencia".to_owned(),
             Self::RefreshGit => "Refrescar git".to_owned(),
             Self::OpenChanges => "Abrir cambios".to_owned(),
+            Self::Dashboard => "Dashboard de hosts".to_owned(),
         }
     }
 }
@@ -1149,6 +1183,7 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
         tags: host.tags.clone(),
         group: group.map(str::to_owned),
         jump_host_id,
+        shell_enabled: host.shell_enabled,
         password: None,
     })
 }
@@ -1263,6 +1298,8 @@ impl ArkaApp {
             metrics_interval_seconds,
             sftp: None,
             forwards: None,
+            exec_only: None,
+            dashboard: false,
             palette: None,
             last_tabs_snapshot: String::new(),
             toast: None,
@@ -1641,11 +1678,178 @@ impl ArkaApp {
         draft
     }
 
+    /// Opens the metrics-only view for an exec-only host (ARK-313).
+    fn open_exec_only(&mut self, host: &HostView) {
+        let Ok(host_id) = host.id.parse::<HostId>() else {
+            self.error("Identificador de host inválido.");
+            return;
+        };
+        let (metrics, error) =
+            match self.application.dispatch(CollectMetrics { host_id: Some(host_id) }) {
+                Ok(metrics) => (Some(metrics), None),
+                Err(error) => (None, Some(format!("No se pudieron leer las métricas: {error}"))),
+            };
+        self.exec_only =
+            Some(ExecOnlyPanel { host_id, host_name: host.name.clone(), metrics, error });
+    }
+
+    fn render_exec_only(&mut self, ctx: &egui::Context) {
+        let Some(panel) = self.exec_only.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut refresh = false;
+        let mut open_files = false;
+        let mut open_forwards = false;
+        egui::Window::new(format!("Solo ejecución · {}", panel.host_name))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Este host no abre shell; se muestran métricas y utilidades.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.add_space(8.0);
+                if let Some(metrics) = &panel.metrics {
+                    ui.label(RichText::new(format!("CPU {:.1} %", metrics.cpu_percent())).strong());
+                    let load = metrics
+                        .load_average()
+                        .map(|load| format!("{:.2}", load[0]))
+                        .unwrap_or_else(|| "—".to_owned());
+                    ui.label(format!(
+                        "RAM {:.1} % · carga {load} · uptime {}",
+                        metrics.memory_percent(),
+                        metrics.uptime_human()
+                    ));
+                } else if let Some(error) = &panel.error {
+                    ui.label(RichText::new(error).small().color(self.theme.red));
+                } else {
+                    ui.label(
+                        RichText::new("sin datos de métricas").small().color(self.theme.muted),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refrescar").clicked() {
+                        refresh = true;
+                    }
+                    if ui.button("Archivos").clicked() {
+                        open_files = true;
+                    }
+                    if ui.button("Reenvíos").clicked() {
+                        open_forwards = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if refresh {
+            if let Some(host) =
+                self.hosts.iter().find(|host| host.id == panel.host_id.to_string()).cloned()
+            {
+                self.open_exec_only(&host);
+            }
+            return;
+        }
+        if let Some(host) =
+            self.hosts.iter().find(|host| host.id == panel.host_id.to_string()).cloned()
+        {
+            if open_files {
+                self.open_sftp(&host);
+            }
+            if open_forwards {
+                self.open_forwards(&host);
+            }
+        }
+        if !close {
+            self.exec_only = Some(panel);
+        }
+    }
+
+    fn render_dashboard(&mut self, ctx: &egui::Context) {
+        if !self.dashboard {
+            return;
+        }
+        let mut close = false;
+        let mut open: Option<HostView> = None;
+        egui::Window::new("Dashboard de hosts")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let rows = dashboard_rows(&self.hosts, &self.host_metrics);
+                if rows.is_empty() {
+                    ui.label(
+                        RichText::new("Aún no hay hosts guardados.")
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                }
+                for (host, summary) in rows {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&host.name).strong());
+                            ui.label(
+                                RichText::new(host.endpoint())
+                                    .small()
+                                    .monospace()
+                                    .color(self.theme.muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Abrir").clicked() {
+                                open = Some(host.clone());
+                            }
+                            match summary {
+                                Some(summary) => {
+                                    ui.label(
+                                        RichText::new(summary.ram_label())
+                                            .small()
+                                            .color(self.theme.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(summary.cpu_label())
+                                            .small()
+                                            .color(self.theme.muted),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("sin datos").small().color(self.theme.muted),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(host) = open {
+            self.connect_host(&host);
+        }
+        if close || self.exec_only.is_some() {
+            self.dashboard = false;
+        }
+    }
+
     fn connect_host(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
             self.error("Identificador de host inválido.");
             return;
         };
+        if !host.shell_enabled {
+            self.open_exec_only(host);
+            return;
+        }
         match self.application.dispatch(ConnectHost { host_id, cols: 120, rows: 32 }) {
             Ok(opened) => {
                 let mut tab = SessionTab::new(
@@ -1893,6 +2097,7 @@ impl ArkaApp {
             PaletteAction::Appearance,
             PaletteAction::RefreshGit,
             PaletteAction::OpenChanges,
+            PaletteAction::Dashboard,
         ]);
         actions
     }
@@ -1976,6 +2181,7 @@ impl ArkaApp {
                     self.info("No hay un destino git para refrescar.");
                 }
             }
+            PaletteAction::Dashboard => self.dashboard = true,
             PaletteAction::OpenChanges => {
                 let root = self
                     .git
@@ -3212,6 +3418,8 @@ impl ArkaApp {
         self.render_forwards(ctx);
         self.render_profile_import_confirm(ctx);
         self.render_palette(ctx);
+        self.render_exec_only(ctx);
+        self.render_dashboard(ctx);
     }
 
     /// Confirms replacing the current profile with an imported document
@@ -4520,6 +4728,10 @@ impl ArkaApp {
                 ) {
                     ui.label(RichText::new(error).small().color(self.theme.red));
                 }
+                ui.add_space(6.0);
+                ui.checkbox(&mut draft.shell_enabled, "Solo ejecución (sin shell)").on_hover_text(
+                    "Conecta para métricas, git, SFTP y reenvíos sin abrir una terminal.",
+                );
 
                 if draft.is_editing() {
                     ui.add_space(6.0);
@@ -5593,6 +5805,7 @@ mod tests {
             tags: Vec::new(),
             group: None,
             jump_host_id: None,
+            shell_enabled: true,
             has_password: false,
             favorite: false,
             updated_at: String::new(),
@@ -6547,5 +6760,19 @@ mod tests {
         );
         assert_eq!(message, REMOTE_FORWARD_UNSUPPORTED);
         assert!(message.contains("no está soportado"));
+    }
+
+    #[test]
+    fn dashboard_orders_by_cpu_and_puts_missing_samples_last() {
+        let hosts = vec![host("a", "Alpha"), host("b", "Beta"), host("c", "Gamma")];
+        let mut metrics = HashMap::new();
+        metrics
+            .insert("a".to_owned(), HostMetricsSummary { cpu_percent: 10.0, memory_percent: 20.0 });
+        metrics
+            .insert("b".to_owned(), HostMetricsSummary { cpu_percent: 80.0, memory_percent: 30.0 });
+        let rows = dashboard_rows(&hosts, &metrics);
+        assert_eq!(rows[0].0.name, "Beta");
+        assert_eq!(rows[1].0.name, "Alpha");
+        assert!(rows[2].1.is_none(), "sin datos al final");
     }
 }

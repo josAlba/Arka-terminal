@@ -292,6 +292,8 @@ pub struct HostDraft {
     pub group: String,
     /// Saved bastion selected for this host (ProxyJump, ARK-109).
     pub jump_host_id: Option<String>,
+    /// Exec-only hosts never open a shell (ARK-313).
+    pub shell_enabled: bool,
     pub known_keys: Vec<KnownHostKeyView>,
     pub known_hosts_error: Option<String>,
     pub error: Option<String>,
@@ -311,6 +313,7 @@ impl Default for HostDraft {
             tags: String::new(),
             group: String::new(),
             jump_host_id: None,
+            shell_enabled: true,
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -343,6 +346,7 @@ impl HostDraft {
             tags: view.tags.join(", "),
             group: view.group.clone().unwrap_or_default(),
             jump_host_id: view.jump_host_id.clone(),
+            shell_enabled: view.shell_enabled,
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -431,6 +435,7 @@ impl HostDraft {
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
             jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
+            shell_enabled: self.shell_enabled,
         })
     }
 
@@ -453,6 +458,7 @@ impl HostDraft {
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
             jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
+            shell_enabled: self.shell_enabled,
         })
     }
 }
@@ -828,6 +834,7 @@ mod tests {
             tags: Vec::new(),
             group: None,
             jump_host_id: jump_host_id.map(str::to_owned),
+            shell_enabled: true,
             has_password: false,
             favorite: false,
             updated_at: String::new(),

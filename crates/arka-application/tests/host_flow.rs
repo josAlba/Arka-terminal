@@ -710,6 +710,7 @@ fn create_host_command(hostname: &str) -> CreateHost {
         tags: vec!["prod".into(), "web".into()],
         group: Some("AWS".into()),
         jump_host_id: None,
+        shell_enabled: true,
         password: Some("s3cret".into()),
     }
 }
@@ -936,6 +937,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             tags: vec![],
             group: None,
             jump_host_id: None,
+            shell_enabled: true,
             password: Some("new-secret".into()),
         })
         .unwrap();
@@ -953,6 +955,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             tags: vec![],
             group: None,
             jump_host_id: None,
+            shell_enabled: true,
             password: None,
         })
         .unwrap();

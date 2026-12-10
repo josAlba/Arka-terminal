@@ -41,6 +41,8 @@ pub struct CreateHost {
     pub group: Option<String>,
     /// Optional bastion used to reach this host (ProxyJump).
     pub jump_host_id: Option<HostId>,
+    /// `false` disables the interactive shell but keeps exec-only features.
+    pub shell_enabled: bool,
     pub password: Option<String>,
 }
 
@@ -86,6 +88,7 @@ impl CommandHandler<CreateHost> for CreateHostHandler {
                 tags: command.tags,
                 group: command.group,
                 jump_host_id: command.jump_host_id,
+                shell_enabled: command.shell_enabled,
             },
             self.clock.now(),
         )?;
@@ -126,6 +129,7 @@ pub struct UpdateHost {
     pub tags: Vec<String>,
     pub group: Option<String>,
     pub jump_host_id: Option<HostId>,
+    pub shell_enabled: bool,
     pub password: Option<String>,
 }
 
@@ -177,6 +181,7 @@ impl CommandHandler<UpdateHost> for UpdateHostHandler {
                 tags: command.tags,
                 group: command.group,
                 jump_host_id: command.jump_host_id,
+                shell_enabled: command.shell_enabled,
             },
             self.clock.now(),
         )?;
@@ -354,6 +359,7 @@ impl CommandHandler<ImportSshConfig> for ImportSshConfigHandler {
                     tags: vec!["ssh-config".to_owned()],
                     group: None,
                     jump_host_id: None,
+                    shell_enabled: true,
                 },
                 now,
             ) {
@@ -640,6 +646,7 @@ impl CommandHandler<QuickConnect> for QuickConnectHandler {
                 tags: vec!["quick-connect".to_owned()],
                 group: None,
                 jump_host_id: None,
+                shell_enabled: true,
             },
             self.clock.now(),
         )?;
@@ -1568,6 +1575,7 @@ impl CommandHandler<ImportVault> for ImportVaultHandler {
                     tags: candidate.tags,
                     group: candidate.group,
                     jump_host_id: None,
+                    shell_enabled: true,
                 },
                 now,
             ) {

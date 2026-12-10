@@ -78,6 +78,7 @@ fn valid_new_host() -> impl Strategy<Value = NewHost> {
             tags,
             group,
             jump_host_id: None,
+            shell_enabled: true,
         })
 }
 
@@ -115,6 +116,7 @@ proptest! {
             tags,
             group,
             jump_host_id: None,
+            shell_enabled: true,
         };
         let _ = Host::create(HostId::new(), new, now());
     }
