@@ -8,8 +8,8 @@ use std::{
 };
 
 use arka_application::{
-    Application, CollectMetrics, Osc7Parser, ProfileView, ResizeSession, TerminalEvent,
-    WriteToSession,
+    Application, CollectMetrics, KnownHostKeyView, Osc7Parser, ProfileView, ResizeSession,
+    TerminalEvent, WriteToSession,
 };
 use arka_domain::{HostId, ServerMetrics, SessionId};
 use egui::{
@@ -188,6 +188,10 @@ pub struct SessionTab {
     pub search_open: bool,
     pub alternate_hint: bool,
     pub cwd: Option<std::path::PathBuf>,
+    /// Compact host-key summary shown in the toolbar (`algorithm SHA256:…`).
+    pub key_info: Option<String>,
+    /// Full host keys for the toolbar tooltip, one `algorithm  SHA256:…` per line.
+    pub key_details: Option<String>,
     pub metrics: MetricsState,
     selection: Option<Selection>,
     events: Receiver<TerminalEvent>,
@@ -227,6 +231,8 @@ impl SessionTab {
             search_open: false,
             alternate_hint: false,
             cwd: None,
+            key_info: None,
+            key_details: None,
             metrics: MetricsState::new(),
             selection: None,
             events,
@@ -401,6 +407,7 @@ impl SessionTab {
             if let Some(cwd) = &self.cwd {
                 theme::chip(ui, &cwd.display().to_string(), theme::MUTED);
             }
+            self.render_key_chip(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(self.status.label()).small().color(self.status.color()));
                 if ui.selectable_label(self.raw_mode, "Terminal").clicked() {
@@ -424,6 +431,27 @@ impl SessionTab {
                 }
             });
         });
+    }
+
+    /// Subtle trust chip with the accepted host key, plus a tooltip that lists
+    /// every recorded fingerprint. Drawn next to the cwd so it never pushes the
+    /// session title.
+    fn render_key_chip(&self, ui: &mut Ui) {
+        let Some(info) = self.key_info.as_deref() else {
+            return;
+        };
+        let color = theme::GREEN;
+        let response = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(info).size(10.5).color(color));
+            })
+            .response;
+        if let Some(details) = self.key_details.as_deref() {
+            response.on_hover_text(details);
+        }
     }
 
     fn render_chat(
@@ -683,13 +711,17 @@ impl SessionTab {
         }
     }
 
-    /// Applies mouse drags to the raw-grid selection and copies on release.
+    /// Applies mouse gestures to the raw-grid selection and copies on release.
     ///
-    /// A plain click only focuses the terminal and clears any previous
-    /// highlight. Dragging starts a new selection, extending it to the cell
-    /// under the pointer (clamped to the grid). On release the selected text is
-    /// copied to the system clipboard and the highlight is kept until the next
-    /// click or drag.
+    /// - A plain click only focuses the terminal and clears any previous
+    ///   highlight.
+    /// - A double click selects the whole word under the pointer and copies it;
+    ///   the highlight stays visible until the next gesture.
+    /// - Shift+click and shift+drag extend the current selection from its
+    ///   existing anchor instead of starting a new one.
+    /// - A plain drag starts a new selection and extends it to the cell under
+    ///   the pointer (clamped to the grid). On release the selected text is
+    ///   copied to the system clipboard.
     fn update_selection(
         &mut self,
         ctx: &egui::Context,
@@ -701,8 +733,43 @@ impl SessionTab {
         let pointer_cell = response
             .interact_pointer_pos()
             .map(|pos| cell_at(pos, grid_rect, char_width, row_height));
+        let shift = ctx.input(|input| input.modifiers.shift);
+
+        // Double click wins over `clicked`, which may also fire on release.
+        if response.double_clicked() {
+            if let Some((row, col)) = pointer_cell {
+                if let Some(((start_row, start_col), (end_row, end_col))) =
+                    word_range(self.parser.screen(), row, col)
+                {
+                    let selection = Selection {
+                        anchor: (start_row, start_col),
+                        end: (end_row, end_col),
+                        selecting: false,
+                    };
+                    self.selection = Some(selection);
+                    let text = selected_text(self.parser.screen(), selection.anchor, selection.end);
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                    }
+                }
+            }
+            response.request_focus();
+            return;
+        }
 
         if response.clicked() {
+            if shift {
+                if let (Some(cell), Some(selection)) = (pointer_cell, self.selection) {
+                    let anchor = selection.anchor;
+                    self.selection = Some(Selection { anchor, end: cell, selecting: false });
+                    let text = selected_text(self.parser.screen(), anchor, cell);
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                    }
+                    response.request_focus();
+                    return;
+                }
+            }
             self.selection = None;
             response.request_focus();
             return;
@@ -710,7 +777,8 @@ impl SessionTab {
 
         if response.drag_started() {
             if let Some(cell) = pointer_cell {
-                self.selection = Some(Selection { anchor: cell, end: cell, selecting: true });
+                let anchor = drag_anchor(self.selection, cell, shift);
+                self.selection = Some(Selection { anchor, end: cell, selecting: true });
             }
             response.request_focus();
         } else if response.dragged() {
@@ -887,6 +955,35 @@ pub fn alternate_hint_visible(alternate_screen: bool, raw_mode: bool) -> bool {
     alternate_screen && !raw_mode
 }
 
+/// Compact toolbar summary of the known host keys.
+///
+/// It always shows the first key (`algorithm SHA256:…`) and appends the count
+/// of additional keys, so the chip stays short no matter how many algorithms
+/// the host advertises. `None` when the host has no recorded key.
+#[must_use]
+pub fn key_info_summary(keys: &[KnownHostKeyView]) -> Option<String> {
+    let first = keys.first()?;
+    let mut summary = format!("{} {}", first.algorithm, first.fingerprint);
+    let extra = keys.len().saturating_sub(1);
+    if extra > 0 {
+        summary.push_str(&format!(" +{extra}"));
+    }
+    Some(summary)
+}
+
+/// Full `known_hosts` detail for the toolbar tooltip, one key per line.
+///
+/// Fingerprints are public information, so showing them cannot leak secrets.
+#[must_use]
+pub fn key_info_tooltip(keys: &[KnownHostKeyView]) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> =
+        keys.iter().map(|key| format!("{}  {}", key.algorithm, key.fingerprint)).collect();
+    Some(format!("Claves conocidas de este host:\n{}", lines.join("\n")))
+}
+
 /// Orders two grid corners so the first one is the top-left-most.
 #[must_use]
 fn ordered_corners(start: (u16, u16), end: (u16, u16)) -> ((u16, u16), (u16, u16)) {
@@ -895,6 +992,61 @@ fn ordered_corners(start: (u16, u16), end: (u16, u16)) -> ((u16, u16), (u16, u16
     } else {
         (end, start)
     }
+}
+
+/// Anchor of a new drag selection.
+///
+/// With shift the previous anchor is kept so the drag extends the existing
+/// selection; otherwise the drag starts under the pointer.
+#[must_use]
+fn drag_anchor(selection: Option<Selection>, cell: (u16, u16), shift: bool) -> (u16, u16) {
+    if shift {
+        selection.map_or(cell, |selection| selection.anchor)
+    } else {
+        cell
+    }
+}
+
+/// Whether the cell at `(row, col)` belongs to a "word".
+///
+/// A word is a run of non-whitespace characters; wide-continuation cells count
+/// as part of the glyph they follow. Empty cells, spaces and tabs are not word
+/// characters.
+fn is_word_cell(screen: &vt100::Screen, row: u16, col: u16) -> bool {
+    let Some(cell) = screen.cell(row, col) else {
+        return false;
+    };
+    if cell.is_wide_continuation() {
+        return true;
+    }
+    let contents = cell.contents();
+    !contents.is_empty() && !contents.chars().all(char::is_whitespace)
+}
+
+/// Inclusive grid range of the word under a cell, or `None` on whitespace.
+///
+/// The run stops at the row edges, so a word touching the margin is selected
+/// up to the last visible column.
+#[must_use]
+pub fn word_range(screen: &vt100::Screen, row: u16, col: u16) -> Option<((u16, u16), (u16, u16))> {
+    let (rows, cols) = screen.size();
+    if row >= rows.get() {
+        return None;
+    }
+    let last_col = cols.get().saturating_sub(1);
+    let col = col.min(last_col);
+    if !is_word_cell(screen, row, col) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && is_word_cell(screen, row, start - 1) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end < last_col && is_word_cell(screen, row, end + 1) {
+        end += 1;
+    }
+    Some(((row, start), (row, end)))
 }
 
 /// Maps a pointer position to a grid cell, clamped to the visible grid.
@@ -1415,5 +1567,59 @@ mod tests {
     fn cell_at_guards_against_zero_sized_metrics() {
         let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(80.0, 40.0));
         assert_eq!(cell_at(Pos2::new(5.0, 5.0), rect, 0.0, 0.0), (5, 5));
+    }
+
+    fn key(algorithm: &str, fingerprint: &str) -> KnownHostKeyView {
+        KnownHostKeyView { algorithm: algorithm.into(), fingerprint: fingerprint.into() }
+    }
+
+    #[test]
+    fn key_info_summary_is_none_without_keys() {
+        assert_eq!(key_info_summary(&[]), None);
+        assert_eq!(key_info_tooltip(&[]), None);
+    }
+
+    #[test]
+    fn key_info_summary_shows_algorithm_and_fingerprint() {
+        let keys = vec![key("ssh-ed25519", "SHA256:abc")];
+        assert_eq!(key_info_summary(&keys), Some("ssh-ed25519 SHA256:abc".to_owned()));
+    }
+
+    #[test]
+    fn key_info_summary_counts_the_extra_keys() {
+        let keys = vec![key("ssh-ed25519", "SHA256:abc"), key("rsa-sha2-512", "SHA256:def")];
+        assert_eq!(key_info_summary(&keys), Some("ssh-ed25519 SHA256:abc +1".to_owned()));
+    }
+
+    #[test]
+    fn key_info_tooltip_lists_every_fingerprint() {
+        let keys = vec![key("ssh-ed25519", "SHA256:abc"), key("rsa-sha2-512", "SHA256:def")];
+        let tooltip = key_info_tooltip(&keys).expect("hay claves que describir");
+        assert!(tooltip.contains("ssh-ed25519  SHA256:abc"), "tooltip inesperado: {tooltip}");
+        assert!(tooltip.contains("rsa-sha2-512  SHA256:def"), "tooltip inesperado: {tooltip}");
+    }
+
+    #[test]
+    fn word_range_selects_the_contiguous_run_under_the_cell() {
+        let parser = parser_with(b"git status --short\r\n", 2, 30);
+        assert_eq!(word_range(parser.screen(), 0, 0), Some(((0, 0), (0, 2))));
+        assert_eq!(word_range(parser.screen(), 0, 5), Some(((0, 4), (0, 9))));
+        assert_eq!(word_range(parser.screen(), 0, 12), Some(((0, 11), (0, 17))));
+    }
+
+    #[test]
+    fn word_range_returns_none_on_whitespace_and_out_of_bounds() {
+        let parser = parser_with(b"ab cd\r\n", 2, 10);
+        assert_eq!(word_range(parser.screen(), 0, 2), None);
+        assert_eq!(word_range(parser.screen(), 1, 0), None);
+        assert_eq!(word_range(parser.screen(), 9, 0), None);
+    }
+
+    #[test]
+    fn shift_extends_from_the_previous_anchor() {
+        let selection = Selection { anchor: (1, 2), end: (1, 5), selecting: false };
+        assert_eq!(drag_anchor(Some(selection), (0, 9), true), (1, 2));
+        assert_eq!(drag_anchor(Some(selection), (0, 9), false), (0, 9));
+        assert_eq!(drag_anchor(None, (0, 9), true), (0, 9));
     }
 }

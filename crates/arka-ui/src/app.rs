@@ -19,7 +19,9 @@ use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, V
 
 use crate::{
     forms::{AuthKind, HostDraft, ProfileDraft},
-    terminal::{format_latency, latency_color, SessionTab, TabStatus},
+    terminal::{
+        format_latency, key_info_summary, key_info_tooltip, latency_color, SessionTab, TabStatus,
+    },
     theme,
 };
 
@@ -294,7 +296,7 @@ impl ArkaApp {
         };
         match self.application.dispatch(ConnectHost { host_id, cols: 120, rows: 32 }) {
             Ok(opened) => {
-                let tab = SessionTab::new(
+                let mut tab = SessionTab::new(
                     opened.session_id,
                     Some(host_id),
                     host.name.clone(),
@@ -303,6 +305,13 @@ impl ArkaApp {
                     32,
                     120,
                 );
+                // Reading the local `known_hosts` is cheap and must never
+                // block or break the connection, so a failure only leaves the
+                // chip hidden.
+                if let Ok(keys) = self.application.query(GetKnownHostKeys { host_id }) {
+                    tab.key_info = key_info_summary(&keys);
+                    tab.key_details = key_info_tooltip(&keys);
+                }
                 self.tabs.push(tab);
                 self.active = Some(self.tabs.len() - 1);
             }
