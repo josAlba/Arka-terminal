@@ -10,14 +10,15 @@ use std::{
 
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
-    DeleteSnippet, Dependencies, DuplicateHost, ExportVault, GetHost, GetKnownHostKeys, GetProfile,
-    GetSession, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange,
-    GitOperations, GitOpsError, GitStage, GitStatus, GitUnstage, HostRepository, IdGenerator,
-    ImportReport, ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace,
-    KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe,
-    MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository, QuickConnect, RemoteAuth,
-    RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
-    SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError, SshConfigImporter,
+    DeleteSnippet, Dependencies, DuplicateHost, ExportVault, FileTransfer, FileTransferError,
+    GetHost, GetKnownHostKeys, GetProfile, GetSession, GitBranch, GitBranches, GitCheckout,
+    GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError, GitStage, GitStatus, GitUnstage,
+    HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault, ImportedHost,
+    InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
+    ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository,
+    QuickConnect, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile,
+    SecretError, SecretStore, SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir,
+    SftpRead, SftpRename, SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter,
     TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet,
     VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
     WorkspaceInspector,
@@ -433,6 +434,79 @@ impl GitOperations for FakeGitOps {
     }
 }
 
+/// In-memory SFTP adapter: records every call so the tests can assert the
+/// command layer forwards the host, path and payload unchanged.
+#[derive(Default)]
+struct FakeFileTransfer {
+    entries: Mutex<Vec<RemoteEntry>>,
+    reads: Mutex<Vec<(HostId, String, u64)>>,
+    writes: Mutex<Vec<(HostId, String, Vec<u8>)>>,
+    mkdirs: Mutex<Vec<(HostId, String)>>,
+    renames: Mutex<Vec<(HostId, String, String)>>,
+    deletes: Mutex<Vec<(HostId, String, bool)>>,
+    failure: Mutex<Option<FileTransferError>>,
+    content: Mutex<Vec<u8>>,
+}
+
+impl FakeFileTransfer {
+    fn set_entries(&self, entries: Vec<RemoteEntry>) {
+        *self.entries.lock().unwrap() = entries;
+    }
+
+    fn set_content(&self, content: &[u8]) {
+        *self.content.lock().unwrap() = content.to_vec();
+    }
+
+    fn fail_with(&self, error: FileTransferError) {
+        *self.failure.lock().unwrap() = Some(error);
+    }
+
+    fn fail_if_configured(&self) -> Result<(), FileTransferError> {
+        match self.failure.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl FileTransfer for FakeFileTransfer {
+    fn list(&self, _host: &Host, path: &str) -> Result<Vec<RemoteEntry>, FileTransferError> {
+        self.fail_if_configured()?;
+        assert!(!path.is_empty(), "el comando debe llevar la ruta remota");
+        Ok(self.entries.lock().unwrap().clone())
+    }
+
+    fn read(&self, host: &Host, path: &str, max_bytes: u64) -> Result<Vec<u8>, FileTransferError> {
+        self.fail_if_configured()?;
+        self.reads.lock().unwrap().push((host.id(), path.to_owned(), max_bytes));
+        Ok(self.content.lock().unwrap().clone())
+    }
+
+    fn write(&self, host: &Host, path: &str, data: &[u8]) -> Result<(), FileTransferError> {
+        self.fail_if_configured()?;
+        self.writes.lock().unwrap().push((host.id(), path.to_owned(), data.to_vec()));
+        Ok(())
+    }
+
+    fn mkdir(&self, host: &Host, path: &str) -> Result<(), FileTransferError> {
+        self.fail_if_configured()?;
+        self.mkdirs.lock().unwrap().push((host.id(), path.to_owned()));
+        Ok(())
+    }
+
+    fn rename(&self, host: &Host, from: &str, to: &str) -> Result<(), FileTransferError> {
+        self.fail_if_configured()?;
+        self.renames.lock().unwrap().push((host.id(), from.to_owned(), to.to_owned()));
+        Ok(())
+    }
+
+    fn delete(&self, host: &Host, path: &str, is_dir: bool) -> Result<(), FileTransferError> {
+        self.fail_if_configured()?;
+        self.deletes.lock().unwrap().push((host.id(), path.to_owned(), is_dir));
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -449,6 +523,7 @@ struct Fixture {
     known_hosts: Arc<FakeKnownHosts>,
     vault: Arc<MemoryVault>,
     git_ops: Arc<FakeGitOps>,
+    file_transfer: Arc<FakeFileTransfer>,
 }
 
 fn fixture() -> Fixture {
@@ -466,6 +541,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
     let ssh_config = Arc::new(FakeSshConfig::default());
     let known_hosts = Arc::new(FakeKnownHosts::default());
     let git_ops = Arc::new(FakeGitOps::default());
+    let file_transfer = Arc::new(FakeFileTransfer::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -485,6 +561,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         known_hosts: known_hosts.clone(),
         vault: vault.clone(),
         git_ops: git_ops.clone(),
+        file_transfer: file_transfer.clone(),
     });
 
     Fixture {
@@ -499,6 +576,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         known_hosts,
         vault,
         git_ops,
+        file_transfer,
     }
 }
 
@@ -1607,6 +1685,147 @@ fn git_errors_are_surfaced_as_spanish_application_errors() {
     match error {
         arka_application::ApplicationError::InvalidInput(message) => {
             assert!(message.contains("no es un repositorio"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SFTP file transfer (ARK-111)
+// ---------------------------------------------------------------------------
+
+fn remote_entry(name: &str, is_dir: bool) -> RemoteEntry {
+    RemoteEntry {
+        name: name.into(),
+        path: format!("/srv/{name}"),
+        is_dir,
+        size: if is_dir { 0 } else { 1_024 },
+        modified: Some(1_700_000_000),
+    }
+}
+
+#[test]
+fn sftp_list_loads_the_host_and_returns_entries() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    let entries = vec![remote_entry("app", true), remote_entry("notas.txt", false)];
+    fixture.file_transfer.set_entries(entries.clone());
+
+    let listed = fixture.app.dispatch(SftpList { host_id: id, path: "/srv".into() }).unwrap();
+
+    assert_eq!(listed, entries);
+}
+
+#[test]
+fn sftp_read_uses_the_default_limit_and_caps_large_requests() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    fixture.file_transfer.set_content(b"hola");
+
+    let data = fixture
+        .app
+        .dispatch(SftpRead { host_id: id, path: "/srv/notas.txt".into(), max_bytes: None })
+        .unwrap();
+    assert_eq!(data, b"hola");
+
+    fixture
+        .app
+        .dispatch(SftpRead {
+            host_id: id,
+            path: "/srv/notas.txt".into(),
+            max_bytes: Some(u64::MAX),
+        })
+        .unwrap();
+
+    let reads = fixture.file_transfer.reads.lock().unwrap();
+    assert_eq!(reads[0].2, arka_application::DEFAULT_FILE_READ_LIMIT);
+    assert_eq!(reads[1].2, arka_application::MAX_FILE_READ_LIMIT);
+}
+
+#[test]
+fn sftp_write_mkdir_rename_and_delete_are_forwarded() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    fixture
+        .app
+        .dispatch(SftpWrite {
+            host_id: id,
+            path: "/srv/notas.txt".into(),
+            data: b"contenido".to_vec(),
+        })
+        .unwrap();
+    fixture.app.dispatch(SftpMkdir { host_id: id, path: "/srv/nuevo".into() }).unwrap();
+    fixture
+        .app
+        .dispatch(SftpRename {
+            host_id: id,
+            from: "/srv/notas.txt".into(),
+            to: "/srv/notas.bak".into(),
+        })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(SftpDelete { host_id: id, path: "/srv/nuevo".into(), is_dir: true })
+        .unwrap();
+
+    assert_eq!(
+        fixture.file_transfer.writes.lock().unwrap().as_slice(),
+        &[(id, "/srv/notas.txt".to_owned(), b"contenido".to_vec())]
+    );
+    assert_eq!(
+        fixture.file_transfer.mkdirs.lock().unwrap().as_slice(),
+        &[(id, "/srv/nuevo".to_owned())]
+    );
+    assert_eq!(
+        fixture.file_transfer.renames.lock().unwrap().as_slice(),
+        &[(id, "/srv/notas.txt".to_owned(), "/srv/notas.bak".to_owned())]
+    );
+    assert_eq!(
+        fixture.file_transfer.deletes.lock().unwrap().as_slice(),
+        &[(id, "/srv/nuevo".to_owned(), true)]
+    );
+}
+
+#[test]
+fn sftp_rejects_an_empty_path_without_calling_the_adapter() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+
+    let error = fixture.app.dispatch(SftpList { host_id: id, path: String::new() }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("vacía"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(fixture.file_transfer.reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sftp_on_unknown_host_returns_not_found() {
+    let fixture = fixture();
+    let unknown = HostId::new();
+
+    let error =
+        fixture.app.dispatch(SftpList { host_id: unknown, path: "/srv".into() }).unwrap_err();
+
+    assert!(matches!(error, arka_application::ApplicationError::HostNotFound(id) if id == unknown));
+}
+
+#[test]
+fn sftp_errors_are_surfaced_as_spanish_application_errors() {
+    let fixture = fixture();
+    let id = fixture.app.dispatch(create_host_command("prod.example.com")).unwrap();
+    fixture.file_transfer.fail_with(FileTransferError::new("el servidor rechazó la ruta"));
+
+    let error =
+        fixture.app.dispatch(SftpMkdir { host_id: id, path: "/srv/nuevo".into() }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("rechazó la ruta"), "mensaje inesperado: {message}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }

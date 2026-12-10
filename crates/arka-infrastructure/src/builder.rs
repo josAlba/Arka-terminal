@@ -5,8 +5,8 @@ use std::{
 };
 
 use arka_application::{
-    Application, Dependencies, GitOperations, KnownHostsInspector, MetricsProbe, ProbeError,
-    RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
+    Application, Dependencies, FileTransfer, GitOperations, KnownHostsInspector, MetricsProbe,
+    ProbeError, RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
     SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, VaultStore,
     WorkspaceInspector,
 };
@@ -25,6 +25,7 @@ use crate::{
     paths::ensure_data_dir_at,
     remote_git::SshRemoteGitInspector,
     secrets::fallback_store,
+    sftp::RusshSftpTransfer,
     sqlite::SqliteStore,
     ssh_config::FileSshConfigImporter,
     ssh_manager::{RepositoryAuthResolver, RusshConnectionManager},
@@ -221,8 +222,12 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // With no UI (tests, headless), dropping the receiver makes TOFU auto-learn
     // because those transports are built without a prompter.
     let (prompter, host_key_prompts) = prompt_channel();
-    let ssh_manager: Arc<dyn SshConnectionManager> =
+    // Keep the concrete manager so the SFTP adapter can borrow the same
+    // transport; the trait object below is for terminal/metrics/git.
+    let russh_manager =
         Arc::new(RusshConnectionManager::with_prompter(auth_resolver, Arc::clone(&prompter))?);
+    let concrete_manager = Arc::clone(&russh_manager);
+    let ssh_manager: Arc<dyn SshConnectionManager> = concrete_manager;
 
     let terminal: Arc<dyn TerminalBackend> = Arc::new(TerminalRouter::new(
         Arc::new(LocalPtyBackend::new()),
@@ -237,6 +242,9 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // inspection (ARK-601).
     let remote_inspector: Arc<dyn RemoteWorkspaceInspector> =
         Arc::new(SshRemoteGitInspector::new(Arc::clone(&ssh_manager)));
+    // SFTP reuses the same transport as the terminal and metrics (ARK-111).
+    let file_transfer: Arc<dyn FileTransfer> =
+        Arc::new(RusshSftpTransfer::new(Arc::clone(&russh_manager)));
     // Reads only host/port/user/key-path from `~/.ssh/config`; no secrets.
     let ssh_config: Arc<dyn SshConfigImporter> = Arc::new(FileSshConfigImporter::new());
     // Read-only look at `~/.ssh/known_hosts`: public fingerprints for the editor.
@@ -263,6 +271,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         known_hosts,
         vault,
         git_ops,
+        file_transfer,
     });
 
     Ok(ArkaRuntime {

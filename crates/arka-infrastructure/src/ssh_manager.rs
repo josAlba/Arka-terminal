@@ -29,8 +29,10 @@
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     fmt,
+    future::Future,
     hash::{Hash, Hasher},
     path::PathBuf,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
@@ -804,6 +806,59 @@ impl RusshConnectionManager {
 
         Ok((id, events_rx))
     }
+
+    /// Runs `operation` against the shared, authenticated session for `key`.
+    ///
+    /// This keeps `russh` out of the application: the SFTP adapter hands the
+    /// manager an opaque async block, which runs on the same runtime and reuses
+    /// the transport already opened for the terminal and metrics (ADR 0007).
+    /// The call blocks the caller until the operation finishes, exactly like the
+    /// synchronous port it implements.
+    pub(crate) fn with_session<T, F>(
+        &self,
+        key: &SshConnectionKey,
+        operation: F,
+    ) -> Result<T, SshManagerError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                Arc<ClientSession>,
+            ) -> Pin<Box<dyn Future<Output = Result<T, SshManagerError>> + Send>>
+            + Send
+            + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let inner = Arc::clone(&self.inner);
+        let key = key.clone();
+        self.runtime.spawn(async move {
+            let result = run_session_operation(inner, key, operation).await;
+            let _ = sender.send(result);
+        });
+        match receiver.recv() {
+            Ok(result) => result,
+            Err(_) => Err(SshManagerError::TransportLost(
+                "el gestor SSH terminó antes de completar la operación".to_string(),
+            )),
+        }
+    }
+}
+
+/// Ensures a live session for `key`, claims the keepalive owner and runs the
+/// opaque operation over it.
+async fn run_session_operation<T, F>(
+    inner: Arc<ManagerInner>,
+    key: SshConnectionKey,
+    operation: F,
+) -> Result<T, SshManagerError>
+where
+    F: FnOnce(
+        Arc<ClientSession>,
+    ) -> Pin<Box<dyn Future<Output = Result<T, SshManagerError>> + Send>>,
+{
+    let transport = inner.transport_entry(&key);
+    let (session, epoch) = inner.ensure_session(&transport).await?;
+    spawn_keepalive(&inner, &transport, Arc::clone(&session), epoch);
+    operation(session).await
 }
 
 impl SshConnectionManager for RusshConnectionManager {

@@ -12,11 +12,11 @@ use std::{
 };
 
 use arka_application::{
-    HostRepository, RepositoryError, SecretError, SecretStore, SshChannelEvent, SshChannelRequest,
-    SshConnectionKey, SshConnectionManager,
+    FileTransfer, HostRepository, RepositoryError, SecretError, SecretStore, SshChannelEvent,
+    SshChannelRequest, SshConnectionKey, SshConnectionManager,
 };
 use arka_domain::{AuthMethod, Host, HostId, NewHost};
-use arka_infrastructure::{RepositoryAuthResolver, RusshConnectionManager};
+use arka_infrastructure::{RepositoryAuthResolver, RusshConnectionManager, RusshSftpTransfer};
 use chrono::Utc;
 use russh::{
     keys::PrivateKey,
@@ -117,6 +117,18 @@ impl russh::server::Handler for TestHandler {
         Ok(())
     }
 
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // The embedded server intentionally refuses every subsystem, so the
+        // SFTP adapter must surface a clear error instead of hanging.
+        session.channel_failure(channel)?;
+        Ok(())
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
@@ -211,6 +223,7 @@ fn start_server() -> ServerGuard {
 struct Fixture {
     manager: Arc<RusshConnectionManager>,
     key: SshConnectionKey,
+    host: Host,
 }
 
 fn fixture(addr: SocketAddr) -> Fixture {
@@ -235,7 +248,7 @@ fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
     )
     .expect("test host");
 
-    let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::from([(host_id, host)]))));
+    let hosts = Arc::new(MemoryHosts(Mutex::new(HashMap::from([(host_id, host.clone())]))));
     let secrets =
         Arc::new(MemorySecrets(Mutex::new(HashMap::from([(host_id, password.to_owned())]))));
     let resolver = Arc::new(RepositoryAuthResolver::new(hosts, secrets));
@@ -250,6 +263,7 @@ fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
             username: USER.into(),
             auth_kind: arka_application::SshAuthKind::Password,
         },
+        host,
     }
 }
 
@@ -352,4 +366,16 @@ fn wrong_password_is_rejected() {
         }
     }
     assert!(rejected, "el servidor debía rechazar la contraseña");
+}
+
+#[test]
+fn sftp_subsystem_rejection_is_reported() {
+    let server = start_server();
+    let fixture = fixture(server.addr);
+    let transfer = RusshSftpTransfer::new(Arc::clone(&fixture.manager));
+
+    let error =
+        transfer.list(&fixture.host, "/").expect_err("el servidor rechaza el subsistema SFTP");
+
+    assert!(error.to_string().contains("SFTP"), "el error debe nombrar el subsistema: {error}");
 }

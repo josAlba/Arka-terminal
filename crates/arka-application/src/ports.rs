@@ -424,6 +424,89 @@ pub trait KnownHostsInspector: Send + Sync {
     fn inspect(&self, host: &Host) -> Result<Vec<KnownHostKeyView>, KnownHostsError>;
 }
 
+/// One remote entry returned by an SFTP directory listing.
+///
+/// `modified` is Unix time in seconds (SFTP reports seconds since the epoch), so
+/// the port stays free of `chrono` and the UI converts it to local time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<i64>,
+}
+
+/// Failure while transferring a file over SFTP.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error de transferencia de archivos: {0}")]
+pub struct FileTransferError(pub String);
+
+impl FileTransferError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Default number of bytes a single SFTP read returns (4 MiB).
+pub const DEFAULT_FILE_READ_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Hard ceiling for a single SFTP read (16 MiB).
+///
+/// Prevents an accidental "read this huge file" from allocating unbounded memory
+/// on the UI thread.
+pub const MAX_FILE_READ_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Clamps a requested read limit to [`MAX_FILE_READ_LIMIT`].
+#[must_use]
+pub fn clamp_read_limit(requested: u64) -> u64 {
+    requested.min(MAX_FILE_READ_LIMIT)
+}
+
+/// Validates a remote path before it reaches the SFTP adapter.
+///
+/// Empty paths and embedded NUL bytes are rejected. Path traversal (`..`) is
+/// left to the server: the client never normalizes or concatenates untrusted
+/// names, so it cannot silently escape the directory the user asked for.
+///
+/// # Errors
+///
+/// Returns a Spanish [`FileTransferError`] for an empty path or a NUL byte.
+pub fn validate_remote_path(path: &str) -> Result<(), FileTransferError> {
+    if path.is_empty() {
+        return Err(FileTransferError::new("la ruta remota no puede estar vacía"));
+    }
+    if path.contains('\0') {
+        return Err(FileTransferError::new("la ruta remota no puede contener bytes nulos"));
+    }
+    Ok(())
+}
+
+/// Remote file operations over a host's shared SSH transport (ARK-111).
+///
+/// The adapter resolves auth through the same connection manager as the
+/// terminal and metrics, so listing a directory never opens a second handshake.
+/// Implementations must validate paths with [`validate_remote_path`] and never
+/// read more than the requested `max_bytes`.
+pub trait FileTransfer: Send + Sync {
+    fn list(&self, host: &Host, path: &str) -> Result<Vec<RemoteEntry>, FileTransferError>;
+
+    /// Reads at most `max_bytes` from `path`.
+    ///
+    /// Implementations clamp the value with [`clamp_read_limit`] and fail
+    /// instead of returning a truncated file.
+    fn read(&self, host: &Host, path: &str, max_bytes: u64) -> Result<Vec<u8>, FileTransferError>;
+
+    fn write(&self, host: &Host, path: &str, data: &[u8]) -> Result<(), FileTransferError>;
+
+    fn mkdir(&self, host: &Host, path: &str) -> Result<(), FileTransferError>;
+
+    fn rename(&self, host: &Host, from: &str, to: &str) -> Result<(), FileTransferError>;
+
+    fn delete(&self, host: &Host, path: &str, is_dir: bool) -> Result<(), FileTransferError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +613,41 @@ mod tests {
         assert!(!debug.contains("secret"), "la clave no debe llevar secretos: {debug}");
         assert!(!debug.contains("path"), "la clave no debe llevar rutas de clave: {debug}");
         assert!(!debug.contains("PrivateKey"), "la clave solo guarda el tipo de auth: {debug}");
+    }
+
+    #[test]
+    fn rejects_empty_remote_paths() {
+        let error = validate_remote_path("").expect_err("una ruta vacía no es válida");
+        assert!(error.0.contains("vacía"), "mensaje inesperado: {}", error.0);
+    }
+
+    #[test]
+    fn rejects_remote_paths_with_nul_bytes() {
+        let error = validate_remote_path("/srv/a\0b").expect_err("NUL no es válido");
+        assert!(error.0.contains("nulos"), "mensaje inesperado: {}", error.0);
+    }
+
+    #[test]
+    fn accepts_absolute_relative_and_traversal_paths() {
+        assert!(validate_remote_path("/srv/app").is_ok());
+        assert!(validate_remote_path("relative/dir").is_ok());
+        // The server decides what `..` means; the client only rejects NUL/empty.
+        assert!(validate_remote_path("../up").is_ok());
+    }
+
+    #[test]
+    fn clamps_read_limits_to_the_hard_ceiling() {
+        assert_eq!(clamp_read_limit(0), 0);
+        assert_eq!(clamp_read_limit(1_024), 1_024);
+        assert_eq!(clamp_read_limit(MAX_FILE_READ_LIMIT), MAX_FILE_READ_LIMIT);
+        assert_eq!(clamp_read_limit(MAX_FILE_READ_LIMIT + 1), MAX_FILE_READ_LIMIT);
+        assert_eq!(clamp_read_limit(u64::MAX), MAX_FILE_READ_LIMIT);
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn default_limit_is_four_mebibytes() {
+        assert_eq!(DEFAULT_FILE_READ_LIMIT, 4 * 1024 * 1024);
+        assert_eq!(MAX_FILE_READ_LIMIT, 16 * 1024 * 1024);
     }
 }

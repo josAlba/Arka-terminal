@@ -12,14 +12,16 @@ use crate::{
         InspectRemoteWorkspace, InspectRemoteWorkspaceHandler, InspectWorkspace,
         InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect,
         QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler,
-        SetFavoriteHost, SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, UpdateSnippet,
-        UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
+        SetFavoriteHost, SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler, SftpList,
+        SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler, SftpRename,
+        SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler,
+        UpdateSnippet, UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
-        Clock, GitOperations, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe,
-        ProfileRepository, RemoteWorkspaceInspector, SecretStore, SessionRepository,
+        Clock, FileTransfer, GitOperations, HostRepository, IdGenerator, KnownHostsInspector,
+        MetricsProbe, ProfileRepository, RemoteWorkspaceInspector, SecretStore, SessionRepository,
         SnippetRepository, SshConfigImporter, TerminalBackend, VaultStore, WorkspaceInspector,
     },
     queries::{
@@ -46,6 +48,7 @@ pub struct Dependencies {
     pub known_hosts: Arc<dyn KnownHostsInspector>,
     pub vault: Arc<dyn VaultStore>,
     pub git_ops: Arc<dyn GitOperations>,
+    pub file_transfer: Arc<dyn FileTransfer>,
 }
 
 /// Composition root for the CQRS buses.
@@ -55,6 +58,7 @@ pub struct Application {
     terminal: Arc<dyn TerminalBackend>,
     metrics: Arc<dyn MetricsProbe>,
     inspector: Arc<dyn WorkspaceInspector>,
+    file_transfer: Arc<dyn FileTransfer>,
 }
 
 impl Application {
@@ -145,6 +149,30 @@ impl Application {
         commands.register::<GitCommit, _>(GitCommitHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitBranches, _>(GitBranchesHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitCheckout, _>(GitCheckoutHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<SftpList, _>(SftpListHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
+        commands.register::<SftpRead, _>(SftpReadHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
+        commands.register::<SftpWrite, _>(SftpWriteHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
+        commands.register::<SftpMkdir, _>(SftpMkdirHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
+        commands.register::<SftpRename, _>(SftpRenameHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
+        commands.register::<SftpDelete, _>(SftpDeleteHandler::new(
+            Arc::clone(&deps.hosts),
+            Arc::clone(&deps.file_transfer),
+        ));
         commands.register::<CreateSnippet, _>(CreateSnippetHandler::new(
             Arc::clone(&deps.snippets),
             Arc::clone(&deps.clock),
@@ -197,6 +225,7 @@ impl Application {
             terminal: deps.terminal,
             metrics: deps.metrics,
             inspector: deps.inspector,
+            file_transfer: deps.file_transfer,
         }
     }
 
@@ -221,6 +250,11 @@ impl Application {
     #[must_use]
     pub fn inspector(&self) -> &Arc<dyn WorkspaceInspector> {
         &self.inspector
+    }
+
+    #[must_use]
+    pub fn file_transfer(&self) -> &Arc<dyn FileTransfer> {
+        &self.file_transfer
     }
 
     #[must_use]

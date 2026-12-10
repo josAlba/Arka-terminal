@@ -11,11 +11,12 @@ use arka_domain::{
 use crate::{
     error::ApplicationError,
     ports::{
-        Clock, GitBranch, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
-        MetricsProbe, MetricsTarget, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
+        clamp_read_limit, validate_remote_path, Clock, FileTransfer, FileTransferError, GitBranch,
+        GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, MetricsProbe,
+        MetricsTarget, ProfileRepository, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector,
         SecretStore, SessionRepository, SnippetRepository, SshConfigImporter, TerminalBackend,
         TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile,
-        VaultSnippet, VaultStore, WorkspaceInspector, VAULT_VERSION,
+        VaultSnippet, VaultStore, WorkspaceInspector, DEFAULT_FILE_READ_LIMIT, VAULT_VERSION,
     },
     views::HostView,
 };
@@ -1487,6 +1488,206 @@ fn vault_profile_from(profile: &arka_domain::Profile) -> VaultProfile {
 
 fn vault_error(error: VaultError) -> ApplicationError {
     ApplicationError::InvalidInput(error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// SFTP file transfer (ARK-111)
+// ---------------------------------------------------------------------------
+
+/// Loads a saved host or returns a Spanish not-found error.
+fn load_host(hosts: &dyn HostRepository, id: HostId) -> Result<Host, ApplicationError> {
+    hosts.find_by_id(id)?.ok_or(ApplicationError::HostNotFound(id))
+}
+
+/// Maps an SFTP failure into the command error surface.
+fn transfer_error(error: FileTransferError) -> ApplicationError {
+    ApplicationError::InvalidInput(error.to_string())
+}
+
+/// Lists one remote directory.
+#[derive(Debug, Clone)]
+pub struct SftpList {
+    pub host_id: HostId,
+    pub path: String,
+}
+
+impl Command for SftpList {
+    type Output = Vec<RemoteEntry>;
+}
+
+pub struct SftpListHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpListHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpList> for SftpListHandler {
+    fn handle(&self, command: SftpList) -> Result<Vec<RemoteEntry>, ApplicationError> {
+        validate_remote_path(&command.path).map_err(transfer_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.list(&host, &command.path).map_err(transfer_error)
+    }
+}
+
+/// Reads a remote file, at most `max_bytes` (default 4 MiB, hard cap 16 MiB).
+#[derive(Debug, Clone)]
+pub struct SftpRead {
+    pub host_id: HostId,
+    pub path: String,
+    pub max_bytes: Option<u64>,
+}
+
+impl Command for SftpRead {
+    type Output = Vec<u8>;
+}
+
+pub struct SftpReadHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpReadHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpRead> for SftpReadHandler {
+    fn handle(&self, command: SftpRead) -> Result<Vec<u8>, ApplicationError> {
+        validate_remote_path(&command.path).map_err(transfer_error)?;
+        let limit = clamp_read_limit(command.max_bytes.unwrap_or(DEFAULT_FILE_READ_LIMIT));
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.read(&host, &command.path, limit).map_err(transfer_error)
+    }
+}
+
+/// Writes or truncates a remote file.
+#[derive(Debug, Clone)]
+pub struct SftpWrite {
+    pub host_id: HostId,
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
+impl Command for SftpWrite {
+    type Output = ();
+}
+
+pub struct SftpWriteHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpWriteHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpWrite> for SftpWriteHandler {
+    fn handle(&self, command: SftpWrite) -> Result<(), ApplicationError> {
+        validate_remote_path(&command.path).map_err(transfer_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.write(&host, &command.path, &command.data).map_err(transfer_error)
+    }
+}
+
+/// Creates a remote directory.
+#[derive(Debug, Clone)]
+pub struct SftpMkdir {
+    pub host_id: HostId,
+    pub path: String,
+}
+
+impl Command for SftpMkdir {
+    type Output = ();
+}
+
+pub struct SftpMkdirHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpMkdirHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpMkdir> for SftpMkdirHandler {
+    fn handle(&self, command: SftpMkdir) -> Result<(), ApplicationError> {
+        validate_remote_path(&command.path).map_err(transfer_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.mkdir(&host, &command.path).map_err(transfer_error)
+    }
+}
+
+/// Renames or moves a remote file or directory.
+#[derive(Debug, Clone)]
+pub struct SftpRename {
+    pub host_id: HostId,
+    pub from: String,
+    pub to: String,
+}
+
+impl Command for SftpRename {
+    type Output = ();
+}
+
+pub struct SftpRenameHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpRenameHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpRename> for SftpRenameHandler {
+    fn handle(&self, command: SftpRename) -> Result<(), ApplicationError> {
+        validate_remote_path(&command.from).map_err(transfer_error)?;
+        validate_remote_path(&command.to).map_err(transfer_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.rename(&host, &command.from, &command.to).map_err(transfer_error)
+    }
+}
+
+/// Deletes a remote file or, when `is_dir` is set, a directory.
+#[derive(Debug, Clone)]
+pub struct SftpDelete {
+    pub host_id: HostId,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+impl Command for SftpDelete {
+    type Output = ();
+}
+
+pub struct SftpDeleteHandler {
+    hosts: Arc<dyn HostRepository>,
+    transfer: Arc<dyn FileTransfer>,
+}
+
+impl SftpDeleteHandler {
+    pub fn new(hosts: Arc<dyn HostRepository>, transfer: Arc<dyn FileTransfer>) -> Self {
+        Self { hosts, transfer }
+    }
+}
+
+impl CommandHandler<SftpDelete> for SftpDeleteHandler {
+    fn handle(&self, command: SftpDelete) -> Result<(), ApplicationError> {
+        validate_remote_path(&command.path).map_err(transfer_error)?;
+        let host = load_host(self.hosts.as_ref(), command.host_id)?;
+        self.transfer.delete(&host, &command.path, command.is_dir).map_err(transfer_error)
+    }
 }
 
 // ---------------------------------------------------------------------------

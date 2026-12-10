@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod paths;
 pub mod remote_git;
 pub mod secrets;
+pub mod sftp;
 pub mod sqlite;
 pub mod ssh;
 pub mod ssh_config;
@@ -54,6 +55,7 @@ pub use paths::{
 };
 pub use remote_git::SshRemoteGitInspector;
 pub use secrets::{FallbackSecretStore, FileSecretStore};
+pub use sftp::RusshSftpTransfer;
 pub use sqlite::SqliteStore;
 pub use ssh_config::FileSshConfigImporter;
 pub use ssh_manager::{RepositoryAuthResolver, RusshConnectionManager};

@@ -39,7 +39,13 @@ const CHAT_MAX_CHARS: usize = 120_000;
 /// avoids constructing a full session (PTY channel, metrics, egui state) for a
 /// data-structure benchmark.
 fn append_and_trim(chat: &mut Vec<ChatMessage>, text: String) {
-    chat.push(ChatMessage { role: ChatRole::Terminal, text, command: None, collapsed: false });
+    chat.push(ChatMessage {
+        role: ChatRole::Terminal,
+        text,
+        command: None,
+        collapsed: false,
+        exit_code: None,
+    });
     // The production method recomputes the total on every append; mirroring
     // that is the point of the load case.
     let mut total: usize = chat.iter().map(|message| message.text.len()).sum();
