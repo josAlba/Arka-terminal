@@ -370,6 +370,43 @@ pub fn accent_from_hex(hex: &str) -> Color32 {
     }
 }
 
+/// Colours offered to tags. Every entry keeps WCAG AA on the dark surfaces
+/// (`DARK.bg` and `DARK.card`); groups keep the accent colour instead.
+const TAG_COLORS: [Color32; 10] = [
+    Color32::from_rgb(125, 211, 252),
+    Color32::from_rgb(134, 239, 172),
+    Color32::from_rgb(253, 230, 138),
+    Color32::from_rgb(252, 165, 165),
+    Color32::from_rgb(196, 181, 253),
+    Color32::from_rgb(249, 168, 212),
+    Color32::from_rgb(165, 243, 252),
+    Color32::from_rgb(252, 211, 77),
+    Color32::from_rgb(147, 197, 253),
+    Color32::from_rgb(217, 249, 157),
+];
+
+/// Deterministic colour for `tag`, stable across runs and platforms.
+///
+/// The tag bytes are hashed with FNV-1a (no `RandomState`, so the result never
+/// changes between processes) and the hash picks an entry from [`TAG_COLORS`].
+/// Group names deliberately do not use this: they keep the profile accent.
+#[must_use]
+pub fn tag_color(tag: &str) -> Color32 {
+    let hash = fnv1a(tag.as_bytes());
+    let index = (hash % TAG_COLORS.len() as u64) as usize;
+    TAG_COLORS[index]
+}
+
+/// 64-bit FNV-1a hash: tiny, dependency-free and stable by definition.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
     Frame::new()
         .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38))
@@ -534,6 +571,27 @@ mod tests {
         assert_eq!(accent_from_hex("#12345"), DEFAULT_ACCENT);
         assert_eq!(accent_from_hex("#1234567"), DEFAULT_ACCENT);
         assert_eq!(accent_from_hex("#GGGGGG"), DEFAULT_ACCENT);
+    }
+
+    #[test]
+    fn tag_colors_are_deterministic_and_depend_on_the_tag() {
+        assert_eq!(tag_color("prod"), tag_color("prod"), "el mismo tag siempre usa el mismo color");
+        assert_eq!(tag_color(""), tag_color(""));
+
+        let distinct: std::collections::BTreeSet<[u8; 4]> =
+            (0..40).map(|index| tag_color(&format!("tag-{index}")).to_array()).collect();
+        assert!(distinct.len() > 1, "tags distintos deben repartirse por la paleta");
+    }
+
+    #[test]
+    fn tag_colors_are_readable_on_the_dark_palette() {
+        for tag in ["prod", "web", "db", "aws", "oficina", "k8s", "staging", "crítico"] {
+            let color = tag_color(tag);
+            for surface in [DARK.bg, DARK.card] {
+                let ratio = contrast_ratio(color, surface);
+                assert!(ratio >= 4.5, "tag «{tag}»: {color:?} sobre {surface:?} = {ratio:.2}");
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -13,9 +14,9 @@ use arka_application::{
     GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
     GitFileChange, GitStage, GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault,
     InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
-    ProfileView, SetFavoriteHost, SnippetView,
+    ProfileView, SetFavoriteHost, SnippetView, UpdateHost,
 };
-use arka_domain::{HostId, SnippetId, WorkspaceContext};
+use arka_domain::{AuthMethod, HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
 use eframe::CreationContext;
 use egui::{
@@ -45,6 +46,14 @@ pub struct ArkaApp {
     profile_editor: Option<ProfileDraft>,
     hosts: Vec<HostView>,
     host_search: String,
+    /// Sidebar group branch filter (ARK-103).
+    host_group_filter: GroupFilter,
+    /// Bulk selection mode and the ids marked in it (ARK-107).
+    selecting: bool,
+    selected_hosts: BTreeSet<String>,
+    pending_bulk_delete: bool,
+    bulk_move_open: bool,
+    bulk_group: String,
     draft: Option<HostDraft>,
     pending_delete: Option<HostView>,
     quick: Option<QuickConnectDraft>,
@@ -529,6 +538,344 @@ fn plan_restore(
     (targets, warnings)
 }
 
+// ---------------------------------------------------------------------------
+// Sidebar groups (ARK-103)
+// ---------------------------------------------------------------------------
+
+/// Deepest group level rendered in the sidebar. A stored `A/B/C/D` keeps its
+/// original string; only the first three segments are read as a hierarchy.
+const MAX_GROUP_DEPTH: usize = 3;
+
+/// One node of the collapsible sidebar tree.
+///
+/// `path` holds the split segments of the stored group string (see
+/// [`group_segments`]); the empty path is the «Sin grupo» bucket. Hosts keep
+/// the order they were received in, so the caller decides whether that is
+/// favorites-first or relevance order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupNode {
+    path: Vec<String>,
+    depth: usize,
+    /// Hosts in this subtree: own hosts plus every descendant.
+    count: usize,
+    hosts: Vec<HostView>,
+    children: Vec<GroupNode>,
+}
+
+impl GroupNode {
+    /// Last path segment, or «Sin grupo» for the ungrouped bucket.
+    fn label(&self) -> &str {
+        self.path.last().map_or("Sin grupo", String::as_str)
+    }
+
+    /// Stable key for the collapsing state and the filter selection.
+    fn key(&self) -> String {
+        self.path.join("/")
+    }
+}
+
+/// Splits a stored group into at most [`MAX_GROUP_DEPTH`] trimmed segments.
+///
+/// `None`, blank names and stray slashes (`A//B/`) collapse to the ungrouped
+/// bucket, and the stored string is never rewritten.
+fn group_segments(group: Option<&str>) -> Vec<String> {
+    group
+        .unwrap_or_default()
+        .split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .take(MAX_GROUP_DEPTH)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Sidebar branch filter.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum GroupFilter {
+    /// Every host, grouped or not.
+    #[default]
+    All,
+    /// Only hosts without a group.
+    Ungrouped,
+    /// A branch: its hosts and every descendant.
+    Path(String),
+}
+
+impl GroupFilter {
+    /// Whether a host whose stored group is `group` belongs to the filter.
+    fn matches(&self, group: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ungrouped => group_segments(group).is_empty(),
+            Self::Path(path) => {
+                let branch = group_segments(Some(path));
+                let host = group_segments(group);
+                !branch.is_empty()
+                    && host.len() >= branch.len()
+                    && host[..branch.len()] == branch[..]
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::All => "Todos los grupos".to_owned(),
+            Self::Ungrouped => "Sin grupo".to_owned(),
+            Self::Path(path) => path.clone(),
+        }
+    }
+}
+
+/// Builds the group tree, preserving the order of `hosts` inside each node.
+///
+/// Named groups are ordered alphabetically (case-insensitive) and «Sin grupo»
+/// always comes last.
+fn group_tree(hosts: &[HostView]) -> Vec<GroupNode> {
+    let mut buckets: Vec<(Vec<String>, Vec<HostView>)> = Vec::new();
+    for host in hosts {
+        let segments = group_segments(host.group.as_deref());
+        match buckets.iter_mut().find(|(path, _)| *path == segments) {
+            Some((_, bucket)) => bucket.push(host.clone()),
+            None => buckets.push((segments, vec![host.clone()])),
+        }
+    }
+
+    let mut roots = build_group_level(&buckets, 0, &[]);
+    if let Some((_, ungrouped)) = buckets.iter().find(|(path, _)| path.is_empty()) {
+        roots.push(GroupNode {
+            path: Vec::new(),
+            depth: 0,
+            count: ungrouped.len(),
+            hosts: ungrouped.clone(),
+            children: Vec::new(),
+        });
+    }
+    roots
+}
+
+/// Materialises one tree level from the flat `buckets` list.
+fn build_group_level(
+    buckets: &[(Vec<String>, Vec<HostView>)],
+    depth: usize,
+    prefix: &[String],
+) -> Vec<GroupNode> {
+    let mut labels: Vec<String> = buckets
+        .iter()
+        .filter(|(path, _)| path.len() > depth && path[..depth] == prefix[..])
+        .map(|(path, _)| path[depth].clone())
+        .collect();
+    labels.sort_by_key(|label| label.to_lowercase());
+    labels.dedup();
+
+    labels
+        .into_iter()
+        .map(|label| {
+            let mut path = prefix.to_vec();
+            path.push(label);
+            let hosts = buckets
+                .iter()
+                .find(|(bucket, _)| *bucket == path)
+                .map(|(_, hosts)| hosts.clone())
+                .unwrap_or_default();
+            let children = build_group_level(buckets, depth + 1, &path);
+            let count = hosts.len() + children.iter().map(|child| child.count).sum::<usize>();
+            GroupNode { path, depth, count, hosts, children }
+        })
+        .collect()
+}
+
+/// Every group branch offered by the sidebar combo: all, each path, «Sin grupo».
+fn group_filter_choices(hosts: &[HostView]) -> Vec<GroupFilter> {
+    let mut choices = vec![GroupFilter::All];
+    let mut paths = Vec::new();
+    collect_group_paths(&group_tree(hosts), &mut paths);
+    choices.extend(paths.into_iter().map(|path| GroupFilter::Path(path.join("/"))));
+    if hosts.iter().any(|host| group_segments(host.group.as_deref()).is_empty()) {
+        choices.push(GroupFilter::Ungrouped);
+    }
+    choices
+}
+
+fn collect_group_paths(nodes: &[GroupNode], out: &mut Vec<Vec<String>>) {
+    for node in nodes {
+        if !node.path.is_empty() {
+            out.push(node.path.clone());
+        }
+        collect_group_paths(&node.children, out);
+    }
+}
+
+/// A tree made only of «Sin grupo» is painted as a flat list.
+fn should_flatten(tree: &[GroupNode]) -> bool {
+    matches!(tree, [node] if node.path.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzy host search (ARK-114)
+// ---------------------------------------------------------------------------
+
+/// Best fuzzy match of `query` against a host, plus the field that matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostMatch {
+    score: u32,
+    reason: String,
+}
+
+/// A host that survived the filter, with its score and match reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RankedHost {
+    host: HostView,
+    score: u32,
+    reason: Option<String>,
+}
+
+/// Scores `query` against `text`.
+///
+/// Tiers, best to worst: exact, prefix, substring (penalised by position) and
+/// subsequence (penalised by skipped characters). `None` means no match.
+fn fuzzy_score(query: &str, text: &str) -> Option<u32> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let text = text.to_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    if text == query {
+        return Some(1_000);
+    }
+    if text.starts_with(&query) {
+        return Some(900);
+    }
+    if let Some(position) = text.find(&query) {
+        return Some(800u32.saturating_sub(position as u32));
+    }
+
+    let mut remaining = query.chars().peekable();
+    let mut gaps = 0u32;
+    for character in text.chars() {
+        if remaining.peek().is_none() {
+            break;
+        }
+        if remaining.peek() == Some(&character) {
+            remaining.next();
+        } else {
+            gaps += 1;
+        }
+    }
+    if remaining.peek().is_some() {
+        return None;
+    }
+    Some(500u32.saturating_sub(gaps.min(400)))
+}
+
+/// Best match across name, hostname, tags and group, explaining the winner.
+fn best_host_match(query: &str, host: &HostView) -> Option<HostMatch> {
+    let mut best: Option<HostMatch> = None;
+    let mut consider = |score: Option<u32>, reason: String| {
+        if let Some(score) = score {
+            if best.as_ref().is_none_or(|current| score > current.score) {
+                best = Some(HostMatch { score, reason });
+            }
+        }
+    };
+    // Earlier fields win ties, so the name is preferred over a tag.
+    consider(fuzzy_score(query, &host.name), "nombre".to_owned());
+    consider(fuzzy_score(query, &host.hostname), "hostname".to_owned());
+    for tag in &host.tags {
+        consider(fuzzy_score(query, tag), format!("tag «{tag}»"));
+    }
+    if let Some(group) = &host.group {
+        consider(fuzzy_score(query, group), format!("grupo «{group}»"));
+    }
+    best
+}
+
+/// Filters and ranks hosts. An empty query lists everything, favorites first.
+fn rank_hosts(query: &str, hosts: &[HostView]) -> Vec<RankedHost> {
+    let needle = query.trim();
+    let mut ranked: Vec<RankedHost> = hosts
+        .iter()
+        .filter_map(|host| {
+            if needle.is_empty() {
+                return Some(RankedHost { host: host.clone(), score: 0, reason: None });
+            }
+            best_host_match(needle, host).map(|found| RankedHost {
+                host: host.clone(),
+                score: found.score,
+                reason: Some(found.reason),
+            })
+        })
+        .collect();
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.host.favorite.cmp(&left.host.favorite))
+            .then_with(|| left.host.name.to_lowercase().cmp(&right.host.name.to_lowercase()))
+            .then_with(|| left.host.id.cmp(&right.host.id))
+    });
+    ranked
+}
+
+// ---------------------------------------------------------------------------
+// Bulk host actions (ARK-107)
+// ---------------------------------------------------------------------------
+
+/// Adds or removes `id` from the selection and returns its new state.
+fn toggle_selection(selected: &mut BTreeSet<String>, id: &str) -> bool {
+    if selected.remove(id) {
+        false
+    } else {
+        selected.insert(id.to_owned());
+        true
+    }
+}
+
+/// Drops selected ids that no longer exist after a reload.
+fn prune_selection(selected: &mut BTreeSet<String>, hosts: &[HostView]) {
+    selected.retain(|id| hosts.iter().any(|host| &host.id == id));
+}
+
+fn hosts_label(count: usize) -> String {
+    if count == 1 {
+        "1 host".to_owned()
+    } else {
+        format!("{count} hosts")
+    }
+}
+
+/// Builds the `UpdateHost` that only changes the group of `host`.
+///
+/// The password is left untouched (`None` keeps the stored secret) and the
+/// endpoint is copied verbatim, so a bulk move never rewrites credentials.
+fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, String> {
+    let id = host.id.parse::<HostId>().map_err(|_| "Identificador de host inválido.".to_owned())?;
+    let auth = match host.auth_kind.as_str() {
+        "password" => AuthMethod::Password,
+        "private_key" => {
+            let path = host.key_path.clone().unwrap_or_default();
+            if path.trim().is_empty() {
+                return Err("El host no tiene una ruta de clave válida.".to_owned());
+            }
+            AuthMethod::PrivateKey { path }
+        }
+        _ => AuthMethod::Agent,
+    };
+    Ok(UpdateHost {
+        id,
+        name: host.name.clone(),
+        hostname: host.hostname.clone(),
+        port: host.port,
+        username: host.username.clone(),
+        auth,
+        tags: host.tags.clone(),
+        group: group.map(str::to_owned),
+        password: None,
+    })
+}
+
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
@@ -553,6 +900,12 @@ impl ArkaApp {
             profile_editor: None,
             hosts,
             host_search: String::new(),
+            host_group_filter: GroupFilter::All,
+            selecting: false,
+            selected_hosts: BTreeSet::new(),
+            pending_bulk_delete: false,
+            bulk_move_open: false,
+            bulk_group: String::new(),
             draft: None,
             pending_delete: None,
             quick: None,
@@ -609,8 +962,107 @@ impl ArkaApp {
 
     fn reload_hosts(&mut self) {
         match self.application.query(ListHosts) {
-            Ok(hosts) => self.hosts = hosts,
+            Ok(hosts) => {
+                self.hosts = hosts;
+                prune_selection(&mut self.selected_hosts, &self.hosts);
+            }
             Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    /// Hosts currently marked in bulk selection mode, in list order.
+    fn selected_views(&self) -> Vec<HostView> {
+        self.hosts.iter().filter(|host| self.selected_hosts.contains(&host.id)).cloned().collect()
+    }
+
+    /// Marks every selected host as favorite through the existing command.
+    fn bulk_set_favorite(&mut self) {
+        let hosts = self.selected_views();
+        if hosts.is_empty() {
+            self.info("Selecciona al menos un host.");
+            return;
+        }
+        let mut changed = 0usize;
+        let mut error = None;
+        for host in &hosts {
+            match host.id.parse::<HostId>() {
+                Ok(id) => match self.application.dispatch(SetFavoriteHost { id, favorite: true }) {
+                    Ok(()) => changed += 1,
+                    Err(cause) => error = Some(cause.to_string()),
+                },
+                Err(_) => error = Some("Identificador de host inválido.".to_owned()),
+            }
+        }
+        self.reload_hosts();
+        match error {
+            Some(error) => {
+                self.error(format!("Hosts marcados como favoritos: {changed}. Fallo: {error}"));
+            }
+            None => self.info(format!("Hosts marcados como favoritos: {changed}.")),
+        }
+    }
+
+    /// Deletes every selected host after the confirmation modal.
+    fn bulk_delete_selected(&mut self) {
+        let hosts = self.selected_views();
+        let mut deleted = 0usize;
+        let mut errors = 0usize;
+        for host in &hosts {
+            match host.id.parse::<HostId>() {
+                Ok(id) => match self.application.dispatch(DeleteHost { id }) {
+                    Ok(()) => deleted += 1,
+                    Err(_) => errors += 1,
+                },
+                Err(_) => errors += 1,
+            }
+        }
+        self.reload_hosts();
+        self.selected_hosts.clear();
+        self.pending_bulk_delete = false;
+        if errors == 0 {
+            self.selecting = false;
+            if !hosts.is_empty() {
+                self.info(format!("Hosts eliminados: {deleted}."));
+            }
+        } else {
+            self.error(format!("Hosts eliminados: {deleted}. Con error: {errors}."));
+        }
+    }
+
+    /// Moves every selected host to `bulk_group` (empty clears the group).
+    fn bulk_move_selected(&mut self) {
+        let group = self.bulk_group.trim();
+        let target = Some(group).filter(|group| !group.is_empty()).map(str::to_owned);
+        let hosts = self.selected_views();
+        if hosts.is_empty() {
+            self.info("Selecciona al menos un host.");
+            self.bulk_move_open = false;
+            return;
+        }
+        let mut moved = 0usize;
+        let mut error = None;
+        for host in &hosts {
+            match update_for_group(host, target.as_deref()) {
+                Ok(command) => match self.application.dispatch(command) {
+                    Ok(()) => moved += 1,
+                    Err(cause) => error = Some(cause.to_string()),
+                },
+                Err(message) => error = Some(message),
+            }
+        }
+        self.reload_hosts();
+        self.bulk_move_open = false;
+        match target {
+            Some(group) => match error {
+                Some(error) => {
+                    self.error(format!("Hosts movidos a «{group}»: {moved}. Fallo: {error}"))
+                }
+                None => self.info(format!("Hosts movidos a «{group}»: {moved}.")),
+            },
+            None => match error {
+                Some(error) => self.error(format!("Hosts sin grupo: {moved}. Fallo: {error}")),
+                None => self.info(format!("Hosts movidos a «Sin grupo»: {moved}.")),
+            },
         }
     }
 
@@ -1371,6 +1823,17 @@ impl ArkaApp {
                 {
                     self.import_ssh_config();
                 }
+                let toggle = if self.selecting { "Cancelar" } else { "Seleccionar" };
+                if ui
+                    .small_button(toggle)
+                    .on_hover_text("Marca varios hosts para actuar en bloque")
+                    .clicked()
+                {
+                    self.selecting = !self.selecting;
+                    if !self.selecting {
+                        self.selected_hosts.clear();
+                    }
+                }
             });
         });
 
@@ -1379,21 +1842,74 @@ impl ArkaApp {
                 .hint_text("Buscar host, IP o tag…")
                 .desired_width(f32::INFINITY),
         );
+        let choices = group_filter_choices(&self.hosts);
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("host-group-filter")
+                .selected_text(self.host_group_filter.label())
+                .width((ui.available_width() - 52.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for choice in &choices {
+                        ui.selectable_value(
+                            &mut self.host_group_filter,
+                            choice.clone(),
+                            choice.label(),
+                        );
+                    }
+                });
+            if self.host_group_filter != GroupFilter::All && ui.small_button("×").clicked() {
+                self.host_group_filter = GroupFilter::All;
+            }
+        });
+
+        let mut bulk_action: Option<BulkAction> = None;
+        if self.selecting {
+            let count = self.selected_hosts.len();
+            Frame::new().fill(self.theme.panel).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} seleccionados", hosts_label(count)))
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new("Favorito").small())
+                        .on_hover_text("Marcar los hosts seleccionados como favoritos")
+                        .clicked()
+                    {
+                        bulk_action = Some(BulkAction::Favorite);
+                    }
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new("Mover a grupo…").small())
+                        .on_hover_text("Cambiar el grupo de los hosts seleccionados")
+                        .clicked()
+                    {
+                        bulk_action = Some(BulkAction::Move);
+                    }
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new("Eliminar").small())
+                        .on_hover_text("Eliminar los hosts seleccionados")
+                        .clicked()
+                    {
+                        bulk_action = Some(BulkAction::Delete);
+                    }
+                });
+            });
+        }
         ui.add_space(4.0);
 
-        let needle = self.host_search.trim().to_lowercase();
-        let mut filtered: Vec<HostView> = self
-            .hosts
-            .iter()
-            .filter(|host| {
-                needle.is_empty()
-                    || host.name.to_lowercase().contains(&needle)
-                    || host.hostname.to_lowercase().contains(&needle)
-                    || host.tags.iter().any(|tag| tag.to_lowercase().contains(&needle))
+        let mut reasons: HashMap<String, String> = HashMap::new();
+        let filtered: Vec<HostView> = rank_hosts(&self.host_search, &self.hosts)
+            .into_iter()
+            .filter(|entry| self.host_group_filter.matches(entry.host.group.as_deref()))
+            .map(|entry| {
+                if let Some(reason) = entry.reason {
+                    let _ = reasons.insert(entry.host.id.clone(), reason);
+                }
+                entry.host
             })
-            .cloned()
             .collect();
-        filtered.sort_by_key(|host| (!host.favorite, host.name.to_lowercase()));
+        let tree = group_tree(&filtered);
+        let grouped = !tree.is_empty() && !should_flatten(&tree);
 
         let mut action: Option<HostAction> = None;
         let mut snippet_action: Option<SnippetAction> = None;
@@ -1406,6 +1922,8 @@ impl ArkaApp {
                         ui.label(
                             RichText::new(if self.hosts.is_empty() {
                                 "Aún no tienes hosts guardados."
+                            } else if self.host_search.trim().is_empty() {
+                                "Ningún host en este grupo."
                             } else {
                                 "Ningún host coincide con la búsqueda."
                             })
@@ -1417,9 +1935,30 @@ impl ArkaApp {
                         }
                     });
                 }
-                for host in &filtered {
-                    if let Some(selected) = host_card(ui, host, accent, &self.theme) {
-                        action = Some(selected);
+                if grouped {
+                    group_nodes(
+                        ui,
+                        &tree,
+                        accent,
+                        &self.theme,
+                        self.selecting,
+                        &self.selected_hosts,
+                        &reasons,
+                        &mut action,
+                    );
+                } else if let Some(node) = tree.first() {
+                    for host in &node.hosts {
+                        if let Some(selected) = host_card(
+                            ui,
+                            host,
+                            accent,
+                            &self.theme,
+                            self.selecting,
+                            self.selected_hosts.contains(&host.id),
+                            reasons.get(&host.id).map(String::as_str),
+                        ) {
+                            action = Some(selected);
+                        }
                     }
                 }
                 ui.add_space(12.0);
@@ -1471,7 +2010,7 @@ impl ArkaApp {
                 } else {
                     ui.add_space(4.0);
                     for snippet in &self.snippets {
-                        if let Some(selected) = snippet_card(ui, snippet, accent, &self.theme) {
+                        if let Some(selected) = snippet_card(ui, snippet, &self.theme) {
                             snippet_action = Some(selected);
                         }
                     }
@@ -1516,6 +2055,19 @@ impl ArkaApp {
             }
             Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
             Some(HostAction::Local) => self.open_local(),
+            Some(HostAction::ToggleSelect(id)) => {
+                let _ = toggle_selection(&mut self.selected_hosts, &id);
+            }
+            None => {}
+        }
+
+        match bulk_action {
+            Some(BulkAction::Favorite) => self.bulk_set_favorite(),
+            Some(BulkAction::Move) => {
+                self.bulk_group.clear();
+                self.bulk_move_open = true;
+            }
+            Some(BulkAction::Delete) => self.pending_bulk_delete = true,
             None => {}
         }
 
@@ -2178,6 +2730,8 @@ impl ArkaApp {
         self.render_host_editor(ctx);
         self.render_profile_editor(ctx);
         self.render_delete_confirm(ctx);
+        self.render_bulk_delete_confirm(ctx);
+        self.render_bulk_group(ctx);
         self.render_host_key_prompt(ctx);
         self.render_snippet_editor(ctx);
         self.render_snippet_delete_confirm(ctx);
@@ -3144,6 +3698,112 @@ impl ArkaApp {
         }
     }
 
+    /// One confirmation for the whole bulk selection, listing what disappears.
+    fn render_bulk_delete_confirm(&mut self, ctx: &egui::Context) {
+        if !self.pending_bulk_delete {
+            return;
+        }
+        let hosts = self.selected_views();
+        if hosts.is_empty() {
+            self.pending_bulk_delete = false;
+            return;
+        }
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Eliminar hosts")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(
+                    RichText::new(format!(
+                        "¿Eliminar {}? También se borrarán sus contraseñas guardadas.",
+                        hosts_label(hosts.len())
+                    ))
+                    .color(self.theme.text),
+                );
+                ui.add_space(6.0);
+                for host in hosts.iter().take(8) {
+                    ui.label(
+                        RichText::new(format!("• {} · {}", host.name, host.endpoint()))
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                }
+                if hosts.len() > 8 {
+                    ui.label(
+                        RichText::new(format!("… y {} más", hosts.len() - 8))
+                            .small()
+                            .color(self.theme.muted),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Eliminar").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.bulk_delete_selected();
+        } else if close {
+            self.pending_bulk_delete = false;
+        }
+    }
+
+    /// Moves the bulk selection to a group typed by the user.
+    fn render_bulk_group(&mut self, ctx: &egui::Context) {
+        if !self.bulk_move_open {
+            return;
+        }
+        let count = self.selected_hosts.len();
+        let palette = self.theme;
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Mover a grupo")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Mueve {} al grupo indicado. Usa A/B para anidar hasta tres niveles.",
+                        hosts_label(count)
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(6.0);
+                field(ui, &palette, "Grupo", &mut self.bulk_group, "AWS/producción");
+                ui.label(
+                    RichText::new("Vacío quita el grupo y los deja en «Sin grupo».")
+                        .small()
+                        .color(palette.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Mover").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.bulk_move_selected();
+        } else if close {
+            self.bulk_move_open = false;
+        }
+    }
+
     fn render_startup_warning(&mut self, ui: &mut Ui) {
         if let Some(path) = startup_warning_banner(ui, &self.theme, &mut self.startup_warnings) {
             ui.ctx().copy_text(path);
@@ -3227,8 +3887,16 @@ enum HostAction {
     Duplicate(HostView),
     SetFavorite(HostView),
     Delete(HostView),
+    ToggleSelect(String),
     Add,
     Local,
+}
+
+/// Action chosen in the bulk selection toolbar (ARK-107).
+enum BulkAction {
+    Favorite,
+    Move,
+    Delete,
 }
 
 enum HostEditorAction {
@@ -3313,10 +3981,52 @@ fn first_line(text: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the sidebar render state
+fn group_nodes(
+    ui: &mut Ui,
+    nodes: &[GroupNode],
+    accent: Color32,
+    palette: &theme::Theme,
+    selecting: bool,
+    selected: &BTreeSet<String>,
+    reasons: &HashMap<String, String>,
+    action: &mut Option<HostAction>,
+) {
+    for node in nodes {
+        egui::CollapsingHeader::new(format!("{} ({})", node.label(), node.count))
+            .id_salt(("host-group", node.key()))
+            .default_open(true)
+            .show(ui, |ui| {
+                for host in &node.hosts {
+                    if let Some(selected_action) = host_card(
+                        ui,
+                        host,
+                        accent,
+                        palette,
+                        selecting,
+                        selected.contains(&host.id),
+                        reasons.get(&host.id).map(String::as_str),
+                    ) {
+                        *action = Some(selected_action);
+                    }
+                }
+                group_nodes(
+                    ui,
+                    &node.children,
+                    accent,
+                    palette,
+                    selecting,
+                    selected,
+                    reasons,
+                    action,
+                );
+            });
+    }
+}
+
 fn snippet_card(
     ui: &mut Ui,
     snippet: &SnippetView,
-    accent: Color32,
     palette: &theme::Theme,
 ) -> Option<SnippetAction> {
     let mut action = None;
@@ -3340,7 +4050,7 @@ fn snippet_card(
         if !snippet.tags.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for tag in &snippet.tags {
-                    theme::chip(ui, tag, accent);
+                    theme::chip(ui, tag, theme::tag_color(tag));
                 }
             });
         }
@@ -3360,22 +4070,39 @@ fn snippet_card(
     action
 }
 
+#[allow(clippy::too_many_arguments)] // one flat call keeps the sidebar readable
 fn host_card(
     ui: &mut Ui,
     host: &HostView,
     accent: Color32,
     palette: &theme::Theme,
+    selecting: bool,
+    selected: bool,
+    reason: Option<&str>,
 ) -> Option<HostAction> {
     let mut action = None;
     let card = Frame::new().fill(palette.card).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
+            if selecting {
+                let mut checked = selected;
+                if ui.checkbox(&mut checked, "").changed() {
+                    action = Some(HostAction::ToggleSelect(host.id.clone()));
+                }
+            }
             theme::avatar(ui, None, &theme::initials(&host.name), accent, 30.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(&host.name).strong());
                 ui.label(RichText::new(host.endpoint()).small().monospace().color(palette.muted));
+                if let Some(reason) = reason {
+                    ui.label(
+                        RichText::new(format!("coincide por {reason}"))
+                            .small()
+                            .color(palette.muted),
+                    );
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Conectar").clicked() {
+                if !selecting && ui.small_button("Conectar").clicked() {
                     action = Some(HostAction::Connect(host.clone()));
                 }
                 let (star, hint) = if host.favorite {
@@ -3391,10 +4118,10 @@ fn host_card(
         if !host.tags.is_empty() || host.group.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if let Some(group) = &host.group {
-                    theme::chip(ui, group, palette.muted);
+                    theme::chip(ui, group, accent);
                 }
                 for tag in &host.tags {
-                    theme::chip(ui, tag, accent);
+                    theme::chip(ui, tag, theme::tag_color(tag));
                 }
             });
         }
@@ -3406,7 +4133,7 @@ fn host_card(
         });
     });
 
-    if card.response.double_clicked() {
+    if !selecting && card.response.double_clicked() {
         action = Some(HostAction::Connect(host.clone()));
     }
     card.response.context_menu(|ui| {
@@ -4020,5 +4747,278 @@ mod tests {
             "el panel secundario sigue mostrando la misma pestaña"
         );
         assert_eq!(PaneLayout::Single.after_move(0, 2), PaneLayout::Single);
+    }
+
+    // --- Grupos jerárquicos (ARK-103) -------------------------------------
+
+    fn host_in_group(id: &str, name: &str, group: Option<&str>) -> HostView {
+        HostView { group: group.map(str::to_owned), ..host(id, name) }
+    }
+
+    #[test]
+    fn group_segments_split_on_slash_and_cap_depth() {
+        assert_eq!(group_segments(Some("AWS")), vec!["AWS"]);
+        assert_eq!(group_segments(Some(" AWS / producción ")), vec!["AWS", "producción"]);
+        assert_eq!(group_segments(Some("A//B/")), vec!["A", "B"]);
+        assert!(group_segments(None).is_empty());
+        assert!(group_segments(Some("   ")).is_empty());
+        assert_eq!(
+            group_segments(Some("a/b/c/d")),
+            vec!["a", "b", "c"],
+            "solo se muestran tres niveles"
+        );
+    }
+
+    #[test]
+    fn group_tree_nests_names_and_counts_the_subtree() {
+        let hosts = vec![
+            host_in_group("1", "api", Some("AWS/producción")),
+            host_in_group("2", "db", Some("AWS/producción")),
+            host_in_group("3", "bastión", Some("AWS")),
+            host_in_group("4", "web", Some("Oficina")),
+        ];
+        let tree = group_tree(&hosts);
+
+        assert_eq!(tree.len(), 2, "dos grupos raíz: AWS y Oficina");
+        assert_eq!(tree[0].path, vec!["AWS".to_owned()]);
+        assert_eq!(tree[0].count, 3, "el padre cuenta a sus hijos");
+        assert_eq!(tree[0].hosts.len(), 1, "el host directo del padre");
+        assert_eq!(tree[0].children.len(), 1);
+        let nested = &tree[0].children[0];
+        assert_eq!(nested.path, vec!["AWS".to_owned(), "producción".to_owned()]);
+        assert_eq!(nested.depth, 1);
+        assert_eq!(nested.count, 2);
+        assert_eq!(nested.label(), "producción");
+        assert_eq!(tree[1].path, vec!["Oficina".to_owned()]);
+        assert_eq!(tree[1].count, 1);
+    }
+
+    #[test]
+    fn group_tree_puts_sin_grupo_last_and_merges_empty_names() {
+        let hosts = vec![
+            host_in_group("1", "suelto", None),
+            host_in_group("2", "vacío", Some("")),
+            host_in_group("3", "blancos", Some("   ")),
+            host_in_group("4", "api", Some("AWS")),
+        ];
+        let tree = group_tree(&hosts);
+
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].path, vec!["AWS".to_owned()]);
+        assert_eq!(tree[1].path, Vec::<String>::new());
+        assert_eq!(tree[1].label(), "Sin grupo");
+        assert_eq!(tree[1].count, 3, "None, vacío y solo espacios comparten nodo");
+        assert!(group_tree(&[]).is_empty());
+    }
+
+    #[test]
+    fn group_tree_orders_named_groups_alphabetically_and_keeps_host_order() {
+        let mut favorite = host_in_group("1", "Zulu", Some("Red"));
+        favorite.favorite = true;
+        let hosts = vec![
+            host_in_group("2", "beta", Some("Zeta")),
+            host_in_group("3", "alfa", Some("alfa")),
+            favorite,
+            host_in_group("4", "alba", Some("Red")),
+        ];
+        let tree = group_tree(&hosts);
+
+        let names: Vec<&str> = tree.iter().map(GroupNode::label).collect();
+        assert_eq!(
+            names,
+            vec!["alfa", "Red", "Zeta"],
+            "orden alfabético sin distinguir mayúsculas"
+        );
+        let red = &tree[1].hosts;
+        assert_eq!(red[0].name, "Zulu", "el orden recibido se conserva en cada grupo");
+        assert_eq!(red[1].name, "alba");
+    }
+
+    #[test]
+    fn group_filter_matches_the_selected_branch() {
+        assert!(GroupFilter::All.matches(Some("AWS/producción")));
+
+        assert!(GroupFilter::Path("AWS".into()).matches(Some("AWS")));
+        assert!(GroupFilter::Path("AWS".into()).matches(Some("AWS/producción")));
+        assert!(!GroupFilter::Path("AWS".into()).matches(Some("AWSX")));
+        assert!(!GroupFilter::Path("AWS".into()).matches(None));
+
+        assert!(GroupFilter::Ungrouped.matches(None));
+        assert!(GroupFilter::Ungrouped.matches(Some("  ")));
+        assert!(!GroupFilter::Ungrouped.matches(Some("AWS")));
+    }
+
+    #[test]
+    fn group_filter_choices_list_every_level_and_sin_grupo() {
+        let hosts = vec![
+            host_in_group("1", "api", Some("AWS/producción")),
+            host_in_group("2", "suelto", None),
+        ];
+        let choices = group_filter_choices(&hosts);
+
+        assert_eq!(
+            choices,
+            vec![
+                GroupFilter::All,
+                GroupFilter::Path("AWS".into()),
+                GroupFilter::Path("AWS/producción".into()),
+                GroupFilter::Ungrouped,
+            ]
+        );
+        assert_eq!(GroupFilter::All.label(), "Todos los grupos");
+        assert_eq!(GroupFilter::Ungrouped.label(), "Sin grupo");
+    }
+
+    #[test]
+    fn a_single_ungrouped_node_is_rendered_flat() {
+        assert!(should_flatten(&group_tree(&[host_in_group("1", "suelto", None)])));
+        assert!(!should_flatten(&group_tree(&[host_in_group("1", "api", Some("AWS"))])));
+        assert!(!should_flatten(&[]));
+    }
+
+    // --- Búsqueda difusa (ARK-114) ----------------------------------------
+
+    #[test]
+    fn fuzzy_score_ranks_exact_then_prefix_then_substring() {
+        let exact = fuzzy_score("prod", "prod").expect("coincidencia exacta");
+        let prefix = fuzzy_score("prod", "producción").expect("prefijo");
+        let substring = fuzzy_score("prod", "servidor-prod").expect("subcadena");
+        assert!(exact > prefix, "{exact} > {prefix}");
+        assert!(prefix > substring, "{prefix} > {substring}");
+    }
+
+    #[test]
+    fn fuzzy_score_accepts_subsequences_and_is_case_insensitive() {
+        assert!(fuzzy_score("pdc", "producción").is_some(), "subsecuencia con huecos");
+        assert_eq!(
+            fuzzy_score("PROD", "Producción"),
+            fuzzy_score("prod", "producción"),
+            "no distingue mayúsculas"
+        );
+        assert!(fuzzy_score("xyz", "producción").is_none());
+        assert!(fuzzy_score("producción", "prod").is_none(), "la consulta no cabe");
+        assert_eq!(fuzzy_score("", "lo que sea"), Some(0), "sin consulta todo coincide");
+    }
+
+    #[test]
+    fn fuzzy_score_penalizes_gaps() {
+        let tight = fuzzy_score("ab", "abxxxx").expect("subcadena al inicio");
+        let gappy = fuzzy_score("ab", "a------b").expect("subsecuencia con huecos");
+        assert!(tight > gappy, "{tight} > {gappy}");
+    }
+
+    fn tagged(mut host: HostView, tags: &[&str]) -> HostView {
+        host.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+        host
+    }
+
+    #[test]
+    fn rank_hosts_orders_by_score_then_favorite_then_name() {
+        let hosts = vec![
+            host_in_group("1", "web-prod", None),
+            host_in_group("2", "prod", None),
+            host_in_group("3", "Producción", None),
+        ];
+        let ranked = rank_hosts("prod", &hosts);
+        let names: Vec<&str> = ranked.iter().map(|entry| entry.host.name.as_str()).collect();
+        assert_eq!(names, vec!["prod", "Producción", "web-prod"]);
+
+        let mut favorite = host_in_group("4", "zeta", None);
+        favorite.favorite = true;
+        let ranked = rank_hosts("", &[host_in_group("5", "alfa", None), favorite]);
+        assert_eq!(ranked[0].host.name, "zeta", "sin consulta mandan los favoritos");
+        assert!(ranked[0].reason.is_none());
+        assert_eq!(ranked.len(), 2, "sin consulta se listan todos");
+    }
+
+    #[test]
+    fn rank_hosts_matches_hostname_and_tags_and_explains_the_reason() {
+        let mut by_name = host_in_group("1", "API", None);
+        by_name.hostname = "api.internal.example".into();
+        let by_tag = tagged(host_in_group("2", "db", None), &["producción", "postgres"]);
+        let hosts = vec![by_name, by_tag];
+
+        let ranked = rank_hosts("internal", &hosts);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].host.name, "API");
+        assert_eq!(ranked[0].reason.as_deref(), Some("hostname"));
+
+        let ranked = rank_hosts("prod", &hosts);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].host.name, "db");
+        assert_eq!(ranked[0].reason.as_deref(), Some("tag «producción»"));
+    }
+
+    #[test]
+    fn rank_hosts_keeps_the_old_substring_fallback() {
+        let hosts = vec![tagged(host_in_group("1", "casa", None), &["oficina"])];
+        assert_eq!(rank_hosts("ofic", &hosts).len(), 1, "las tags siguen filtrando");
+        assert_eq!(rank_hosts("casa", &hosts).len(), 1, "el nombre sigue filtrando");
+        assert!(rank_hosts("nada-que-ver", &hosts).is_empty());
+    }
+
+    // --- Selección masiva (ARK-107) ---------------------------------------
+
+    #[test]
+    fn toggling_a_selection_returns_its_new_state() {
+        let mut selected = BTreeSet::new();
+        assert!(toggle_selection(&mut selected, "a"));
+        assert!(selected.contains("a"));
+        assert!(!toggle_selection(&mut selected, "a"));
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn pruning_drops_hosts_that_no_longer_exist() {
+        let hosts = vec![host_in_group("a", "uno", None)];
+        let mut selected: BTreeSet<String> = ["a", "b"].iter().map(|id| (*id).to_owned()).collect();
+        prune_selection(&mut selected, &hosts);
+        assert_eq!(selected, BTreeSet::from(["a".to_owned()]));
+    }
+
+    #[test]
+    fn hosts_label_pluralizes_in_spanish() {
+        assert_eq!(hosts_label(1), "1 host");
+        assert_eq!(hosts_label(0), "0 hosts");
+        assert_eq!(hosts_label(3), "3 hosts");
+    }
+
+    #[test]
+    fn update_for_group_keeps_the_endpoint_and_changes_only_the_group() {
+        let mut host_view = host_in_group("nope", "api", None);
+        assert!(update_for_group(&host_view, Some("AWS")).is_err(), "id inválido");
+
+        let host_id = HostId::new();
+        host_view.id = host_id.to_string();
+        host_view.tags = vec!["prod".into()];
+        let command = update_for_group(&host_view, Some("AWS/producción")).expect("comando");
+        assert_eq!(command.id, host_id);
+        assert_eq!(command.name, "api");
+        assert_eq!(command.hostname, "example.com");
+        assert_eq!(command.group.as_deref(), Some("AWS/producción"));
+        assert_eq!(command.tags, vec!["prod".to_owned()]);
+        assert!(matches!(command.auth, AuthMethod::Agent));
+        assert!(command.password.is_none(), "no se toca el secreto guardado");
+
+        let command = update_for_group(&host_view, None).expect("quitar grupo");
+        assert!(command.group.is_none());
+    }
+
+    #[test]
+    fn update_for_group_preserves_key_and_password_auth() {
+        let mut host_view = host("", "api");
+        host_view.id = HostId::new().to_string();
+        host_view.auth_kind = "private_key".into();
+        host_view.key_path = Some("~/.ssh/id_ed25519".into());
+        let command = update_for_group(&host_view, None).expect("comando");
+        assert_eq!(command.auth, AuthMethod::PrivateKey { path: "~/.ssh/id_ed25519".into() });
+
+        host_view.auth_kind = "password".into();
+        let command = update_for_group(&host_view, None).expect("comando");
+        assert_eq!(command.auth, AuthMethod::Password);
+
+        host_view.key_path = None;
+        host_view.auth_kind = "private_key".into();
+        assert!(update_for_group(&host_view, None).is_err(), "clave sin ruta");
     }
 }
