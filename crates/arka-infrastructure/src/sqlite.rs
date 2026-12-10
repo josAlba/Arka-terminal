@@ -188,6 +188,23 @@ impl SqliteStore {
             .map_err(db_error)
     }
 
+    /// Deletes closed or failed sessions whose last activity is older than
+    /// `days`. `0` keeps history forever. Returns the number of rows removed.
+    pub fn apply_retention(&self, days: u32) -> Result<usize, RepositoryError> {
+        if days == 0 {
+            return Ok(0);
+        }
+        self.connection()?
+            .execute(
+                "DELETE FROM sessions
+                 WHERE status IN ('closed', 'failed')
+                   AND julianday(COALESCE(closed_at, last_activity_at))
+                       < julianday('now') - ?1",
+                params![f64::from(days)],
+            )
+            .map_err(db_error)
+    }
+
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
         self.conn.lock().map_err(|_| RepositoryError::new("conexión SQLite bloqueada"))
     }
@@ -1506,5 +1523,48 @@ mod tests {
             }
         }
         cleanup(&path);
+    }
+
+    fn insert_session(store: &SqliteStore, id: &str, status: &str, days_ago: i64) {
+        let conn = store.connection().unwrap();
+        conn.execute(
+            "INSERT INTO sessions
+                (id, target_kind, host_id, status, cwd, opened_at, last_activity_at, closed_at)
+             VALUES (?1, 'local', NULL, ?2, NULL,
+                     datetime('now', ?3), datetime('now', ?3), datetime('now', ?3))",
+            params![id, status, format!("-{days_ago} days")],
+        )
+        .unwrap();
+    }
+
+    fn session_count(store: &SqliteStore) -> i64 {
+        store
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn retention_removes_only_old_closed_sessions() {
+        let store = store();
+        insert_session(&store, "old-closed", "closed", 40);
+        insert_session(&store, "old-failed", "failed", 40);
+        insert_session(&store, "recent-closed", "closed", 5);
+        insert_session(&store, "active", "active", 90);
+
+        let removed = store.apply_retention(30).unwrap();
+
+        assert_eq!(removed, 2, "solo las cerradas/fallidas antiguas se purgan");
+        assert_eq!(session_count(&store), 2);
+    }
+
+    #[test]
+    fn retention_zero_keeps_history_forever() {
+        let store = store();
+        insert_session(&store, "ancient", "closed", 3650);
+
+        assert_eq!(store.apply_retention(0).unwrap(), 0);
+        assert_eq!(session_count(&store), 1);
     }
 }

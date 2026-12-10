@@ -15,13 +15,14 @@ use thiserror::Error;
 
 use crate::{
     clock::{SystemClock, UuidIds},
+    config::ResolvedConfig,
     git_ops::CliGitOperations,
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
     instance_lock::{InstanceLock, InstanceLockError},
     known_hosts_info::FileKnownHostsInspector,
     local_terminal::LocalPtyBackend,
     metrics::SystemMetricsProbe,
-    paths::{database_path, ensure_data_dir, secrets_path},
+    paths::ensure_data_dir_at,
     remote_git::SshRemoteGitInspector,
     secrets::fallback_store,
     sqlite::SqliteStore,
@@ -52,6 +53,8 @@ pub enum BootstrapError {
 pub struct ArkaRuntime {
     pub application: Arc<Application>,
     pub data_dir: PathBuf,
+    /// Effective configuration resolved from the environment and `config.json`.
+    pub config: ResolvedConfig,
     /// Non-fatal problems found during startup, in Spanish, ready to display.
     pub warnings: Vec<String>,
     /// Pending SSH host-key confirmations the UI must answer (ARK-204P).
@@ -169,15 +172,36 @@ impl TerminalBackend for TerminalRouter {
 
 /// Composition root: opens storage, builds adapters and the CQRS application.
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
-    let data_dir = ensure_data_dir()?;
+    let config = crate::config::resolve();
+    let data_dir = ensure_data_dir_at(&config.data_dir)?;
     // Refuse a second writer before opening the database.
     let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
-    let store = Arc::new(SqliteStore::open(&database_path())?);
-    let secrets = Arc::new(fallback_store(secrets_path())?);
+    let store = Arc::new(SqliteStore::open(&data_dir.join("arka.db"))?);
+    let secrets = Arc::new(fallback_store(data_dir.join("secrets.json"))?);
     // A single startup probe of the keyring decides whether to warn the user
     // that passwords will fall back to `secrets.json`. It may block briefly on
     // DBus but never fails bootstrap.
-    let warnings = startup_warnings(store.recovered_from(), secrets.keyring_available());
+    let mut warnings = startup_warnings(store.recovered_from(), secrets.keyring_available());
+    warnings.extend(config.warnings.iter().cloned());
+    // Retention is best effort: a failure warns but never blocks startup.
+    match store.apply_retention(config.history_retention_days) {
+        Ok(removed) if removed > 0 => warnings.push(format!(
+            "Se eliminaron {removed} sesiones cerradas con más de {} días.",
+            config.history_retention_days
+        )),
+        Ok(_) => {}
+        Err(error) => {
+            warnings.push(format!("No se pudo aplicar la retención de historial: {error}"))
+        }
+    }
+    // The SSH adapter reads its policy from the environment when it is built.
+    // A policy coming from `config.json` is bridged here, before construction;
+    // the environment always wins when it is already set.
+    if std::env::var("ARKA_SSH_HOST_KEY_POLICY").is_err() {
+        if let Some(policy) = &config.ssh_host_key_policy {
+            std::env::set_var("ARKA_SSH_HOST_KEY_POLICY", policy);
+        }
+    }
 
     let auth_resolver = Arc::new(RepositoryAuthResolver::new(store.clone(), secrets.clone()));
     // One channel shared by every SSH transport: the UI drains it each frame.
@@ -231,6 +255,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     Ok(ArkaRuntime {
         application: Arc::new(application),
         data_dir,
+        config,
         warnings,
         host_key_prompts,
         _instance_lock: instance_lock,

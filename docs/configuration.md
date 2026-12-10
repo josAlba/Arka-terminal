@@ -1,0 +1,76 @@
+# Configuración — Arka Terminal
+
+Arka funciona sin configuración. Todo lo de este documento es opcional.
+
+## Archivo `config.json`
+
+Se lee de **directorio base**:
+
+- `$ARKA_DATA_DIR/config.json` si defines la variable.
+- `~/.local/share/arka/config.json` en Linux (`%APPDATA%\arka\Arka\data` en
+  Windows, `~/Library/Application Support/dev.arka.Arka` en macOS).
+
+Ejemplo completo:
+
+```json
+{
+  "ssh_host_key_policy": "tofu",
+  "metrics_interval_seconds": 2,
+  "history_retention_days": 30,
+  "portable": false,
+  "data_dir": null
+}
+```
+
+Todas las claves son opcionales y las desconocidas se ignoran. Un archivo
+inválido no impide arrancar: se avisa en la UI y se usan los valores por
+defecto.
+
+| Clave | Tipo | Efecto |
+| --- | --- | --- |
+| `ssh_host_key_policy` | `"tofu"`, `"strict"`, `"insecure"` | Verificación de host key. Se puentea a `ARKA_SSH_HOST_KEY_POLICY` al arrancar. |
+| `metrics_interval_seconds` | entero | Intervalo de sondeo de métricas, acotado a `1..=300`. |
+| `history_retention_days` | entero | Días de sesiones cerradas que se conservan; `0` = siempre. |
+| `portable` | booleano | Guarda los datos en `./arka-data`. |
+| `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
+
+## Variables de entorno
+
+| Variable | Precedencia | Notas |
+| --- | --- | --- |
+| `ARKA_DATA_DIR` | gana a todo | Directorio de datos, base de datos, secretos y `config.json`. |
+| `ARKA_PORTABLE` | gana a `portable` | `1`, `true`, `yes` u `on` activan el modo portable. |
+| `ARKA_SSH_HOST_KEY_POLICY` | gana a `ssh_host_key_policy` | `tofu` (por defecto), `strict` o `insecure`. |
+| `VISUAL` / `EDITOR` | — | Editor para el botón «Abrir editor» del panel git. |
+
+Precedencia exacta: **variable de entorno > `config.json` > valor por defecto**.
+
+## Modo portable
+
+Con `portable: true` o `ARKA_PORTABLE=1`, la base de datos, los secretos y la
+exportación de vault viven en `./arka-data` junto al directorio desde el que se
+ejecuta Arka. El directorio se crea con permisos `0700` en Unix.
+
+Limitaciones:
+
+- `config.json` se sigue leyendo del directorio base, no de `./arka-data`.
+- Las contraseñas mantienen la misma política: keyring del sistema y, si no
+  está disponible, `secrets.json` con permisos `0600` (sin cifrar).
+- Un `data_dir` explícito gana sobre el modo portable.
+
+## Retención de historial
+
+`history_retention_days` se aplica al arrancar sobre la tabla `sessions`:
+elimina las sesiones en estado `closed` o `failed` cuya última actividad sea
+anterior al límite. Las sesiones activas y las recientes se conservan.
+
+- `0` (valor por defecto) no borra nada.
+- Un fallo al aplicar la retención se muestra como aviso y no impide arrancar.
+- Hoy no existe un historial de comandos persistido; la retención afecta solo a
+  las sesiones terminales registradas.
+
+## Apariencia
+
+El tema (`Oscuro`, `Claro`, `Alto contraste`) y el tamaño de fuente
+(`12`–`24` px) se guardan en `ui-settings.conf` dentro del directorio de datos.
+Se cambian desde **Tu perfil → Apariencia** y se aplican al instante.

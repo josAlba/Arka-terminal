@@ -17,6 +17,7 @@
 
 pub mod builder;
 pub mod clock;
+pub mod config;
 pub mod git_ops;
 pub mod host_key_prompt;
 pub mod instance_lock;
@@ -36,6 +37,10 @@ pub mod workspace;
 
 pub use builder::{bootstrap, ArkaRuntime, BootstrapError};
 pub use clock::{SystemClock, UuidIds};
+pub use config::{
+    ArkaConfig, EnvOverrides, ResolvedConfig, CONFIG_FILE_NAME, DEFAULT_METRICS_INTERVAL_SECONDS,
+    MAX_METRICS_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS, PORTABLE_DIR_NAME,
+};
 pub use git_ops::CliGitOperations;
 pub use host_key_prompt::{
     prompt_channel, HostKeyChallenge, HostKeyDecision, HostKeyPromptRequest, HostKeyPrompter,
@@ -44,7 +49,9 @@ pub use host_key_prompt::{
 pub use known_hosts_info::FileKnownHostsInspector;
 pub use local_terminal::LocalPtyBackend;
 pub use metrics::SystemMetricsProbe;
-pub use paths::{data_dir, database_path, ensure_data_dir, secrets_path};
+pub use paths::{
+    data_dir, database_path, default_data_dir, ensure_data_dir, ensure_data_dir_at, secrets_path,
+};
 pub use remote_git::SshRemoteGitInspector;
 pub use secrets::{FallbackSecretStore, FileSecretStore};
 pub use sqlite::SqliteStore;

@@ -11,6 +11,7 @@ arka-domain.workspace = true
 arka-application.workspace = true
 anyhow = "1"
 chrono.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }

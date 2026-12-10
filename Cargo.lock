@@ -335,6 +335,7 @@ dependencies = [
  "rand 0.10.5",
  "rusqlite",
  "russh",
+ "serde",
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",

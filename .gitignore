@@ -21,3 +21,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# cargo-fuzz local artifacts
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
