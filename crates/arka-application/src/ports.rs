@@ -354,6 +354,42 @@ pub trait RemoteWorkspaceInspector: Send + Sync {
     fn inspect(&self, host: &Host, path: &str) -> Result<WorkspaceContext, WorkspaceError>;
 }
 
+/// One path reported by `git status`.
+///
+/// A file can appear twice (staged and unstaged changes): `staged` tells which
+/// side of the index the entry describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileChange {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+}
+
+/// Failure while running a local git operation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("error de git: {0}")]
+pub struct GitOpsError(pub String);
+
+impl GitOpsError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Local git operations on a working copy (ARK-602).
+///
+/// `root` is the repository root reported by [`WorkspaceInspector`]. The
+/// adapter runs the `git` CLI with separate arguments, never through a shell,
+/// so a path or message with spaces or metacharacters stays literal.
+pub trait GitOperations: Send + Sync {
+    fn status(&self, root: &str) -> Result<Vec<GitFileChange>, GitOpsError>;
+    fn diff(&self, root: &str, file: &str, staged: bool) -> Result<String, GitOpsError>;
+    fn stage(&self, root: &str, file: &str) -> Result<(), GitOpsError>;
+    fn unstage(&self, root: &str, file: &str) -> Result<(), GitOpsError>;
+    fn commit(&self, root: &str, message: &str) -> Result<String, GitOpsError>;
+}
+
 /// Reads candidate hosts from an OpenSSH client configuration.
 ///
 /// `path` is an explicit file (used by tests and future "import other file"

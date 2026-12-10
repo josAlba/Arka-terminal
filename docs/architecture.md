@@ -210,6 +210,8 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
   del transporte SSH compartido, con timeout de 10 s y quoting de path.
 - `InspectRemoteWorkspace { host_id, path }` resuelve el host y delega en el
   puerto `RemoteWorkspaceInspector`.
+- `GitOperations` (local) expone status/diff/stage/unstage/commit; la UI abre
+  un modal «Cambios» con lista, diff monoespaciado y mensaje de commit.
 - `GetKnownHostKeys { host_id }` lee `known_hosts` (`KnownHostsInspector`) y el
   editor muestra algoritmo + `SHA256:…` por clave; nunca expone material privado.
 - UI: `GitPanel` tiene target local/remoto y despacha el comando en un hilo; el

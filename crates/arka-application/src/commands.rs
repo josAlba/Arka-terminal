@@ -11,10 +11,11 @@ use arka_domain::{
 use crate::{
     error::ApplicationError,
     ports::{
-        Clock, HostRepository, IdGenerator, MetricsProbe, MetricsTarget, ProfileRepository,
-        RemoteAuth, RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
-        SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, VaultDocument, VaultError,
-        VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceInspector, VAULT_VERSION,
+        Clock, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
+        MetricsProbe, MetricsTarget, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
+        SecretStore, SessionRepository, SnippetRepository, SshConfigImporter, TerminalBackend,
+        TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile,
+        VaultSnippet, VaultStore, WorkspaceInspector, VAULT_VERSION,
     },
     views::HostView,
 };
@@ -904,6 +905,149 @@ impl CommandHandler<InspectRemoteWorkspace> for InspectRemoteWorkspaceHandler {
             .ok_or(ApplicationError::HostNotFound(command.host_id))?;
         self.inspector.inspect(&host, &command.path).map_err(Into::into)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Local git operations (ARK-602)
+// ---------------------------------------------------------------------------
+
+/// Lists the staged, unstaged and untracked paths of a local repository.
+#[derive(Debug, Clone)]
+pub struct GitStatus {
+    pub root: String,
+}
+
+impl Command for GitStatus {
+    type Output = Vec<GitFileChange>;
+}
+
+pub struct GitStatusHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitStatusHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitStatus> for GitStatusHandler {
+    fn handle(&self, command: GitStatus) -> Result<Vec<GitFileChange>, ApplicationError> {
+        self.git.status(&command.root).map_err(git_error)
+    }
+}
+
+/// Returns the unified diff of one file, staged or in the working tree.
+#[derive(Debug, Clone)]
+pub struct GitDiff {
+    pub root: String,
+    pub file: String,
+    pub staged: bool,
+}
+
+impl Command for GitDiff {
+    type Output = String;
+}
+
+pub struct GitDiffHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitDiffHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitDiff> for GitDiffHandler {
+    fn handle(&self, command: GitDiff) -> Result<String, ApplicationError> {
+        self.git.diff(&command.root, &command.file, command.staged).map_err(git_error)
+    }
+}
+
+/// Adds one file to the index.
+#[derive(Debug, Clone)]
+pub struct GitStage {
+    pub root: String,
+    pub file: String,
+}
+
+impl Command for GitStage {
+    type Output = ();
+}
+
+pub struct GitStageHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitStageHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitStage> for GitStageHandler {
+    fn handle(&self, command: GitStage) -> Result<(), ApplicationError> {
+        self.git.stage(&command.root, &command.file).map_err(git_error)
+    }
+}
+
+/// Removes one file from the index without touching the working tree.
+#[derive(Debug, Clone)]
+pub struct GitUnstage {
+    pub root: String,
+    pub file: String,
+}
+
+impl Command for GitUnstage {
+    type Output = ();
+}
+
+pub struct GitUnstageHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitUnstageHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitUnstage> for GitUnstageHandler {
+    fn handle(&self, command: GitUnstage) -> Result<(), ApplicationError> {
+        self.git.unstage(&command.root, &command.file).map_err(git_error)
+    }
+}
+
+/// Commits the staged changes with the given message.
+#[derive(Debug, Clone)]
+pub struct GitCommit {
+    pub root: String,
+    pub message: String,
+}
+
+impl Command for GitCommit {
+    type Output = String;
+}
+
+pub struct GitCommitHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitCommitHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitCommit> for GitCommitHandler {
+    fn handle(&self, command: GitCommit) -> Result<String, ApplicationError> {
+        self.git.commit(&command.root, &command.message).map_err(git_error)
+    }
+}
+
+fn git_error(error: GitOpsError) -> ApplicationError {
+    ApplicationError::InvalidInput(error.to_string())
 }
 
 // ---------------------------------------------------------------------------

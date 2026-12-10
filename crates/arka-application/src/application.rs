@@ -5,20 +5,21 @@ use crate::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
         DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
-        DuplicateHostHandler, ExportVault, ExportVaultHandler, ImportSshConfig,
-        ImportSshConfigHandler, ImportVault, ImportVaultHandler, InspectRemoteWorkspace,
-        InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
-        OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect, QuickConnectHandler,
-        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
-        SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, UpdateSnippet, UpdateSnippetHandler,
-        WriteToSession, WriteToSessionHandler,
+        DuplicateHostHandler, ExportVault, ExportVaultHandler, GitCommit, GitCommitHandler,
+        GitDiff, GitDiffHandler, GitStage, GitStageHandler, GitStatus, GitStatusHandler,
+        GitUnstage, GitUnstageHandler, ImportSshConfig, ImportSshConfigHandler, ImportVault,
+        ImportVaultHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
+        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
+        QuickConnect, QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile,
+        SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost, UpdateHostHandler,
+        UpdateSnippet, UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
     ports::{
-        Clock, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe, ProfileRepository,
-        RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
-        SshConfigImporter, TerminalBackend, VaultStore, WorkspaceInspector,
+        Clock, GitOperations, HostRepository, IdGenerator, KnownHostsInspector, MetricsProbe,
+        ProfileRepository, RemoteWorkspaceInspector, SecretStore, SessionRepository,
+        SnippetRepository, SshConfigImporter, TerminalBackend, VaultStore, WorkspaceInspector,
     },
     queries::{
         GetHost, GetHostHandler, GetKnownHostKeys, GetKnownHostKeysHandler, GetProfile,
@@ -43,6 +44,7 @@ pub struct Dependencies {
     pub ssh_config: Arc<dyn SshConfigImporter>,
     pub known_hosts: Arc<dyn KnownHostsInspector>,
     pub vault: Arc<dyn VaultStore>,
+    pub git_ops: Arc<dyn GitOperations>,
 }
 
 /// Composition root for the CQRS buses.
@@ -135,6 +137,11 @@ impl Application {
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.remote_inspector),
         ));
+        commands.register::<GitStatus, _>(GitStatusHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitDiff, _>(GitDiffHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitStage, _>(GitStageHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitUnstage, _>(GitUnstageHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitCommit, _>(GitCommitHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<CreateSnippet, _>(CreateSnippetHandler::new(
             Arc::clone(&deps.snippets),
             Arc::clone(&deps.clock),

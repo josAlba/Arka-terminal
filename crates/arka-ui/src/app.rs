@@ -10,9 +10,9 @@ use std::{
 
 use arka_application::{
     Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
-    GetKnownHostKeys, GetProfile, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace,
-    InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost,
-    SnippetView,
+    GetKnownHostKeys, GetProfile, GitCommit, GitDiff, GitFileChange, GitStage, GitStatus,
+    GitUnstage, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace,
+    ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost, SnippetView,
 };
 use arka_domain::{HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
@@ -49,6 +49,7 @@ pub struct ArkaApp {
     tabs: Vec<SessionTab>,
     active: Option<usize>,
     git: GitPanel,
+    changes: Option<ChangesPanel>,
     toast: Option<Toast>,
 }
 
@@ -62,6 +63,15 @@ struct SnippetPrompt {
     snippet: SnippetView,
     vars: Vec<String>,
     values: Vec<String>,
+}
+
+struct ChangesPanel {
+    root: String,
+    files: Vec<GitFileChange>,
+    selected: Option<String>,
+    diff: String,
+    message: String,
+    error: Option<String>,
 }
 
 /// What the git panel should inspect: a local path or a remote working copy.
@@ -241,6 +251,7 @@ impl ArkaApp {
             tabs: Vec::new(),
             active: None,
             git: GitPanel::default(),
+            changes: None,
             toast: None,
         };
         if let Some(target) = local_git_target(None) {
@@ -921,6 +932,7 @@ impl ArkaApp {
         }
 
         let mut open_root: Option<String> = None;
+        let mut open_changes: Option<String> = None;
         if let Some(context) = &self.git.context {
             match context.git() {
                 Some(git) => {
@@ -932,13 +944,21 @@ impl ArkaApp {
                     if let Some(head) = git.head() {
                         ui.label(RichText::new(head).small().color(theme::MUTED));
                     }
-                    if !remote
-                        && ui
+                    if !remote {
+                        if ui
+                            .small_button("Cambios")
+                            .on_hover_text("Ver diff, stage/unstage y commit")
+                            .clicked()
+                        {
+                            open_changes = Some(git.root().to_owned());
+                        }
+                        if ui
                             .small_button("Abrir editor")
                             .on_hover_text("Abre el repo con $VISUAL, $EDITOR o code")
                             .clicked()
-                    {
-                        open_root = Some(git.root().to_owned());
+                        {
+                            open_root = Some(git.root().to_owned());
+                        }
                     }
                 }
                 None => {
@@ -953,6 +973,9 @@ impl ArkaApp {
 
         if let Some(root) = open_root {
             self.open_in_editor(&root);
+        }
+        if let Some(root) = open_changes {
+            self.open_changes(&root);
         }
 
         if ui.small_button("↻").on_hover_text("Volver a detectar rama y estado").clicked() {
@@ -1182,6 +1205,203 @@ impl ArkaApp {
         self.render_snippet_delete_confirm(ctx);
         self.render_quick_connect(ctx);
         self.render_snippet_prompt(ctx);
+        self.render_changes(ctx);
+    }
+
+    fn open_changes(&mut self, root: &str) {
+        let mut panel = ChangesPanel {
+            root: root.to_owned(),
+            files: Vec::new(),
+            selected: None,
+            diff: String::new(),
+            message: String::new(),
+            error: None,
+        };
+        self.reload_changes(&mut panel, true);
+        self.changes = Some(panel);
+    }
+
+    fn reload_changes(&self, panel: &mut ChangesPanel, load_diff: bool) {
+        match self.application.dispatch(GitStatus { root: panel.root.clone() }) {
+            Ok(files) => {
+                panel.files = files;
+                if panel
+                    .selected
+                    .as_ref()
+                    .is_none_or(|selected| !panel.files.iter().any(|file| &file.path == selected))
+                {
+                    panel.selected = panel.files.first().map(|file| file.path.clone());
+                }
+                panel.error = None;
+            }
+            Err(error) => panel.error = Some(error.to_string()),
+        }
+        if load_diff {
+            self.load_changes_diff(panel);
+        }
+    }
+
+    fn load_changes_diff(&self, panel: &mut ChangesPanel) {
+        let Some(path) = panel.selected.clone() else {
+            panel.diff.clear();
+            return;
+        };
+        let staged =
+            panel.files.iter().find(|file| file.path == path).is_some_and(|file| file.staged);
+        match self.application.dispatch(GitDiff { root: panel.root.clone(), file: path, staged }) {
+            Ok(diff) => panel.diff = diff,
+            Err(error) => panel.error = Some(error.to_string()),
+        }
+    }
+
+    fn render_changes(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.changes.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut select = None;
+        let mut stage = None;
+        let mut unstage = None;
+        let mut commit = false;
+        let mut refresh = false;
+
+        egui::Window::new("Cambios")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(760.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&panel.root).small().monospace().color(theme::MUTED));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(240.0, 340.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("changes-files")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if panel.files.is_empty() {
+                                        ui.label(
+                                            RichText::new("sin cambios")
+                                                .small()
+                                                .color(theme::MUTED),
+                                        );
+                                    }
+                                    for file in &panel.files {
+                                        let marker = if file.staged { "●" } else { "○" };
+                                        let selected =
+                                            panel.selected.as_deref() == Some(file.path.as_str());
+                                        if ui
+                                            .selectable_label(
+                                                selected,
+                                                format!("{marker} {}", file.path),
+                                            )
+                                            .clicked()
+                                        {
+                                            select = Some(file.path.clone());
+                                        }
+                                        ui.label(
+                                            RichText::new(&file.status).small().color(theme::MUTED),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("changes-diff")
+                            .max_height(340.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let text = if panel.diff.is_empty() {
+                                    "sin diff para el archivo seleccionado"
+                                } else {
+                                    &panel.diff
+                                };
+                                ui.label(
+                                    RichText::new(text).monospace().small().color(theme::TEXT),
+                                );
+                            });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if let Some(path) = &panel.selected {
+                        if ui.button("Stage").clicked() {
+                            stage = Some(path.clone());
+                        }
+                        if ui.button("Unstage").clicked() {
+                            unstage = Some(path.clone());
+                        }
+                    }
+                    if ui.button("Refrescar").clicked() {
+                        refresh = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Mensaje de commit").small().color(theme::MUTED));
+                ui.add(
+                    egui::TextEdit::multiline(&mut panel.message)
+                        .hint_text("Describe el cambio")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                if ui.button("Commit").clicked() {
+                    commit = true;
+                }
+                if let Some(error) = &panel.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                }
+            });
+
+        if close {
+            self.changes = None;
+            return;
+        }
+        if let Some(path) = select {
+            panel.selected = Some(path);
+            self.load_changes_diff(&mut panel);
+        }
+        if let Some(path) = stage {
+            match self.application.dispatch(GitStage { root: panel.root.clone(), file: path }) {
+                Ok(()) => self.reload_changes(&mut panel, true),
+                Err(error) => panel.error = Some(error.to_string()),
+            }
+        }
+        if let Some(path) = unstage {
+            match self.application.dispatch(GitUnstage { root: panel.root.clone(), file: path }) {
+                Ok(()) => self.reload_changes(&mut panel, true),
+                Err(error) => panel.error = Some(error.to_string()),
+            }
+        }
+        if commit {
+            if panel.message.trim().is_empty() {
+                panel.error = Some("El mensaje de commit no puede estar vacío.".into());
+            } else {
+                match self.application.dispatch(GitCommit {
+                    root: panel.root.clone(),
+                    message: panel.message.clone(),
+                }) {
+                    Ok(_) => {
+                        panel.message.clear();
+                        self.reload_changes(&mut panel, true);
+                        self.info("Commit creado.");
+                    }
+                    Err(error) => panel.error = Some(error.to_string()),
+                }
+            }
+        }
+        if refresh {
+            self.reload_changes(&mut panel, true);
+        }
+        self.changes = Some(panel);
     }
 
     fn render_quick_connect(&mut self, ctx: &egui::Context) {

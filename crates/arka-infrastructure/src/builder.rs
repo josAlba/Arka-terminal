@@ -5,7 +5,7 @@ use std::{
 };
 
 use arka_application::{
-    Application, Dependencies, KnownHostsInspector, MetricsProbe, ProbeError,
+    Application, Dependencies, GitOperations, KnownHostsInspector, MetricsProbe, ProbeError,
     RemoteWorkspaceInspector, RepositoryError, SecretError, SshConfigImporter,
     SshConnectionManager, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, VaultStore,
     WorkspaceInspector,
@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::{
     clock::{SystemClock, UuidIds},
+    git_ops::CliGitOperations,
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
     instance_lock::{InstanceLock, InstanceLockError},
     known_hosts_info::FileKnownHostsInspector,
@@ -206,6 +207,8 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // Portable snapshot without secrets; the UI exports and imports this file.
     let vault: Arc<dyn VaultStore> =
         Arc::new(FileVaultStore::new(data_dir.join("vault-export.json")));
+    // Local status/diff/stage/commit; remote git stays read-only for now.
+    let git_ops: Arc<dyn GitOperations> = Arc::new(CliGitOperations);
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -222,6 +225,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         ssh_config,
         known_hosts,
         vault,
+        git_ops,
     });
 
     Ok(ArkaRuntime {

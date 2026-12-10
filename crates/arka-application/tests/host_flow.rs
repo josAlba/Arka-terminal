@@ -11,7 +11,8 @@ use std::{
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
     DeleteSnippet, Dependencies, DuplicateHost, ExportVault, GetHost, GetKnownHostKeys, GetProfile,
-    GetSession, HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault,
+    GetSession, GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError, GitStage, GitStatus,
+    GitUnstage, HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault,
     ImportedHost, InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector,
     ListHosts, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError,
     ProfileRepository, QuickConnect, RemoteAuth, RemoteWorkspaceInspector, RepositoryError,
@@ -342,6 +343,77 @@ impl KnownHostsInspector for FakeKnownHosts {
     }
 }
 
+/// In-memory git adapter. It records every call so the tests can assert the
+/// command layer forwards `root`, `file`, `staged` and the message unchanged.
+#[derive(Default)]
+struct FakeGitOps {
+    files: Mutex<Vec<GitFileChange>>,
+    diff: Mutex<String>,
+    diffs: Mutex<Vec<(String, String, bool)>>,
+    staged: Mutex<Vec<(String, String)>>,
+    unstaged: Mutex<Vec<(String, String)>>,
+    commits: Mutex<Vec<(String, String)>>,
+    failure: Mutex<Option<GitOpsError>>,
+}
+
+impl FakeGitOps {
+    fn set_files(&self, files: Vec<GitFileChange>) {
+        *self.files.lock().unwrap() = files;
+    }
+
+    fn set_diff(&self, diff: &str) {
+        *self.diff.lock().unwrap() = diff.to_owned();
+    }
+
+    fn fail_with(&self, error: GitOpsError) {
+        *self.failure.lock().unwrap() = Some(error);
+    }
+
+    fn fail_if_configured(&self) -> Result<(), GitOpsError> {
+        match self.failure.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl GitOperations for FakeGitOps {
+    fn status(&self, root: &str) -> Result<Vec<GitFileChange>, GitOpsError> {
+        self.fail_if_configured()?;
+        assert!(!root.is_empty(), "el comando debe llevar el root del repo");
+        Ok(self.files.lock().unwrap().clone())
+    }
+
+    fn diff(&self, root: &str, file: &str, staged: bool) -> Result<String, GitOpsError> {
+        self.fail_if_configured()?;
+        assert!(!root.is_empty(), "el comando debe llevar el root del repo");
+        assert!(!file.is_empty(), "el comando debe llevar la ruta del archivo");
+        self.diffs.lock().unwrap().push((root.to_owned(), file.to_owned(), staged));
+        Ok(self.diff.lock().unwrap().clone())
+    }
+
+    fn stage(&self, root: &str, file: &str) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.staged.lock().unwrap().push((root.to_owned(), file.to_owned()));
+        Ok(())
+    }
+
+    fn unstage(&self, root: &str, file: &str) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.unstaged.lock().unwrap().push((root.to_owned(), file.to_owned()));
+        Ok(())
+    }
+
+    fn commit(&self, root: &str, message: &str) -> Result<String, GitOpsError> {
+        self.fail_if_configured()?;
+        if message.trim().is_empty() {
+            return Err(GitOpsError::new("el mensaje de commit no puede estar vacío"));
+        }
+        self.commits.lock().unwrap().push((root.to_owned(), message.to_owned()));
+        Ok("abc1234".to_owned())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -357,6 +429,7 @@ struct Fixture {
     ssh_config: Arc<FakeSshConfig>,
     known_hosts: Arc<FakeKnownHosts>,
     vault: Arc<MemoryVault>,
+    git_ops: Arc<FakeGitOps>,
 }
 
 fn fixture() -> Fixture {
@@ -373,6 +446,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
     let remote = Arc::new(FakeRemoteInspector::default());
     let ssh_config = Arc::new(FakeSshConfig::default());
     let known_hosts = Arc::new(FakeKnownHosts::default());
+    let git_ops = Arc::new(FakeGitOps::default());
     let clock = Arc::new(FixedClock(DateTime::from_timestamp(1_700_000_000, 0).unwrap()));
     let ids = Arc::new(SequentialIds(AtomicU64::new(0)));
 
@@ -391,6 +465,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         ssh_config: ssh_config.clone(),
         known_hosts: known_hosts.clone(),
         vault: vault.clone(),
+        git_ops: git_ops.clone(),
     });
 
     Fixture {
@@ -404,6 +479,7 @@ fn fixture_with_vault(vault: Arc<MemoryVault>) -> Fixture {
         ssh_config,
         known_hosts,
         vault,
+        git_ops,
     }
 }
 
@@ -1352,6 +1428,109 @@ fn vault_import_without_a_document_returns_a_spanish_error() {
     match error {
         arka_application::ApplicationError::InvalidInput(message) => {
             assert!(message.contains("vault"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local git operations (ARK-602)
+// ---------------------------------------------------------------------------
+
+fn git_file(path: &str, status: &str, staged: bool) -> GitFileChange {
+    GitFileChange { path: path.into(), status: status.into(), staged }
+}
+
+#[test]
+fn git_status_returns_the_reported_changes() {
+    let fixture = fixture();
+    let changes =
+        vec![git_file("src/main.rs", "modificado", false), git_file("nuevo.txt", "añadido", true)];
+    fixture.git_ops.set_files(changes.clone());
+
+    let reported = fixture.app.dispatch(GitStatus { root: "/repo".into() }).unwrap();
+
+    assert_eq!(reported, changes);
+}
+
+#[test]
+fn git_diff_forwards_root_file_and_stage_flag() {
+    let fixture = fixture();
+    fixture.git_ops.set_diff("@@ -1 +1 @@\n-hola\n+adios\n");
+
+    let diff = fixture
+        .app
+        .dispatch(GitDiff { root: "/repo".into(), file: "src/main.rs".into(), staged: true })
+        .unwrap();
+
+    assert!(diff.contains("+adios"), "diff inesperado: {diff}");
+    assert_eq!(
+        fixture.git_ops.diffs.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), "src/main.rs".to_owned(), true)]
+    );
+}
+
+#[test]
+fn git_stage_and_unstage_are_delegated_with_the_file() {
+    let fixture = fixture();
+
+    fixture.app.dispatch(GitStage { root: "/repo".into(), file: "src/main.rs".into() }).unwrap();
+    fixture.app.dispatch(GitUnstage { root: "/repo".into(), file: "README.md".into() }).unwrap();
+
+    assert_eq!(
+        fixture.git_ops.staged.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), "src/main.rs".to_owned())]
+    );
+    assert_eq!(
+        fixture.git_ops.unstaged.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), "README.md".to_owned())]
+    );
+}
+
+#[test]
+fn git_commit_returns_the_output_and_records_the_message() {
+    let fixture = fixture();
+
+    let output = fixture
+        .app
+        .dispatch(GitCommit { root: "/repo".into(), message: "feat: nuevo archivo".into() })
+        .unwrap();
+
+    assert_eq!(output, "abc1234");
+    assert_eq!(
+        fixture.git_ops.commits.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), "feat: nuevo archivo".to_owned())]
+    );
+}
+
+#[test]
+fn git_commit_rejects_a_blank_message() {
+    let fixture = fixture();
+
+    let error = fixture
+        .app
+        .dispatch(GitCommit { root: "/repo".into(), message: "   ".into() })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("mensaje"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(fixture.git_ops.commits.lock().unwrap().is_empty(), "no se commitea en blanco");
+}
+
+#[test]
+fn git_errors_are_surfaced_as_spanish_application_errors() {
+    let fixture = fixture();
+    fixture.git_ops.fail_with(GitOpsError::new("no es un repositorio git"));
+
+    let error = fixture.app.dispatch(GitStatus { root: "/tmp".into() }).unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no es un repositorio"), "mensaje inesperado: {message}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }

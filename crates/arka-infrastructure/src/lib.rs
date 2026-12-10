@@ -17,6 +17,7 @@
 
 pub mod builder;
 pub mod clock;
+pub mod git_ops;
 pub mod host_key_prompt;
 pub mod instance_lock;
 pub mod known_hosts_info;
@@ -35,6 +36,7 @@ pub mod workspace;
 
 pub use builder::{bootstrap, ArkaRuntime, BootstrapError};
 pub use clock::{SystemClock, UuidIds};
+pub use git_ops::CliGitOperations;
 pub use host_key_prompt::{
     prompt_channel, HostKeyChallenge, HostKeyDecision, HostKeyPromptRequest, HostKeyPrompter,
     HostKeyStatus,

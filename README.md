@@ -13,7 +13,7 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
   keepalive y reconexión automática que reabre las pestañas.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
 - **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
-  local como en el host remoto.
+  local como en el host remoto; permite ver diff, stage/unstage y commit local.
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
 - **Secretos en el keyring del sistema** con fallback a `secrets.json` (`0600`,
   sin cifrar) y aviso de arranque si el keyring no está disponible.
