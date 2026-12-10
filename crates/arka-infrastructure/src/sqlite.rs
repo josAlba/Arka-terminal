@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard},
@@ -22,8 +23,14 @@ PRAGMA foreign_keys = ON;
 /// Ordered schema migrations. `MIGRATIONS[n - 1]` upgrades the database from
 /// version `n - 1` to version `n`. Append a new script to add a version; keep
 /// the existing entries untouched so older files can still be upgraded.
-const MIGRATIONS: &[&str] = &[
-    r#"
+enum Migration {
+    /// Plain SQL script, applied with `execute_batch`.
+    Sql(&'static str),
+    /// Rust step that normalizes host/snippet tags and host groups (v4).
+    NormalizeTagsAndGroups,
+}
+
+const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -59,11 +66,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_activity_at TEXT NOT NULL,
     closed_at        TEXT
 );
-"#,
-    r#"
+"#;
+
+const MIGRATION_V2: &str = r#"
 ALTER TABLE hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
-"#,
-    r#"
+"#;
+
+const MIGRATION_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS snippets (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -72,11 +81,17 @@ CREATE TABLE IF NOT EXISTS snippets (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
-"#,
+"#;
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::Sql(MIGRATION_V1),
+    Migration::Sql(MIGRATION_V2),
+    Migration::Sql(MIGRATION_V3),
+    Migration::NormalizeTagsAndGroups,
 ];
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -86,13 +101,30 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, RepositoryError> {
+        Self::open_with_passphrase(path, None)
+    }
+
+    /// Opens the database encrypted with SQLCipher, applying `PRAGMA key`
+    /// before any other statement.
+    ///
+    /// A wrong passphrase, or a database that is still plaintext, produces a
+    /// clear error and **never** moves the file aside: encryption failures are
+    /// not corruption and must not destroy or replace user data.
+    pub fn open_encrypted(path: &Path, passphrase: &str) -> Result<Self, RepositoryError> {
+        Self::open_with_passphrase(path, Some(passphrase))
+    }
+
+    fn open_with_passphrase(
+        path: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<Self, RepositoryError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| RepositoryError::new(error.to_string()))?;
         }
-        match Self::build(path, None) {
+        match Self::build(path, None, passphrase) {
             Ok(store) => Ok(store),
-            Err(failure) if failure.corrupt => Self::recover(path, failure.error),
+            Err(failure) if failure.corrupt => Self::recover(path, failure.error, passphrase),
             Err(failure) => Err(failure.error),
         }
     }
@@ -100,7 +132,7 @@ impl SqliteStore {
     pub fn in_memory() -> Result<Self, RepositoryError> {
         let conn = Connection::open_in_memory().map_err(db_error)?;
         let store = Self { conn: Mutex::new(conn), recovered_from: None };
-        store.init().map_err(OpenFailure::into_error)?;
+        store.init(false).map_err(OpenFailure::into_error)?;
         Ok(store)
     }
 
@@ -111,17 +143,38 @@ impl SqliteStore {
         self.recovered_from.as_deref()
     }
 
-    fn build(path: &Path, recovered_from: Option<PathBuf>) -> Result<Self, OpenFailure> {
+    fn build(
+        path: &Path,
+        recovered_from: Option<PathBuf>,
+        passphrase: Option<&str>,
+    ) -> Result<Self, OpenFailure> {
+        // A plaintext database cannot be opened with SQLCipher: refuse before
+        // touching a single byte so the original file stays intact.
+        if passphrase.is_some() && is_plaintext_database(path) {
+            return Err(OpenFailure::other(RepositoryError::new(format!(
+                "la base de datos {} está en texto plano y database_encryption está activado; \
+                 desactiva el cifrado o migra la base de datos antes de continuar.",
+                path.display()
+            ))));
+        }
         // File databases are copied before any migration changes them. A brand
         // new or empty file, and unreadable (likely corrupt) files, are skipped
         // here: recovery owns the backup for the latter.
-        migration_backup(path).map_err(OpenFailure::other)?;
-        let conn = Connection::open(path).map_err(OpenFailure::from_rusqlite)?;
+        migration_backup(path, passphrase).map_err(OpenFailure::other)?;
+        let conn =
+            Connection::open(path).map_err(|error| OpenFailure::from_rusqlite(error, false))?;
+        if let Some(passphrase) = passphrase {
+            apply_key(&conn, passphrase)?;
+            // SQLCipher defers key validation until the first read; force it
+            // now so a wrong passphrase fails here with a clear message.
+            validate_key(&conn)?;
+        }
+        let encrypted = passphrase.is_some();
         let store = Self { conn: Mutex::new(conn), recovered_from };
         // The database may contain host metadata and secrets references, so it
         // is only readable by the owner.
         restrict_permissions(path, 0o600).map_err(OpenFailure::other)?;
-        store.init()?;
+        store.init(encrypted)?;
         // WAL mode creates `<db>-wal` and `<db>-shm`; harden them when SQLite
         // materialised them during schema setup.
         for suffix in ["-wal", "-shm"] {
@@ -138,7 +191,11 @@ impl SqliteStore {
     /// Moves the corrupt database and its sidecars aside, then creates a fresh
     /// database at the original path. The failed connection is already dropped
     /// before this runs, so the files can be renamed.
-    fn recover(path: &Path, cause: RepositoryError) -> Result<Self, RepositoryError> {
+    fn recover(
+        path: &Path,
+        cause: RepositoryError,
+        passphrase: Option<&str>,
+    ) -> Result<Self, RepositoryError> {
         let backup = unique_backup_path(path)?;
         std::fs::rename(path, &backup).map_err(|error| {
             RepositoryError::new(format!(
@@ -166,16 +223,17 @@ impl SqliteStore {
             cause.0,
             backup.display()
         );
-        Self::build(path, Some(backup)).map_err(OpenFailure::into_error)
+        Self::build(path, Some(backup), passphrase).map_err(OpenFailure::into_error)
     }
 
-    fn init(&self) -> Result<(), OpenFailure> {
+    fn init(&self, encrypted: bool) -> Result<(), OpenFailure> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| OpenFailure::other(RepositoryError::new("conexión SQLite bloqueada")))?;
-        conn.execute_batch(PRAGMAS).map_err(OpenFailure::from_rusqlite)?;
-        migrate(&conn)
+        conn.execute_batch(PRAGMAS)
+            .map_err(|error| OpenFailure::from_rusqlite(error, encrypted))?;
+        migrate(&conn, encrypted)
     }
 
     /// Best-effort WAL checkpoint on startup (ARK-704).
@@ -212,17 +270,22 @@ impl SqliteStore {
 
 /// Open-time error tagged with whether it signals corruption that recovery can
 /// repair by moving the file aside.
+#[derive(Debug)]
 struct OpenFailure {
     error: RepositoryError,
     corrupt: bool,
 }
 
 impl OpenFailure {
-    fn from_rusqlite(error: rusqlite::Error) -> Self {
-        let corrupt = matches!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
-        ) || error.to_string().contains("file is not a database");
+    fn from_rusqlite(error: rusqlite::Error, encrypted: bool) -> Self {
+        // An encrypted database reports `NotADatabase` both for a wrong key and
+        // for real corruption. Never auto-recover (move aside) in that case:
+        // the user must fix the passphrase.
+        let corrupt = !encrypted
+            && (matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            ) || error.to_string().contains("file is not a database"));
         Self { error: RepositoryError::new(error.to_string()), corrupt }
     }
 
@@ -235,16 +298,56 @@ impl OpenFailure {
     }
 }
 
+/// First 16 bytes of an unencrypted SQLite database.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// Whether the file starts with the plaintext SQLite header.
+///
+/// A brand-new or empty file is not considered plaintext; a missing file is
+/// not either.
+fn is_plaintext_database(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    matches!(file.read_exact(&mut header), Ok(()) if &header == SQLITE_HEADER)
+}
+
+/// Applies the SQLCipher key as the very first statement on the connection.
+fn apply_key(conn: &Connection, passphrase: &str) -> Result<(), OpenFailure> {
+    // `pragma_update` quotes and escapes the value, so a passphrase containing
+    // quotes cannot break out of the statement.
+    conn.pragma_update(None, "key", passphrase).map_err(|error| {
+        OpenFailure::other(RepositoryError::new(format!(
+            "no se pudo aplicar la clave de cifrado a la base de datos: {error}"
+        )))
+    })
+}
+
+/// Forces SQLCipher to validate the key with a read before trusting it.
+fn validate_key(conn: &Connection) -> Result<(), OpenFailure> {
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
+        .map_or_else(
+            |error| {
+                Err(OpenFailure::other(RepositoryError::new(format!(
+                "no se pudo descifrar la base de datos: la passphrase es incorrecta o el archivo \
+                 no está cifrado (detalle: {error})."
+            ))))
+            },
+            |_| Ok(()),
+        )
+}
+
 /// Brings the database schema up to [`CURRENT_SCHEMA_VERSION`].
 ///
 /// Databases written by older builds have `user_version = 0` but already
 /// contain the tables; the first migration only runs `CREATE TABLE IF NOT
 /// EXISTS`, so their rows are preserved. A file from a newer build is refused
 /// instead of being silently downgraded.
-fn migrate(conn: &Connection) -> Result<(), OpenFailure> {
+fn migrate(conn: &Connection, encrypted: bool) -> Result<(), OpenFailure> {
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(OpenFailure::from_rusqlite)?;
+        .map_err(|error| OpenFailure::from_rusqlite(error, encrypted))?;
 
     if version > CURRENT_SCHEMA_VERSION {
         return Err(OpenFailure::other(RepositoryError::new(format!(
@@ -256,20 +359,91 @@ fn migrate(conn: &Connection) -> Result<(), OpenFailure> {
     let mut current = version;
     while current < CURRENT_SCHEMA_VERSION {
         let target = current + 1;
-        let script = MIGRATIONS.get(target as usize - 1).ok_or_else(|| {
+        let migration = MIGRATIONS.get(target as usize - 1).ok_or_else(|| {
             OpenFailure::other(RepositoryError::new(format!(
                 "falta la migración de esquema a la versión {target}"
             )))
         })?;
-        conn.execute_batch(script).map_err(OpenFailure::from_rusqlite)?;
+        match migration {
+            Migration::Sql(script) => conn
+                .execute_batch(script)
+                .map_err(|error| OpenFailure::from_rusqlite(error, encrypted))?,
+            Migration::NormalizeTagsAndGroups => normalize_tags_and_groups(conn)?,
+        }
         current = target;
     }
 
     if current != version {
         conn.execute_batch(&format!("PRAGMA user_version = {current}"))
-            .map_err(OpenFailure::from_rusqlite)?;
+            .map_err(|error| OpenFailure::from_rusqlite(error, encrypted))?;
     }
     Ok(())
+}
+
+/// Normalizes stored tags and groups (schema v4, ARK-709).
+///
+/// `tags` accepts both the current JSON array and the legacy comma-separated
+/// text. It trims each value, drops a leading `#`, removes empty entries and
+/// deduplicates preserving the first occurrence. `group_name` is trimmed and
+/// an empty group becomes `NULL`.
+fn normalize_tags_and_groups(conn: &Connection) -> Result<(), OpenFailure> {
+    for table in ["hosts", "snippets"] {
+        let rows: Vec<(String, String)> = {
+            let mut statement = conn
+                .prepare(&format!("SELECT id, tags FROM {table}"))
+                .map_err(|error| OpenFailure::from_rusqlite(error, false))?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|error| OpenFailure::from_rusqlite(error, false))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| OpenFailure::from_rusqlite(error, false))?;
+            rows
+        };
+        for (id, raw) in rows {
+            let normalized = serde_json::to_string(&normalize_tags(&raw)).map_err(|error| {
+                OpenFailure::other(RepositoryError::new(format!(
+                    "no se pudieron serializar los tags de {table}: {error}"
+                )))
+            })?;
+            conn.execute(
+                &format!("UPDATE {table} SET tags = ?1 WHERE id = ?2"),
+                params![normalized, id],
+            )
+            .map_err(|error| OpenFailure::from_rusqlite(error, false))?;
+        }
+    }
+    conn.execute(
+        "UPDATE hosts SET group_name = NULLIF(trim(group_name), '') WHERE group_name IS NOT NULL",
+        [],
+    )
+    .map_err(|error| OpenFailure::from_rusqlite(error, false))?;
+    Ok(())
+}
+
+/// Parses a stored tags value into a clean, de-duplicated list.
+///
+/// Accepts a JSON array (`["prod","web"]`) or legacy comma-separated text
+/// (`prod, web`). This same parser is used when reading rows, so unmigrated
+/// rows keep working.
+fn normalize_tags(raw: &str) -> Vec<String> {
+    let candidates: Vec<String> = match serde_json::from_str::<Vec<serde_json::Value>>(raw.trim()) {
+        Ok(values) => {
+            values.into_iter().filter_map(|value| value.as_str().map(str::to_owned)).collect()
+        }
+        Err(_) => raw.split(',').map(str::to_owned).collect(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut tags = Vec::new();
+    for candidate in candidates {
+        let tag = candidate.trim().trim_start_matches('#');
+        if tag.is_empty() {
+            continue;
+        }
+        if seen.insert(tag.to_owned()) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
 }
 
 /// Appends a SQLite sidecar suffix (`-wal`, `-shm`) to the database path.
@@ -365,8 +539,11 @@ fn copy_database_files(source: &Path, destination: &Path) -> Result<(), Reposito
 /// Reads `PRAGMA user_version` through a short-lived connection. `None` means
 /// the file could not be read as a database; the corruption recovery path is
 /// responsible for preserving it in that case.
-fn read_schema_version(path: &Path) -> Option<u32> {
+fn read_schema_version(path: &Path, passphrase: Option<&str>) -> Option<u32> {
     let conn = Connection::open(path).ok()?;
+    if let Some(passphrase) = passphrase {
+        conn.pragma_update(None, "key", passphrase).ok()?;
+    }
     conn.query_row("PRAGMA user_version", [], |row| row.get(0)).ok()
 }
 
@@ -376,14 +553,17 @@ fn read_schema_version(path: &Path) -> Option<u32> {
 /// A missing or zero-length file is a brand new database and needs no backup.
 /// An unreadable file is treated as corrupt: recovery moves it aside instead,
 /// so no `.bak-v*` file is created and the two backup schemes never collide.
-fn migration_backup(path: &Path) -> Result<Option<PathBuf>, RepositoryError> {
+fn migration_backup(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Option<PathBuf>, RepositoryError> {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Ok(None);
     };
     if metadata.len() == 0 {
         return Ok(None);
     }
-    let Some(version) = read_schema_version(path) else {
+    let Some(version) = read_schema_version(path, passphrase) else {
         return Ok(None);
     };
     if version >= CURRENT_SCHEMA_VERSION {
@@ -766,8 +946,7 @@ impl RawHost {
                 )));
             }
         };
-        let tags: Vec<String> = serde_json::from_str(&self.tags)
-            .map_err(|error| RepositoryError::new(format!("tags inválidos: {error}")))?;
+        let tags = normalize_tags(&self.tags);
         Host::restore(
             HostId::from_str(&self.id).map_err(|error| RepositoryError::new(error.to_string()))?,
             self.name,
@@ -916,8 +1095,7 @@ impl RawSnippet {
     }
 
     fn into_snippet(self) -> Result<Snippet, RepositoryError> {
-        let tags: Vec<String> = serde_json::from_str(&self.tags)
-            .map_err(|error| RepositoryError::new(format!("tags inválidos: {error}")))?;
+        let tags = normalize_tags(&self.tags);
         Snippet::restore(
             SnippetId::from_str(&self.id)
                 .map_err(|error| RepositoryError::new(error.to_string()))?,
@@ -1238,7 +1416,7 @@ mod tests {
         {
             // Database as written by schema v1: no `favorite` column yet.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
             conn.execute_batch("PRAGMA user_version = 1;").unwrap();
             conn.execute(
                 "INSERT INTO hosts
@@ -1341,7 +1519,7 @@ mod tests {
             // Reproduce a database written by the pre-migration code: version 0,
             // only the original tables and `hosts` without the `favorite` column.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
             conn.execute_batch("PRAGMA user_version = 0;").unwrap();
             conn.execute(
                 "INSERT INTO hosts
@@ -1443,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn version_two_database_migrates_to_version_three_preserving_hosts() {
+    fn version_two_database_migrates_to_current_schema_preserving_hosts() {
         let path = temp_path("v2");
         cleanup(&path);
         let host_id = HostId::new();
@@ -1451,8 +1629,8 @@ mod tests {
             // Database as written by schema v2: hosts (with favorite) and no
             // `snippets` table yet.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(MIGRATIONS[0]).unwrap();
-            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
             conn.execute_batch("PRAGMA user_version = 2;").unwrap();
             conn.execute(
                 "INSERT INTO hosts
@@ -1464,7 +1642,7 @@ mod tests {
         }
         let backups = {
             let store = SqliteStore::open(&path).unwrap();
-            assert_eq!(schema_version(&store), 3);
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
             let host = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
             assert_eq!(host.name(), "Prod");
             assert!(host.is_favorite(), "la migración no debe perder el flag favorito");
@@ -1566,5 +1744,207 @@ mod tests {
 
         assert_eq!(store.apply_retention(0).unwrap(), 0);
         assert_eq!(session_count(&store), 1);
+    }
+
+    #[test]
+    fn normalize_tags_accepts_json_and_comma_separated_values() {
+        assert_eq!(
+            normalize_tags(r##"["prod", " web ", "prod", "", "#ops"]"##),
+            vec!["prod".to_owned(), "web".to_owned(), "ops".to_owned()]
+        );
+        assert_eq!(
+            normalize_tags(" prod, web ,prod,,  #ops "),
+            vec!["prod".to_owned(), "web".to_owned(), "ops".to_owned()]
+        );
+        assert!(normalize_tags("").is_empty());
+        assert!(normalize_tags("   ,  , ").is_empty());
+        assert!(normalize_tags("[]").is_empty());
+    }
+
+    #[test]
+    fn encrypted_database_roundtrips_with_the_key() {
+        let path = temp_path("encrypted");
+        cleanup(&path);
+        let host_id;
+        {
+            let store = SqliteStore::open_encrypted(&path, "clave-secreta").unwrap();
+            let saved = host();
+            host_id = saved.id();
+            HostRepository::save(&store, &saved).unwrap();
+        }
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() >= 16);
+        assert_ne!(
+            &bytes[..16],
+            SQLITE_HEADER,
+            "el archivo no debe tener cabecera SQLite en claro"
+        );
+
+        {
+            let store = SqliteStore::open_encrypted(&path, "clave-secreta").unwrap();
+            let loaded = HostRepository::find_by_id(&store, host_id).unwrap().unwrap();
+            assert_eq!(loaded.name(), "Prod");
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn wrong_passphrase_fails_without_moving_the_database() {
+        let path = temp_path("wrong-key");
+        cleanup(&path);
+        {
+            let store = SqliteStore::open_encrypted(&path, "clave-secreta").unwrap();
+            HostRepository::save(&store, &host()).unwrap();
+        }
+
+        let Err(error) = SqliteStore::open_encrypted(&path, "clave-incorrecta") else {
+            panic!("se esperaba un error con una passphrase incorrecta");
+        };
+        assert!(
+            error.to_string().contains("descifrar") || error.to_string().contains("passphrase"),
+            "mensaje inesperado: {error}"
+        );
+        assert!(backups_of(&path).is_empty(), "una clave incorrecta no es corrupción");
+        assert!(migration_backups_of(&path).is_empty());
+
+        // The data is still there with the right key.
+        let store = SqliteStore::open_encrypted(&path, "clave-secreta").unwrap();
+        assert_eq!(HostRepository::list(&store).unwrap().len(), 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn plaintext_database_cannot_be_opened_with_encryption_enabled() {
+        let path = temp_path("plaintext-vs-encryption");
+        cleanup(&path);
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            HostRepository::save(&store, &host()).unwrap();
+        }
+        let original = std::fs::read(&path).unwrap();
+
+        let Err(error) = SqliteStore::open_encrypted(&path, "clave-secreta") else {
+            panic!("se esperaba un error al cifrar una base de datos en texto plano");
+        };
+        assert!(error.to_string().contains("texto plano"), "mensaje inesperado: {error}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "los bytes originales no deben cambiar"
+        );
+        assert!(backups_of(&path).is_empty(), "no debe tratarse como corrupción");
+
+        // The plaintext database keeps working when encryption is disabled.
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(HostRepository::list(&store).unwrap().len(), 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn version_three_migration_normalizes_tags_and_groups() {
+        let path = temp_path("v3-tags");
+        cleanup(&path);
+        let host_a = HostId::new();
+        let host_b = HostId::new();
+        let snippet_id = SnippetId::new();
+        let now = Utc::now().to_rfc3339();
+        {
+            // Database as written by schema v3: comma-separated tags and
+            // untrimmed group names.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
+                 VALUES (?1, 'A', 'a.example.com', 22, 'deploy', 'agent', NULL, ' prod, web ,prod,,  #ops ', '  AWS  ', 0, ?2, ?2)",
+                params![host_a.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
+                 VALUES (?1, 'B', 'b.example.com', 22, 'deploy', 'agent', NULL, '[]', '   ', 0, ?2, ?2)",
+                params![host_b.to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snippets (id, name, command, tags, created_at, updated_at)
+                 VALUES (?1, 'S', 'pwd', ' ops , ops , ,k8s ', ?2, ?2)",
+                params![snippet_id.to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let backups = {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+
+            let a = HostRepository::find_by_id(&store, host_a).unwrap().unwrap();
+            assert_eq!(a.tags().collect::<Vec<_>>(), vec!["ops", "prod", "web"]);
+            assert_eq!(a.group(), Some("AWS"));
+
+            let b = HostRepository::find_by_id(&store, host_b).unwrap().unwrap();
+            assert!(b.tags().next().is_none(), "sin tags no debe quedar una lista vacía sucia");
+            assert_eq!(b.group(), None, "un grupo en blanco debe quedar en NULL");
+
+            let snippet = SnippetRepository::find_by_id(&store, snippet_id).unwrap().unwrap();
+            assert_eq!(snippet.tags(), &["k8s".to_owned(), "ops".to_owned()]);
+
+            let raw: String = store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT tags FROM hosts WHERE id = ?1",
+                    params![host_a.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw, r#"["prod","web","ops"]"#);
+
+            // Running the normalization again must not change anything.
+            let conn = store.connection().unwrap();
+            normalize_tags_and_groups(&conn).unwrap();
+            let raw_again: String = conn
+                .query_row(
+                    "SELECT tags FROM hosts WHERE id = ?1",
+                    params![host_a.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_again, raw, "la normalización debe ser idempotente");
+
+            migration_backups_of(&path)
+        };
+
+        assert_eq!(backups.len(), 1, "la migración v3→v4 debe crear un respaldo");
+        let name = backups[0].file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(name.contains(".bak-v3-"), "nombre de respaldo inesperado: {name}");
+
+        remove_backups(&backups);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn rows_with_legacy_comma_tags_are_still_read() {
+        let store = store();
+        let id = HostId::new();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at)
+                 VALUES (?1, 'Old', 'old.example.com', 22, 'deploy', 'agent', NULL, 'uno, dos ,uno', '  Ops ', 0, ?2, ?2)",
+                params![id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+
+        let host = HostRepository::find_by_id(&store, id).unwrap().unwrap();
+        assert_eq!(host.tags().collect::<Vec<_>>(), vec!["dos", "uno"]);
+        assert_eq!(host.group(), Some("Ops"), "el dominio recorta el grupo al leerlo");
     }
 }

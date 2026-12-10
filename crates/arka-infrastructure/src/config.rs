@@ -64,6 +64,10 @@ pub struct ArkaConfig {
     /// fallback. The passphrase itself is never stored here; it comes from
     /// `ARKA_SECRETS_PASSPHRASE` or `ARKA_SECRETS_PASSPHRASE_FILE`.
     pub secrets_encryption: Option<String>,
+    /// `"sqlcipher"` enables SQLCipher at-rest encryption of the database.
+    /// It shares the passphrase with `secrets_encryption`, which is never
+    /// stored here.
+    pub database_encryption: Option<String>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -94,6 +98,10 @@ pub struct ResolvedConfig {
     /// Whether `secrets.json` must be encrypted at rest. Only `"passphrase"`
     /// enables it; the passphrase is read from the environment at bootstrap.
     pub secrets_encryption: bool,
+    /// Whether the database must be encrypted at rest with SQLCipher. Only
+    /// `"sqlcipher"` enables it; it shares the passphrase with
+    /// `secrets_encryption`.
+    pub database_encryption: bool,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -161,6 +169,8 @@ pub fn resolve_with(
 
     let secrets_encryption =
         normalize_secrets_encryption(config.secrets_encryption.as_deref(), &mut warnings);
+    let database_encryption =
+        normalize_database_encryption(config.database_encryption.as_deref(), &mut warnings);
 
     let raw_metrics = config.metrics_interval_seconds.unwrap_or(DEFAULT_METRICS_INTERVAL_SECONDS);
     let metrics_interval_seconds =
@@ -180,6 +190,7 @@ pub fn resolve_with(
         portable,
         data_dir,
         secrets_encryption,
+        database_encryption,
         source,
         warnings,
     }
@@ -196,6 +207,23 @@ fn normalize_secrets_encryption(raw: Option<&str>, warnings: &mut Vec<String>) -
             warnings.push(format!(
                 "valor inválido para secrets_encryption en {CONFIG_FILE_NAME}: '{other}' (use \
                  \"passphrase\"); se desactiva el cifrado de secrets.json."
+            ));
+            false
+        }
+    }
+}
+
+/// Only the `"sqlcipher"` strategy is supported: it encrypts the database with
+/// the same passphrase used for `secrets.json`. Anything else warns and leaves
+/// database encryption disabled.
+fn normalize_database_encryption(raw: Option<&str>, warnings: &mut Vec<String>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("sqlcipher") => true,
+        Some(other) => {
+            warnings.push(format!(
+                "valor inválido para database_encryption en {CONFIG_FILE_NAME}: '{other}' (use \
+                 \"sqlcipher\"); se desactiva el cifrado de la base de datos."
             ));
             false
         }
@@ -292,8 +320,33 @@ mod tests {
         assert_eq!(config.ssh_host_key_policy, None);
         assert!(!config.portable);
         assert!(!config.secrets_encryption, "el cifrado está desactivado por defecto");
+        assert!(!config.database_encryption, "el cifrado de la DB está desactivado por defecto");
         assert_eq!(config.source, None);
         assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn database_encryption_accepts_sqlcipher_case_insensitive() {
+        let (base, cwd) =
+            with_config("database-encryption", r#"{"database_encryption": "SQLCipher"}"#);
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(config.database_encryption);
+        assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_database_encryption_warns_and_stays_disabled() {
+        let (base, cwd) =
+            with_config("database-encryption-bad", r#"{"database_encryption": "aes"}"#);
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(!config.database_encryption);
+        assert_eq!(config.warnings.len(), 1);
+        assert!(config.warnings[0].contains("database_encryption"));
+        assert!(config.warnings[0].contains("sqlcipher"));
     }
 
     #[test]

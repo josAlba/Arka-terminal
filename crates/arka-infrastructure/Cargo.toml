@@ -14,7 +14,11 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-rusqlite = { version = "0.43", features = ["bundled"] }
+# `bundled-sqlcipher` compiles SQLCipher (SQLite + encryption) so the database
+# can be optionally encrypted with a passphrase (ARK-703). The vendored OpenSSL
+# keeps the build self-contained; opening a plaintext database without a key
+# keeps the previous behavior.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 russh = "0.66"
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }

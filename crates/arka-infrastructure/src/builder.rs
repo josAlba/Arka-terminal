@@ -93,6 +93,22 @@ fn startup_warnings(recovered: Option<&Path>, keyring_available: Option<bool>) -
     warnings
 }
 
+/// Returns the key to open the database with, or fails fast when encryption is
+/// enabled but no passphrase was configured.
+fn database_key(enabled: bool, passphrase: Option<&str>) -> Result<Option<&str>, SecretError> {
+    if !enabled {
+        return Ok(None);
+    }
+    passphrase.map(Some).ok_or_else(|| {
+        SecretError::new(format!(
+            "el cifrado de la base de datos está activado (database_encryption = \"sqlcipher\") \
+             pero no se encontró la passphrase: define {} o {}.",
+            crate::secrets::PASSPHRASE_ENV,
+            crate::secrets::PASSPHRASE_FILE_ENV
+        ))
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 enum BackendRoute {
     Local,
@@ -178,7 +194,23 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     let data_dir = ensure_data_dir_at(&config.data_dir)?;
     // Refuse a second writer before opening the database.
     let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
-    let store = Arc::new(SqliteStore::open(&data_dir.join("arka.db"))?);
+    // The database and the `secrets.json` fallback share one passphrase. It is
+    // resolved once here; parsing only happens when some encryption is on, so a
+    // stale passphrase variable never breaks a plaintext setup.
+    let passphrase = if config.database_encryption || config.secrets_encryption {
+        let direct = std::env::var(crate::secrets::PASSPHRASE_ENV).ok();
+        let file = std::env::var(crate::secrets::PASSPHRASE_FILE_ENV).ok().map(PathBuf::from);
+        crate::secrets::resolve_passphrase(direct.as_deref(), file.as_deref())?
+    } else {
+        None
+    };
+    let database_path = data_dir.join("arka.db");
+    let database_key =
+        database_key(config.database_encryption, passphrase.as_ref().map(|value| value.as_str()))?;
+    let store = match database_key {
+        Some(key) => Arc::new(SqliteStore::open_encrypted(&database_path, key)?),
+        None => Arc::new(SqliteStore::open(&database_path)?),
+    };
     // At-rest encryption is opt-in. When it is enabled, bootstrap fails fast
     // if no passphrase is available instead of persisting plaintext.
     let encryption = {
@@ -344,5 +376,24 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("recuper"));
         assert!(warnings[1].contains("keyring"));
+    }
+
+    #[test]
+    fn database_encryption_without_passphrase_fails_with_a_clear_message() {
+        let error = database_key(true, None).expect_err("sin passphrase debe fallar");
+        let message = error.to_string();
+        assert!(message.contains("database_encryption"), "mensaje inesperado: {message}");
+        assert!(message.contains("passphrase"), "mensaje inesperado: {message}");
+        assert!(message.contains("ARKA_SECRETS_PASSPHRASE"));
+    }
+
+    #[test]
+    fn database_encryption_is_optional() {
+        assert_eq!(database_key(false, None).unwrap(), None, "desactivado no necesita clave");
+        assert_eq!(
+            database_key(true, Some("clave")).unwrap(),
+            Some("clave"),
+            "activado devuelve la passphrase"
+        );
     }
 }

@@ -18,7 +18,9 @@ Ejemplo completo:
   "metrics_interval_seconds": 2,
   "history_retention_days": 30,
   "portable": false,
-  "data_dir": null
+  "data_dir": null,
+  "secrets_encryption": null,
+  "database_encryption": null
 }
 ```
 
@@ -34,6 +36,7 @@ defecto.
 | `portable` | booleano | Guarda los datos en `./arka-data`. |
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
 | `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
+| `database_encryption` | `"sqlcipher"` | Cifra la base de datos SQLite con SQLCipher (sin distinguir mayúsculas). Comparte la passphrase con `secrets_encryption`. |
 
 ## Variables de entorno
 
@@ -68,6 +71,9 @@ orden:
 3. Si no hay ninguna de las dos, Arka **no arranca** cuando el cifrado está
    activado, en lugar de escribir secretos en claro.
 
+La misma passphrase se reutiliza para la base de datos cuando activas
+`database_encryption` (ver más abajo); no hay una variable separada.
+
 Formato del archivo cifrado (permisos `0600`, escritura atómica con `rename`):
 
 ```json
@@ -101,6 +107,52 @@ Limitaciones actuales:
 - No existe comando de migración/rotación. Cambiar la passphrase obliga a
   volver a introducir las contraseñas (o a borrar `secrets.json`), porque el
   archivo anterior deja de poder descifrarse con la nueva.
+
+## Cifrado en reposo de la base de datos
+
+El cifrado de SQLite es opcional y usa **SQLCipher** compilado dentro del
+binario (con OpenSSL vendorizado), así que no hace falta instalar nada aparte.
+Se activa en `config.json`:
+
+```json
+{ "database_encryption": "sqlcipher" }
+```
+
+- El valor no distingue mayúsculas (`sqlcipher`, `SQLCipher`, …). Cualquier otro
+  valor desactiva el cifrado y muestra un aviso.
+- Comparte la **misma passphrase** que `secrets_encryption`, resuelta desde
+  `ARKA_SECRETS_PASSPHRASE` o `ARKA_SECRETS_PASSPHRASE_FILE`. Cambiar una
+  variable afecta a ambos.
+- Si el cifrado está activado y no hay passphrase, Arka **no arranca**: muestra
+  un error en español en lugar de crear o abrir una base en claro.
+- Con el cifrado activado, Arka aplica `PRAGMA key` antes de cualquier otra
+  sentencia y valida la clave con una lectura temprana. Una passphrase
+  incorrecta falla con un mensaje claro y **nunca mueve ni reemplaza** el
+  archivo: una clave mala no es corrupción.
+- Desactivado (por defecto), el comportamiento es el de siempre: base SQLite en
+  claro con permisos `0600`.
+
+Bases de datos existentes en texto plano:
+
+- Activar `database_encryption` sobre una base ya creada **no la cifra**. Arka
+  falla al arrancar con un error que lo explica y deja el archivo intacto.
+- Todavía **no hay herramienta de rekey/migración**. Para empezar cifrado usa un
+  directorio de datos nuevo (`ARKA_DATA_DIR` o `data_dir`), aceptando que el
+  historial anterior queda en la base antigua.
+- Tampoco se puede desactivar el cifrado sobre una base ya cifrada: Arka no
+  puede leerla y la conservará como respaldo antes de crear una nueva en claro.
+  Mantén la configuración y la passphrase.
+
+Respaldos:
+
+- Los respaldos previos a una migración (`<db>.bak-v<versión>-<epoch>`) y los de
+  recuperación (`<db>.corrupt-<epoch>`) son copias byte a byte del archivo.
+  Si la base está cifrada, **el respaldo también lo está**: necesita la misma
+  passphrase para abrirse.
+- Los sidecars WAL/SHM (`-wal`, `-shm`) también se copian y se cifran con la
+  base cuando SQLCipher está activo.
+- Guarda la passphrase: sin ella, ni la base ni sus respaldos se pueden
+  descifrar. Arka no la almacena.
 
 ## Modo portable
 
