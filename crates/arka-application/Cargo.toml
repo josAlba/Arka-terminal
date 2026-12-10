@@ -17,3 +17,8 @@ zeroize = "1"
 [dev-dependencies]
 proptest = "1"
 uuid.workspace = true
+criterion = "0.5"
+
+[[bench]]
+name = "osc7"
+harness = false
