@@ -12,7 +12,7 @@ use arka_application::{
     Application, CollectMetrics, KnownHostKeyView, Osc133Event, Osc133Parser, Osc7Parser,
     ProfileView, ResizeSession, TerminalEvent, WriteToSession,
 };
-use arka_domain::{HostId, ServerMetrics, SessionId};
+use arka_domain::{HostId, ServerMetrics, SessionId, TopProcess};
 use egui::{
     Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Key, Layout, Modifiers, Pos2,
     Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
@@ -422,6 +422,9 @@ pub struct MetricsState {
     pub latest: Option<ServerMetrics>,
     pub error: Option<String>,
     pub history: Vec<f32>,
+    /// Wall-clock capture time of each entry in `history`, kept in sync so the
+    /// sparkline tooltip can label the samples.
+    pub history_times: Vec<chrono::DateTime<chrono::Utc>>,
     pub pending: bool,
     rx: Option<Receiver<Result<ServerMetrics, String>>>,
     last_poll: Option<Instant>,
@@ -441,9 +444,12 @@ impl MetricsState {
     }
 
     fn record(&mut self, metrics: ServerMetrics) {
+        let captured_at = metrics.captured_at();
         self.history.push(metrics.cpu_percent());
+        self.history_times.push(captured_at);
         if self.history.len() > 60 {
             self.history.remove(0);
+            self.history_times.remove(0);
         }
         self.latest = Some(metrics);
         self.error = None;
@@ -1861,13 +1867,7 @@ impl SessionTab {
                 ui.add_space(6.0);
             }
 
-            metric_card(
-                ui,
-                "LATENCIA",
-                &format_latency(metrics.latency_ms()),
-                latency_quality(metrics.latency_ms()),
-                latency_color(metrics.latency_ms()),
-            );
+            latency_card(ui, metrics.latency_ms());
             ui.add_space(6.0);
 
             if let Some(load) = metrics.load_average() {
@@ -1893,28 +1893,64 @@ impl SessionTab {
                 ui.add_space(6.0);
             }
 
-            if let (Some(rx), Some(tx)) = (metrics.network_rx_human(), metrics.network_tx_human()) {
+            let rx_rate = metrics.network_rx_rate_human();
+            let tx_rate = metrics.network_tx_rate_human();
+            let read_rate = metrics.disk_read_rate_human();
+            let write_rate = metrics.disk_write_rate_human();
+            let rx_total = metrics.network_rx_human();
+            let tx_total = metrics.network_tx_human();
+            let has_rates = rx_rate.is_some()
+                || tx_rate.is_some()
+                || read_rate.is_some()
+                || write_rate.is_some();
+            if has_rates || (rx_total.is_some() && tx_total.is_some()) {
                 egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("RED").small().color(theme::MUTED));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if has_rates {
+                                    ui.label(RichText::new("ahora").small().color(theme::MUTED));
+                                }
+                            });
+                        });
+                        if has_rates {
+                            ui.horizontal(|ui| {
+                                for (label, value) in [("RX/s", rx_rate), ("TX/s", tx_rate)] {
+                                    if let Some(value) = value {
+                                        rate_cell(ui, label, &value);
+                                    }
+                                }
+                            });
+                            if read_rate.is_some() || write_rate.is_some() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    for (label, value) in
+                                        [("LECTURA/s", read_rate), ("ESCRITURA/s", write_rate)]
+                                    {
+                                        if let Some(value) = value {
+                                            rate_cell(ui, label, &value);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        if let (Some(rx), Some(tx)) = (rx_total, tx_total) {
+                            ui.add_space(4.0);
                             ui.label(
-                                RichText::new("RED (desde el arranque)")
+                                RichText::new(format!("Desde el arranque: RX {rx} · TX {tx}"))
                                     .small()
                                     .color(theme::MUTED),
                             );
-                        });
-                        ui.horizontal(|ui| {
-                            for (label, value) in [("RX", rx), ("TX", tx)] {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(label).small().color(theme::MUTED));
-                                    ui.label(RichText::new(value).strong().size(16.0));
-                                });
-                                ui.add_space(16.0);
-                            }
-                        });
+                        }
                     },
                 );
+                ui.add_space(6.0);
+            }
+
+            if !metrics.top_processes().is_empty() {
+                top_processes_card(ui, metrics.top_processes());
                 ui.add_space(6.0);
             }
 
@@ -1948,7 +1984,7 @@ impl SessionTab {
 
             ui.add_space(10.0);
             ui.label(RichText::new("CPU (últimas muestras)").small().color(theme::MUTED));
-            sparkline(ui, &self.metrics.history, accent);
+            sparkline(ui, &self.metrics.history, &self.metrics.history_times, accent);
         } else if self.metrics.pending {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
@@ -2873,8 +2909,96 @@ fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32
     });
 }
 
-fn sparkline(ui: &mut Ui, values: &[f32], color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+/// Latency card whose value is the full probe round trip, with an explicit
+/// tooltip because that number is not a bare ICMP ping.
+fn latency_card(ui: &mut Ui, milliseconds: f64) {
+    let response = egui::Frame::new()
+        .fill(theme::CARD)
+        .corner_radius(10)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("LATENCIA (ida y vuelta)").small().color(theme::MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(latency_quality(milliseconds)).small().color(theme::MUTED),
+                    );
+                });
+            });
+            ui.label(
+                RichText::new(format_latency(milliseconds))
+                    .strong()
+                    .size(24.0)
+                    .color(latency_color(milliseconds)),
+            );
+        })
+        .response;
+    response.on_hover_text(
+        "Tiempo de ida y vuelta del sondeo de métricas: incluye el viaje SSH, \
+         la ejecución del comando y la recogida de la salida. En Linux suma los \
+         0,25 s de muestreo del propio script, así que no equivale a un ping ICMP.",
+    );
+}
+
+/// Compact `label` + value pair for the throughput section.
+fn rate_cell(ui: &mut Ui, label: &str, value: &str) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).small().color(theme::MUTED));
+        ui.label(RichText::new(value).strong().size(16.0));
+    });
+    ui.add_space(16.0);
+}
+
+/// Busiest processes with a small CPU bar each.
+fn top_processes_card(ui: &mut Ui, processes: &[TopProcess]) {
+    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PROCESOS").small().color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} con más CPU", processes.len()))
+                        .small()
+                        .color(theme::MUTED),
+                );
+            });
+        });
+        for process in processes {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}", process.pid())).small().color(theme::MUTED));
+                ui.label(RichText::new(process.name()).small().strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", process.cpu_percent())).small().strong(),
+                    );
+                });
+            });
+            process_bar(ui, process.cpu_percent());
+            ui.add_space(3.0);
+        }
+    });
+}
+
+fn process_bar(ui: &mut Ui, cpu_percent: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), theme::TERM_BG);
+    let fraction = cpu_bar_fraction(cpu_percent);
+    if fraction > 0.0 {
+        let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height()));
+        painter.rect_filled(bar, CornerRadius::same(2), theme::load_color(cpu_percent));
+    }
+}
+
+/// Fraction of the CPU bar, clamped so a bad sample never paints outside it.
+#[must_use]
+pub fn cpu_bar_fraction(cpu_percent: f32) -> f32 {
+    (cpu_percent / 100.0).clamp(0.0, 1.0)
+}
+
+fn sparkline(ui: &mut Ui, values: &[f32], times: &[chrono::DateTime<chrono::Utc>], color: Color32) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
+    response.on_hover_text(sparkline_tooltip(values, times, 8));
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), theme::TERM_BG);
     if values.len() < 2 {
@@ -2892,6 +3016,34 @@ fn sparkline(ui: &mut Ui, values: &[f32], color: Color32) {
         })
         .collect();
     painter.add(Shape::line(points, Stroke::new(1.6, color)));
+}
+
+/// Tooltip body for the sparkline: the last `limit` samples, one per line,
+/// with the local capture time. Missing timestamps degrade to the bare value
+/// instead of dropping the sample.
+#[must_use]
+pub fn sparkline_tooltip(
+    values: &[f32],
+    times: &[chrono::DateTime<chrono::Utc>],
+    limit: usize,
+) -> String {
+    if values.is_empty() {
+        return "Sin muestras todavía".to_string();
+    }
+    let start = values.len().saturating_sub(limit);
+    let mut lines = Vec::new();
+    for (index, value) in values.iter().enumerate().skip(start) {
+        let value = *value;
+        match times.get(index) {
+            Some(at) => lines.push(format!(
+                "{}  {:.0}%",
+                at.with_timezone(&chrono::Local).format("%H:%M:%S"),
+                value
+            )),
+            None => lines.push(format!("{value:.0}%")),
+        }
+    }
+    lines.join("\n")
 }
 
 #[must_use]
@@ -3072,6 +3224,37 @@ mod tests {
         assert_eq!(format_latency(1_250.0), "1.25 s");
         assert_eq!(latency_quality(30.0), "excelente");
         assert_eq!(latency_quality(300.0), "alta");
+    }
+
+    #[test]
+    fn sparkline_tooltip_lists_the_last_samples_with_time() {
+        let times = vec![
+            chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("marca válida"),
+            chrono::DateTime::from_timestamp(1_700_000_002, 0).expect("marca válida"),
+            chrono::DateTime::from_timestamp(1_700_000_004, 0).expect("marca válida"),
+        ];
+        let values = [10.0, 20.0, 42.4];
+
+        let tooltip = sparkline_tooltip(&values, &times, 8);
+        assert_eq!(tooltip.lines().count(), 3);
+        assert!(tooltip.contains("42%"), "tooltip inesperado: {tooltip}");
+        assert!(tooltip.contains(':'), "debe incluir la hora local: {tooltip}");
+
+        let last = sparkline_tooltip(&values, &times, 1);
+        assert_eq!(last.lines().count(), 1);
+        assert!(last.contains("42%"));
+
+        assert_eq!(sparkline_tooltip(&[], &[], 8), "Sin muestras todavía");
+        // A missing timestamp still shows the value.
+        assert_eq!(sparkline_tooltip(&values, &[], 2), "20%\n42%");
+    }
+
+    #[test]
+    fn cpu_bar_fraction_is_clamped_to_the_track() {
+        assert_eq!(cpu_bar_fraction(0.0), 0.0);
+        assert!((cpu_bar_fraction(42.0) - 0.42).abs() < f32::EPSILON);
+        assert_eq!(cpu_bar_fraction(120.0), 1.0);
+        assert_eq!(cpu_bar_fraction(-5.0), 0.0);
     }
 
     #[test]

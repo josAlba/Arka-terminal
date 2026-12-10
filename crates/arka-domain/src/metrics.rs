@@ -17,6 +17,46 @@ pub enum MetricsError {
     InvalidPerCoreCpu,
     #[error("el disco usado no puede superar el disco total")]
     InvalidDisk,
+    #[error("se admiten como máximo 5 procesos en la lista")]
+    TooManyProcesses,
+    #[error("el uso de CPU de un proceso debe estar entre 0 y 100")]
+    InvalidProcessCpu,
+}
+
+/// One entry of the remote/local "top processes" list.
+///
+/// `cpu_percent` is a snapshot of the process CPU usage, already normalized to
+/// `0..=100` by the probe (some platforms report >100 for multi-threaded
+/// processes, so the adapter clamps instead of failing the whole sample).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopProcess {
+    pid: u32,
+    name: String,
+    cpu_percent: f32,
+}
+
+impl TopProcess {
+    pub fn new(pid: u32, name: impl Into<String>, cpu_percent: f32) -> Result<Self, MetricsError> {
+        if !cpu_percent.is_finite() || !(0.0..=100.0).contains(&cpu_percent) {
+            return Err(MetricsError::InvalidProcessCpu);
+        }
+        Ok(Self { pid, name: name.into(), cpu_percent })
+    }
+
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn cpu_percent(&self) -> f32 {
+        self.cpu_percent
+    }
 }
 
 /// Immutable health sample for a machine.
@@ -46,6 +86,23 @@ pub struct ServerMetrics {
     network_rx_bytes: Option<u64>,
     #[serde(default)]
     network_tx_bytes: Option<u64>,
+    /// Network throughput in bytes per second, derived from two consecutive
+    /// samples of the cumulative counters. `None` on the first sample or when
+    /// the target does not expose the counters.
+    #[serde(default)]
+    network_rx_rate: Option<u64>,
+    #[serde(default)]
+    network_tx_rate: Option<u64>,
+    /// Disk throughput in bytes per second. `None` when the target does not
+    /// expose I/O counters (Darwin/BSD remote probes omit them).
+    #[serde(default)]
+    disk_read_rate: Option<u64>,
+    #[serde(default)]
+    disk_write_rate: Option<u64>,
+    /// Busiest processes, sorted by CPU descending and capped at 5. Empty when
+    /// the target does not report process data.
+    #[serde(default)]
+    top_processes: Vec<TopProcess>,
 }
 
 impl ServerMetrics {
@@ -86,6 +143,11 @@ impl ServerMetrics {
             disk_total_bytes: None,
             network_rx_bytes: None,
             network_tx_bytes: None,
+            network_rx_rate: None,
+            network_tx_rate: None,
+            disk_read_rate: None,
+            disk_write_rate: None,
+            top_processes: Vec::new(),
         })
     }
 
@@ -119,6 +181,33 @@ impl ServerMetrics {
         self.network_rx_bytes = Some(rx_bytes);
         self.network_tx_bytes = Some(tx_bytes);
         self
+    }
+
+    /// Adds throughput rates in bytes per second. Every direction is optional
+    /// because a probe may know network but not disk counters (or vice versa).
+    #[must_use]
+    pub fn with_rates(
+        mut self,
+        network_rx_rate: Option<u64>,
+        network_tx_rate: Option<u64>,
+        disk_read_rate: Option<u64>,
+        disk_write_rate: Option<u64>,
+    ) -> Self {
+        self.network_rx_rate = network_rx_rate;
+        self.network_tx_rate = network_tx_rate;
+        self.disk_read_rate = disk_read_rate;
+        self.disk_write_rate = disk_write_rate;
+        self
+    }
+
+    /// Adds the busiest processes. At most 5 entries; an empty list means the
+    /// target does not report process data.
+    pub fn with_top_processes(mut self, processes: Vec<TopProcess>) -> Result<Self, MetricsError> {
+        if processes.len() > 5 {
+            return Err(MetricsError::TooManyProcesses);
+        }
+        self.top_processes = processes;
+        Ok(self)
     }
 
     #[must_use]
@@ -225,6 +314,56 @@ impl ServerMetrics {
         self.network_tx_bytes.map(human_bytes)
     }
 
+    /// Received bytes per second, when two consecutive samples were available.
+    #[must_use]
+    pub const fn network_rx_rate(&self) -> Option<u64> {
+        self.network_rx_rate
+    }
+
+    /// Transmitted bytes per second, when two consecutive samples were available.
+    #[must_use]
+    pub const fn network_tx_rate(&self) -> Option<u64> {
+        self.network_tx_rate
+    }
+
+    /// Disk read throughput in bytes per second, when the target reports it.
+    #[must_use]
+    pub const fn disk_read_rate(&self) -> Option<u64> {
+        self.disk_read_rate
+    }
+
+    /// Disk write throughput in bytes per second, when the target reports it.
+    #[must_use]
+    pub const fn disk_write_rate(&self) -> Option<u64> {
+        self.disk_write_rate
+    }
+
+    #[must_use]
+    pub fn network_rx_rate_human(&self) -> Option<String> {
+        self.network_rx_rate.map(human_rate)
+    }
+
+    #[must_use]
+    pub fn network_tx_rate_human(&self) -> Option<String> {
+        self.network_tx_rate.map(human_rate)
+    }
+
+    #[must_use]
+    pub fn disk_read_rate_human(&self) -> Option<String> {
+        self.disk_read_rate.map(human_rate)
+    }
+
+    #[must_use]
+    pub fn disk_write_rate_human(&self) -> Option<String> {
+        self.disk_write_rate.map(human_rate)
+    }
+
+    /// Busiest processes sorted by CPU descending; empty when unknown.
+    #[must_use]
+    pub fn top_processes(&self) -> &[TopProcess] {
+        &self.top_processes
+    }
+
     #[must_use]
     pub fn memory_used_human(&self) -> String {
         human_bytes(self.memory_used_bytes)
@@ -269,6 +408,13 @@ pub fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Formats a throughput in bytes per second with binary units and one decimal
+/// (`512 B/s`, `1.5 KiB/s`, `2.0 MiB/s`).
+#[must_use]
+pub fn human_rate(bytes_per_second: u64) -> String {
+    format!("{}/s", human_bytes(bytes_per_second))
 }
 
 #[cfg(test)]
@@ -385,5 +531,149 @@ mod tests {
     #[test]
     fn rejects_disk_used_above_total() {
         assert_eq!(base().with_disk_usage(101, 100), Err(MetricsError::InvalidDisk));
+    }
+
+    #[test]
+    fn rates_default_to_absent() {
+        let metrics = base();
+
+        assert_eq!(metrics.network_rx_rate(), None);
+        assert_eq!(metrics.network_tx_rate(), None);
+        assert_eq!(metrics.disk_read_rate(), None);
+        assert_eq!(metrics.disk_write_rate(), None);
+        assert_eq!(metrics.network_rx_rate_human(), None);
+    }
+
+    #[test]
+    fn accepts_network_and_disk_rates() {
+        let metrics = base().with_rates(Some(1_024), Some(2_048), Some(4_096), Some(8_192));
+
+        assert_eq!(metrics.network_rx_rate(), Some(1_024));
+        assert_eq!(metrics.network_tx_rate(), Some(2_048));
+        assert_eq!(metrics.disk_read_rate(), Some(4_096));
+        assert_eq!(metrics.disk_write_rate(), Some(8_192));
+        assert_eq!(metrics.network_rx_rate_human().as_deref(), Some("1.0 KiB/s"));
+        assert_eq!(metrics.disk_write_rate_human().as_deref(), Some("8.0 KiB/s"));
+    }
+
+    #[test]
+    fn rates_can_be_partial() {
+        let metrics = base().with_rates(Some(10), None, None, Some(20));
+
+        assert_eq!(metrics.network_rx_rate(), Some(10));
+        assert_eq!(metrics.network_tx_rate(), None);
+        assert_eq!(metrics.disk_read_rate(), None);
+        assert_eq!(metrics.disk_write_rate(), Some(20));
+        assert_eq!(metrics.network_tx_rate_human(), None);
+    }
+
+    #[test]
+    fn accepts_a_top_process_list() {
+        let processes = vec![
+            TopProcess::new(1, "systemd", 1.5).expect("proceso válido"),
+            TopProcess::new(42, "cargo", 87.0).expect("proceso válido"),
+        ];
+        let metrics = base().with_top_processes(processes).expect("lista válida");
+
+        assert_eq!(metrics.top_processes().len(), 2);
+        assert_eq!(metrics.top_processes()[0].pid(), 1);
+        assert_eq!(metrics.top_processes()[0].name(), "systemd");
+        assert!((metrics.top_processes()[1].cpu_percent() - 87.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn accepts_an_empty_top_process_list() {
+        let metrics = base().with_top_processes(Vec::new()).expect("sin procesos es válido");
+
+        assert!(metrics.top_processes().is_empty());
+    }
+
+    #[test]
+    fn rejects_more_than_five_top_processes() {
+        let processes: Vec<TopProcess> =
+            (0..6).map(|pid| TopProcess::new(pid, "proceso", 1.0).expect("válido")).collect();
+
+        assert_eq!(base().with_top_processes(processes), Err(MetricsError::TooManyProcesses));
+    }
+
+    #[test]
+    fn rejects_non_finite_or_out_of_range_process_cpu() {
+        assert_eq!(TopProcess::new(1, "uno", f32::NAN), Err(MetricsError::InvalidProcessCpu));
+        assert_eq!(TopProcess::new(1, "uno", 101.0), Err(MetricsError::InvalidProcessCpu));
+        assert_eq!(TopProcess::new(1, "uno", -1.0), Err(MetricsError::InvalidProcessCpu));
+    }
+
+    /// Minimal map deserializer used to prove that the new optional fields
+    /// default when the serialized map omits them, without pulling
+    /// `serde_json` into this crate.
+    mod defaults {
+        use serde::{
+            de::{
+                value::{Error as ValueError, MapDeserializer},
+                IntoDeserializer,
+            },
+            forward_to_deserialize_any, Deserialize, Deserializer,
+        };
+
+        use super::*;
+
+        enum Value {
+            F32(f32),
+            F64(f64),
+            U64(u64),
+            Str(&'static str),
+        }
+
+        struct ValueDeserializer(Value);
+
+        impl<'de> Deserializer<'de> for ValueDeserializer {
+            type Error = ValueError;
+
+            fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::Visitor<'de>,
+            {
+                match self.0 {
+                    Value::F32(value) => visitor.visit_f32(value),
+                    Value::F64(value) => visitor.visit_f64(value),
+                    Value::U64(value) => visitor.visit_u64(value),
+                    Value::Str(value) => visitor.visit_borrowed_str(value),
+                }
+            }
+
+            forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        impl<'de> IntoDeserializer<'de, ValueError> for Value {
+            type Deserializer = ValueDeserializer;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                ValueDeserializer(self)
+            }
+        }
+
+        #[test]
+        fn extended_fields_default_when_absent_from_serialized_data() {
+            let fields = [
+                ("cpu_percent", Value::F32(10.0)),
+                ("memory_used_bytes", Value::U64(1)),
+                ("memory_total_bytes", Value::U64(2)),
+                ("latency_ms", Value::F64(1.0)),
+                ("captured_at", Value::Str("2026-12-10T00:00:00Z")),
+            ];
+            let deserializer = MapDeserializer::<_, ValueError>::new(fields.into_iter());
+            let metrics = ServerMetrics::deserialize(deserializer)
+                .expect("la muestra sin campos nuevos vale");
+
+            assert_eq!(metrics.network_rx_rate(), None);
+            assert_eq!(metrics.network_tx_rate(), None);
+            assert_eq!(metrics.disk_read_rate(), None);
+            assert_eq!(metrics.disk_write_rate(), None);
+            assert!(metrics.top_processes().is_empty());
+        }
     }
 }

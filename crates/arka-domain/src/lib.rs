@@ -17,7 +17,7 @@ pub use host::{
     AuthMethod, DisplayName, GroupName, Host, HostError, HostId, HostUpdate, Hostname, NewHost,
     Port, Tag, Username, DEFAULT_SSH_PORT,
 };
-pub use metrics::{MetricsError, ServerMetrics};
+pub use metrics::{MetricsError, ServerMetrics, TopProcess};
 pub use profile::{
     gravatar_hash, AccentColor, AvatarSource, Email, Profile, ProfileError, ProfileId, ProfileName,
 };

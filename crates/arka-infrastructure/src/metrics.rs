@@ -2,7 +2,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{Receiver, RecvTimeoutError},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -12,10 +12,10 @@ use arka_application::{
     MetricsProbe, MetricsTarget, ProbeError, RemoteAuth, SshAuthKind, SshChannelEvent,
     SshChannelRequest, SshConnectionKey, SshConnectionManager,
 };
-use arka_domain::{AuthMethod, Host, ServerMetrics};
+use arka_domain::{AuthMethod, Host, ServerMetrics, TopProcess};
 use chrono::Utc;
 use russh::ChannelMsg;
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
 
 use crate::{host_key_prompt::HostKeyPrompter, ssh};
 
@@ -32,12 +32,19 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 ///   `/proc/stat` 0.25 s apart for CPU, plus `meminfo`, `loadavg` and `uptime`.
 ///   The same two samples drive per-core usage (`ARKA_CORE<N>`, delta of
 ///   `idle + iowait` against total jiffies per `cpuN` line); `df -kP /` adds
-///   `ARKA_DISK_USED`/`ARKA_DISK_TOTAL` in bytes and `/proc/net/dev` adds
-///   cumulative `ARKA_NET_RX`/`ARKA_NET_TX` across non-loopback interfaces.
+///   `ARKA_DISK_USED`/`ARKA_DISK_TOTAL` in bytes. Two `/proc/net/dev` reads
+///   around the same 0.25 s sleep produce cumulative `ARKA_NET_RX`/`ARKA_NET_TX`
+///   plus `ARKA_NET_RX_RATE`/`ARKA_NET_TX_RATE` (delta × 4, clamped at zero when
+///   an interface resets). `ps -eo pid,pcpu,comm --sort=-pcpu | head -6` adds
+///   one `ARKA_TOP=<pid>\t<cpu>\t<comm>` line per process (header skipped).
+///   Disk throughput rates are **not** emitted remotely: `/proc/diskstats`
+///   deltas would need root-device detection and are not worth one more parse,
+///   so the sample simply omits them.
 /// - `Darwin`: `top -l 1 -n 0` for CPU (`user + sys`, stripped of `%`, clamped
 ///   to `0..=100`), `hw.memsize` for total RAM, `vm_stat` for used RAM,
 ///   `vm.loadavg` for load and `kern.boottime` + `date +%s` for uptime. Darwin
-///   does not emit the extended keys: the sample simply omits them.
+///   does not emit the extended keys (no per-core, disk, network, rates or top
+///   processes): the sample omits them instead of inventing values.
 /// - Anything else: prints `ARKA_UNSUPPORTED=<os>` and exits 0, so the parser
 ///   can show a clear Spanish error instead of a generic failure.
 ///
@@ -61,10 +68,12 @@ Linux)
 read _ u n s i w irq sirq st _ < /proc/stat
 t1=$((u+n+s+i+w+irq+sirq+st)); d1=$((i+w))
 cores1=$(awk '/^cpu[0-9]/' /proc/stat)
+net1=$(awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "%d %d", rx, tx }' /proc/net/dev 2>/dev/null)
 sleep 0.25
 read _ u n s i w irq sirq st _ < /proc/stat
 t2=$((u+n+s+i+w+irq+sirq+st)); d2=$((i+w))
 cores2=$(awk '/^cpu[0-9]/' /proc/stat)
+net2=$(awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "%d %d", rx, tx }' /proc/net/dev 2>/dev/null)
 cpu=$(awk -v t1="$t1" -v d1="$d1" -v t2="$t2" -v d2="$d2" 'BEGIN { dt=t2-t1; dd=d2-d1; if (dt<=0) { print "0" } else if (dd>dt) { print "100" } else { printf "%.2f", (dt-dd)*100/dt } }')
 awk -v cpu="$cpu" '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2} END { if (total=="") total=0; if (avail=="") avail=0; printf "ARKA_CPU=%s\nARKA_MEM_TOTAL=%d\nARKA_MEM_USED=%d\n", cpu, total*1024, (total-avail)*1024 }' /proc/meminfo
 awk -v s1="$cores1" -v s2="$cores2" 'BEGIN {
@@ -94,7 +103,20 @@ if disk=$(df -kP / 2>/dev/null); then
   printf '%s\n' "$disk" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { printf "ARKA_DISK_USED=%d\nARKA_DISK_TOTAL=%d\n", $3 * 1024, $2 * 1024 }'
 fi
 if [ -r /proc/net/dev ]; then
-  awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "ARKA_NET_RX=%d\nARKA_NET_TX=%d\n", rx, tx }' /proc/net/dev
+  if [ -n "$net1" ] && [ -n "$net2" ]; then
+    set -- $net1; rx1=$1; tx1=$2
+    set -- $net2; rx2=$1; tx2=$2
+    drx=$((rx2 - rx1)); if [ "$drx" -lt 0 ]; then drx=0; fi
+    dtx=$((tx2 - tx1)); if [ "$dtx" -lt 0 ]; then dtx=0; fi
+    printf 'ARKA_NET_RX_RATE=%d\nARKA_NET_TX_RATE=%d\n' "$((drx * 4))" "$((dtx * 4))"
+  fi
+  if [ -n "$net2" ]; then
+    set -- $net2
+    printf 'ARKA_NET_RX=%d\nARKA_NET_TX=%d\n' "$1" "$2"
+  fi
+fi
+if top=$(ps -eo pid,pcpu,comm --sort=-pcpu 2>/dev/null | head -6); then
+  printf '%s\n' "$top" | awk 'NR > 1 && NF >= 3 { pid = $1; cpu = $2; name = $3; for (i = 4; i <= NF; i++) name = name " " $i; printf "ARKA_TOP=%s\t%s\t%s\n", pid, cpu, name }'
 fi
 ;;
 Darwin)
@@ -166,6 +188,8 @@ pub struct SystemMetricsProbe {
     runtime: tokio::runtime::Runtime,
     /// Prompter used by the short-lived fallback; `None` keeps TOFU auto-learn.
     prompter: Option<Arc<dyn HostKeyPrompter>>,
+    /// Persistent local counters, initialized lazily on the first local probe.
+    local: Mutex<Option<LocalProbeState>>,
 }
 
 impl SystemMetricsProbe {
@@ -191,7 +215,7 @@ impl SystemMetricsProbe {
             .thread_name("arka-metrics")
             .build()
             .map_err(|error| ProbeError::new(error.to_string()))?;
-        Ok(Self { manager, runtime, prompter })
+        Ok(Self { manager, runtime, prompter, local: Mutex::new(None) })
     }
 
     /// Probes the remote host over the shared transport, falling back to a
@@ -244,7 +268,19 @@ enum ProbeFailure {
 impl MetricsProbe for SystemMetricsProbe {
     fn probe(&self, target: &MetricsTarget) -> Result<ServerMetrics, ProbeError> {
         match target {
-            MetricsTarget::Local => probe_local(),
+            MetricsTarget::Local => {
+                let mut state = self
+                    .local
+                    .lock()
+                    .map_err(|_| ProbeError::new("el estado local de métricas está bloqueado"))?;
+                if state.is_none() {
+                    *state = Some(LocalProbeState::new()?);
+                }
+                let state = state.as_mut().ok_or_else(|| {
+                    ProbeError::new("no se pudo inicializar el estado local de métricas")
+                })?;
+                probe_local(state)
+            }
             MetricsTarget::Remote { host, password } => {
                 let auth = remote_auth(host, password)?;
                 self.probe_remote(host, &auth)
@@ -325,52 +361,150 @@ fn timeout_error(timeout: Duration) -> ProbeError {
     ))
 }
 
-fn probe_local() -> Result<ServerMetrics, ProbeError> {
-    let mut system = System::new().map_err(|error| ProbeError::new(error.to_string()))?;
-    system.refresh_memory();
-    system.refresh_cpu_usage();
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    system.refresh_cpu_usage();
+fn probe_local(state: &mut LocalProbeState) -> Result<ServerMetrics, ProbeError> {
+    let (cpu_percent, memory_used, memory_total, load, uptime, per_core, top_processes) = {
+        let system = &mut state.system;
+        system.refresh_memory();
+        system.refresh_cpu_usage();
+        // Two samples around the minimum interval make both global and per-process
+        // CPU meaningful on the first poll instead of reporting the initial zero.
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        system.refresh_cpu_usage();
+        system.refresh_processes(ProcessesToUpdate::All, true);
 
-    let load = System::load_average().ok().map(|load| [load.one, load.five, load.fifteen]);
-    let uptime = System::uptime().ok();
-    let per_core: Vec<f32> = system.cpus().iter().map(|cpu| cpu.usage()).collect();
-    let disk = local_disk_usage();
-    let network = local_network_totals();
+        let load = System::load_average().ok().map(|load| [load.one, load.five, load.fifteen]);
+        let per_core: Vec<f32> = system.cpus().iter().map(|cpu| cpu.usage()).collect();
+        (
+            system.global_cpu_usage(),
+            system.used_memory(),
+            system.total_memory(),
+            load,
+            System::uptime().ok(),
+            per_core,
+            local_top_processes(system),
+        )
+    };
 
-    let metrics = ServerMetrics::new(
-        system.global_cpu_usage(),
-        system.used_memory(),
-        system.total_memory(),
-        load,
-        uptime,
-        0.0,
-        Utc::now(),
-    )
-    .map_err(|error| ProbeError::new(error.to_string()))?
-    .with_per_core_cpu(per_core)
-    .map_err(|error| ProbeError::new(error.to_string()))?;
+    let now = Instant::now();
+    let network = state.network_sample(now);
+    let disk = state.disk_sample(now);
 
-    let metrics = match disk {
-        Some((used, total)) => metrics
-            .with_disk_usage(used, total)
-            .map_err(|error| ProbeError::new(error.to_string()))?,
+    let metrics =
+        ServerMetrics::new(cpu_percent, memory_used, memory_total, load, uptime, 0.0, Utc::now())
+            .map_err(|error| ProbeError::new(error.to_string()))?
+            .with_per_core_cpu(per_core)
+            .map_err(|error| ProbeError::new(error.to_string()))?
+            .with_top_processes(top_processes)
+            .map_err(|error| ProbeError::new(error.to_string()))?;
+
+    let (mut rx_rate, mut tx_rate, mut read_rate, mut write_rate) = (None, None, None, None);
+    let metrics = match network {
+        Some((rx, tx, rx_bytes_per_second, tx_bytes_per_second)) => {
+            rx_rate = rx_bytes_per_second;
+            tx_rate = tx_bytes_per_second;
+            metrics.with_network_totals(rx, tx)
+        }
         None => metrics,
     };
-    Ok(match network {
-        Some((rx, tx)) => metrics.with_network_totals(rx, tx),
+    let metrics = match disk {
+        Some((used, total, read_bytes_per_second, write_bytes_per_second)) => {
+            read_rate = read_bytes_per_second;
+            write_rate = write_bytes_per_second;
+            metrics
+                .with_disk_usage(used, total)
+                .map_err(|error| ProbeError::new(error.to_string()))?
+        }
         None => metrics,
-    })
+    };
+    Ok(metrics.with_rates(rx_rate, tx_rate, read_rate, write_rate))
 }
 
-/// Root filesystem usage from `sysinfo`'s disk list.
+/// Persistent local probe state.
+///
+/// A fresh `System`/`Networks`/`Disks` per poll would reset the counters that
+/// back throughput and process CPU (both are "since the previous refresh"), so
+/// the probe keeps them alive behind a `Mutex` for the lifetime of the probe.
+struct LocalProbeState {
+    system: System,
+    networks: Option<Networks>,
+    disks: Option<Disks>,
+    last_network: Option<(u64, u64, Instant)>,
+    last_disk: Option<(PathBuf, u64, u64, Instant)>,
+}
+
+impl LocalProbeState {
+    fn new() -> Result<Self, ProbeError> {
+        let system = System::new().map_err(|error| ProbeError::new(error.to_string()))?;
+        Ok(Self {
+            system,
+            networks: Networks::new_with_refreshed_list().ok(),
+            disks: Disks::new_with_refreshed_list().ok(),
+            last_network: None,
+            last_disk: None,
+        })
+    }
+
+    /// Refreshes the network counters and returns `(rx_total, tx_total,
+    /// rx_rate, tx_rate)`. Rates are `None` on the first sample; totals are
+    /// `None` when `sysinfo` lists no usable interface.
+    fn network_sample(&mut self, now: Instant) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let networks = self.networks.as_mut()?;
+        networks.refresh(true);
+        let (rx, tx) = sum_network_totals(networks)?;
+        let (rx_rate, tx_rate) = match self.last_network {
+            Some((previous_rx, previous_tx, previous_at)) => {
+                let elapsed = now.saturating_duration_since(previous_at).as_secs_f64();
+                (
+                    Some(bytes_per_second(rx, previous_rx, elapsed)),
+                    Some(bytes_per_second(tx, previous_tx, elapsed)),
+                )
+            }
+            None => (None, None),
+        };
+        self.last_network = Some((rx, tx, now));
+        Some((rx, tx, rx_rate, tx_rate))
+    }
+
+    /// Refreshes the root disk and returns `(used, total, read_rate,
+    /// write_rate)`. Rates are `None` on the first sample or when the selected
+    /// disk changed between polls; the usage pair is `None` when no disk has a
+    /// usable total.
+    fn disk_sample(&mut self, now: Instant) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let disks = self.disks.as_mut()?;
+        disks.refresh(true);
+        let sample = local_disk_sample(disks)?;
+        let (read_rate, write_rate) = match &self.last_disk {
+            Some((mount, previous_read, previous_write, previous_at)) if mount == &sample.mount => {
+                let elapsed = now.saturating_duration_since(*previous_at).as_secs_f64();
+                (
+                    Some(bytes_per_second(sample.read_total, *previous_read, elapsed)),
+                    Some(bytes_per_second(sample.write_total, *previous_write, elapsed)),
+                )
+            }
+            _ => (None, None),
+        };
+        self.last_disk = Some((sample.mount, sample.read_total, sample.write_total, now));
+        Some((sample.used, sample.total, read_rate, write_rate))
+    }
+}
+
+/// Root filesystem snapshot used to derive both usage and I/O rates.
+struct LocalDiskSample {
+    mount: PathBuf,
+    used: u64,
+    total: u64,
+    read_total: u64,
+    write_total: u64,
+}
+
+/// Root filesystem usage and cumulative counters from `sysinfo`'s disk list.
 ///
 /// Prefers the disk mounted at `/` and falls back to the first one, which is
 /// what a container or a non-standard layout exposes. Returns `None` when the
 /// list is unavailable or has no usable total, so the sample simply omits the
 /// disk card instead of failing.
-fn local_disk_usage() -> Option<(u64, u64)> {
-    let disks = Disks::new_with_refreshed_list().ok()?;
+fn local_disk_sample(disks: &Disks) -> Option<LocalDiskSample> {
     let disk = disks
         .iter()
         .find(|disk| disk.mount_point() == Path::new("/"))
@@ -379,20 +513,26 @@ fn local_disk_usage() -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    Some((total.saturating_sub(disk.available_space()), total))
+    let usage = disk.usage();
+    Some(LocalDiskSample {
+        mount: disk.mount_point().to_path_buf(),
+        used: total.saturating_sub(disk.available_space()),
+        total,
+        read_total: usage.total_read_bytes,
+        write_total: usage.total_written_bytes,
+    })
 }
 
-/// Cumulative network counters, summed across non-loopback interfaces.
+/// Current cumulative network counters, summed across non-loopback interfaces.
 ///
 /// Loopback traffic (`lo`, `lo0`, `lo1`, …) is excluded so the figure matches
 /// what the user thinks of as network usage. Returns `None` when `sysinfo` has
 /// no interfaces to report.
-fn local_network_totals() -> Option<(u64, u64)> {
-    let networks = Networks::new_with_refreshed_list().ok()?;
+fn sum_network_totals(networks: &Networks) -> Option<(u64, u64)> {
     let mut rx = 0u64;
     let mut tx = 0u64;
     let mut seen = false;
-    for (name, data) in &networks {
+    for (name, data) in networks {
         let name = name.to_string_lossy();
         if is_loopback_interface(&name) {
             continue;
@@ -402,6 +542,37 @@ fn local_network_totals() -> Option<(u64, u64)> {
         seen = true;
     }
     seen.then_some((rx, tx))
+}
+
+/// Throughput between two cumulative counter samples.
+///
+/// A counter that goes backwards (interface/disk reset) yields zero instead of
+/// an underflow, and a non-positive interval yields zero as well.
+fn bytes_per_second(current: u64, previous: u64, elapsed_seconds: f64) -> u64 {
+    if elapsed_seconds <= 0.0 || current < previous {
+        return 0;
+    }
+    ((current - previous) as f64 / elapsed_seconds).round() as u64
+}
+
+/// Busiest processes by CPU, capped at 5.
+///
+/// `sysinfo` reports process CPU relative to one core, so a multi-threaded
+/// process can exceed 100. The domain invariant is `0..=100`, so the adapter
+/// clamps instead of dropping the entry.
+fn local_top_processes(system: &System) -> Vec<TopProcess> {
+    let mut processes: Vec<TopProcess> = system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let cpu = process.cpu_usage().clamp(0.0, 100.0);
+            let name = process.name().to_string_lossy();
+            TopProcess::new(pid.as_u32(), name.as_ref(), cpu).ok()
+        })
+        .collect();
+    processes.sort_by(|a, b| b.cpu_percent().total_cmp(&a.cpu_percent()));
+    processes.truncate(5);
+    processes
 }
 
 /// True for `lo`, `lo0`, `lo1`, … but not for names such as `local0`.
@@ -490,6 +661,11 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
     let mut disk_total = None;
     let mut network_rx = None;
     let mut network_tx = None;
+    let mut network_rx_rate = None;
+    let mut network_tx_rate = None;
+    let mut disk_read_rate = None;
+    let mut disk_write_rate = None;
+    let mut top_processes: Vec<TopProcess> = Vec::new();
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -512,6 +688,17 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
             "ARKA_DISK_TOTAL" => disk_total = value.parse::<u64>().ok(),
             "ARKA_NET_RX" => network_rx = value.parse::<u64>().ok(),
             "ARKA_NET_TX" => network_tx = value.parse::<u64>().ok(),
+            "ARKA_NET_RX_RATE" => network_rx_rate = value.parse::<u64>().ok(),
+            "ARKA_NET_TX_RATE" => network_tx_rate = value.parse::<u64>().ok(),
+            "ARKA_DISK_READ_RATE" => disk_read_rate = value.parse::<u64>().ok(),
+            "ARKA_DISK_WRITE_RATE" => disk_write_rate = value.parse::<u64>().ok(),
+            // One process per line as `pid\tcpu\tname`; a broken line is dropped
+            // on its own and the rest of the sample survives.
+            "ARKA_TOP" => {
+                if let Some(process) = parse_top_process(value) {
+                    top_processes.push(process);
+                }
+            }
             "ARKA_UNSUPPORTED" => unsupported = Some(value.to_string()),
             // Per-core keys are `ARKA_CORE<N>`. Each malformed value is dropped
             // on its own: one broken core must not discard the whole sample.
@@ -557,10 +744,15 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
         _ => None,
     };
 
+    top_processes.sort_by(|a, b| b.cpu_percent().total_cmp(&a.cpu_percent()));
+    top_processes.truncate(5);
+
     let metrics =
         ServerMetrics::new(cpu, memory_used, memory_total, load, uptime, latency_ms, Utc::now())
             .map_err(|error| ProbeError::new(error.to_string()))?
             .with_per_core_cpu(per_core)
+            .map_err(|error| ProbeError::new(error.to_string()))?
+            .with_top_processes(top_processes)
             .map_err(|error| ProbeError::new(error.to_string()))?;
     let metrics = match disk {
         Some((used, total)) => metrics
@@ -568,10 +760,25 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
             .map_err(|error| ProbeError::new(error.to_string()))?,
         None => metrics,
     };
-    Ok(match network {
+    let metrics = match network {
         Some((rx, tx)) => metrics.with_network_totals(rx, tx),
         None => metrics,
-    })
+    };
+    Ok(metrics.with_rates(network_rx_rate, network_tx_rate, disk_read_rate, disk_write_rate))
+}
+
+/// Parses one `ARKA_TOP` payload (`pid\tcpu\tname`). Returns `None` when any
+/// component is malformed or the CPU is outside `0..=100`, so the caller can
+/// skip just that entry.
+fn parse_top_process(value: &str) -> Option<TopProcess> {
+    let mut parts = value.splitn(3, '\t');
+    let pid = parts.next()?.trim().parse::<u32>().ok()?;
+    let cpu = parts.next()?.trim().parse::<f32>().ok()?;
+    let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    TopProcess::new(pid, name, cpu).ok()
 }
 
 #[cfg(test)]
@@ -844,6 +1051,9 @@ mod tests {
         assert!(metrics.per_core_cpu().is_empty());
         assert_eq!(metrics.disk_total_bytes(), None);
         assert_eq!(metrics.network_rx_bytes(), None);
+        assert_eq!(metrics.network_rx_rate(), None);
+        assert_eq!(metrics.network_tx_rate(), None);
+        assert!(metrics.top_processes().is_empty());
     }
 
     #[test]
@@ -907,6 +1117,9 @@ mod tests {
         assert!(metrics.per_core_cpu().is_empty());
         assert_eq!(metrics.disk_total_bytes(), None);
         assert_eq!(metrics.network_tx_bytes(), None);
+        assert_eq!(metrics.network_rx_rate(), None);
+        assert_eq!(metrics.disk_read_rate(), None);
+        assert!(metrics.top_processes().is_empty());
     }
 
     #[test]
@@ -948,8 +1161,65 @@ mod tests {
     }
 
     #[test]
+    fn parses_linux_top_and_rates() {
+        let output = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\nARKA_NET_RX=123456\nARKA_NET_TX=654321\nARKA_NET_RX_RATE=4096\nARKA_NET_TX_RATE=8192\nARKA_TOP=1\t0.50\tsystemd\nARKA_TOP=42\t87.30\tcargo build\n";
+        let metrics = parse_remote_metrics(output, 42.0).expect("payload con top y tasas");
+
+        assert_eq!(metrics.network_rx_rate(), Some(4_096));
+        assert_eq!(metrics.network_tx_rate(), Some(8_192));
+        assert_eq!(metrics.disk_read_rate(), None);
+        assert_eq!(metrics.disk_write_rate(), None);
+        assert_eq!(metrics.top_processes().len(), 2);
+        assert_eq!(metrics.top_processes()[0].pid(), 42, "ordenados por CPU descendente");
+        assert_eq!(metrics.top_processes()[0].name(), "cargo build");
+        assert_eq!(metrics.top_processes()[1].pid(), 1);
+    }
+
+    #[test]
+    fn malformed_top_entries_are_ignored_individually() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_TOP=n/a\t5\troto\nARKA_TOP=2\tNaN\troto\nARKA_TOP=3\t101\troto\nARKA_TOP=4\t5\t\nARKA_TOP=5\t10\tvalido\n";
+        let metrics =
+            parse_remote_metrics(output, 1.0).expect("las entradas rotas no rompen la muestra");
+
+        assert_eq!(metrics.top_processes().len(), 1);
+        assert_eq!(metrics.top_processes()[0].pid(), 5);
+        assert_eq!(metrics.top_processes()[0].name(), "valido");
+    }
+
+    #[test]
+    fn remote_top_is_capped_at_five_processes() {
+        let mut output = String::from("ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\n");
+        for pid in 1..=7 {
+            output.push_str(&format!("ARKA_TOP={pid}\t{pid}.0\tproceso{pid}\n"));
+        }
+        let metrics = parse_remote_metrics(output.as_bytes(), 1.0).expect("muestra válida");
+
+        assert_eq!(metrics.top_processes().len(), 5);
+        assert_eq!(metrics.top_processes()[0].pid(), 7);
+    }
+
+    #[test]
+    fn rates_are_parsed_independently() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_NET_RX_RATE=n/a\nARKA_DISK_READ_RATE=1024\n";
+        let metrics = parse_remote_metrics(output, 1.0).expect("tasas parciales");
+
+        assert_eq!(metrics.network_rx_rate(), None);
+        assert_eq!(metrics.network_tx_rate(), None);
+        assert_eq!(metrics.disk_read_rate(), Some(1_024));
+        assert_eq!(metrics.disk_write_rate(), None);
+    }
+
+    #[test]
+    fn bytes_per_second_uses_the_elapsed_interval() {
+        assert_eq!(bytes_per_second(2_048, 1_024, 2.0), 512);
+        assert_eq!(bytes_per_second(1_024, 2_048, 2.0), 0, "un contador que baja no resta");
+        assert_eq!(bytes_per_second(2_048, 1_024, 0.0), 0, "sin tiempo no hay tasa");
+    }
+
+    #[test]
     fn local_probe_returns_a_valid_sample() {
-        let metrics = probe_local().unwrap();
+        let mut state = LocalProbeState::new().expect("estado local de métricas");
+        let metrics = probe_local(&mut state).unwrap();
         assert!((0.0..=100.0).contains(&metrics.cpu_percent()));
         assert!(metrics.memory_total_bytes() > 0);
         assert!(metrics.memory_used_bytes() <= metrics.memory_total_bytes());
@@ -960,6 +1230,10 @@ mod tests {
         if let (Some(used), Some(total)) = (metrics.disk_used_bytes(), metrics.disk_total_bytes()) {
             assert!(used <= total, "disco usado {used} > total {total}");
         }
+        assert!(metrics.top_processes().len() <= 5);
+        assert!(metrics.top_processes().iter().all(|process| {
+            process.cpu_percent().is_finite() && (0.0..=100.0).contains(&process.cpu_percent())
+        }));
     }
 
     /// Exercises the production script with fake `uname`/`top`/`vm_stat`/
@@ -1156,11 +1430,15 @@ mod tests {
             assert!(stdout.contains("ARKA_CPU="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_CORE0="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_DISK_TOTAL="), "salida: {stdout}");
+            assert!(stdout.contains("ARKA_NET_RX_RATE="), "salida: {stdout}");
+            assert!(stdout.contains("ARKA_TOP="), "salida: {stdout}");
 
             let metrics = parse_remote_metrics(&output.stdout, 1.0).expect("métricas de /proc");
             assert!(metrics.memory_total_bytes() > 0);
             assert!(!metrics.per_core_cpu().is_empty(), "Linux debe reportar núcleos");
             assert!(metrics.disk_total_bytes().is_some_and(|total| total > 0));
+            assert!(!metrics.top_processes().is_empty(), "Linux debe reportar procesos");
+            assert!(metrics.top_processes().len() <= 5);
         }
     }
 }
