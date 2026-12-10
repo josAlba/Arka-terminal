@@ -19,7 +19,7 @@ use arka_application::{
     ProfileView, SaveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
-use arka_domain::{AuthMethod, HostId, ProfileId, SnippetId, WorkspaceContext};
+use arka_domain::{AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext};
 use arka_infrastructure::{
     AuthPromptHandle, AuthPromptRequest, HostKeyDecision, HostKeyPromptRequest, HostKeyStatus,
     Zeroizing, AUTH_PROMPT_TIMEOUT,
@@ -30,7 +30,10 @@ use egui::{
 };
 
 use crate::{
-    forms::{AuthKind, HostDraft, ProfileDraft, QuickConnectDraft, SnippetDraft},
+    forms::{
+        jump_candidates, jump_chain_preview, jump_cycle_error, AuthKind, HostDraft, ProfileDraft,
+        QuickConnectDraft, SnippetDraft,
+    },
     sftp_panel::SftpPanel,
     shortcuts::Shortcut,
     terminal::{
@@ -88,6 +91,11 @@ pub struct ArkaApp {
     /// Last known git state per saved host (ARK-609). Filled from the git panel
     /// result of the inspected target; memory-only, never persisted.
     host_git: HashMap<String, HostGitSummary>,
+    /// Last known CPU/RAM per saved host (ARK-308). Filled from each tab's
+    /// latest metrics sample; memory-only, never persisted.
+    host_metrics: HashMap<String, HostMetricsSummary>,
+    /// Effective metrics interval resolved from `config.json` (ARK-306).
+    metrics_interval_seconds: u64,
     sftp: Option<SftpPanel>,
     forwards: Option<ForwardsPanel>,
     palette: Option<PaletteState>,
@@ -245,6 +253,43 @@ impl HostGitSummary {
         let state = if self.dirty { "con cambios sin commitear" } else { "limpio" };
         format!("Último git conocido de este host: {} ({state})", self.root)
     }
+}
+
+/// Last known CPU/RAM sample for one saved host (ARK-308).
+///
+/// Filled from the metrics of any open tab of that host, so the sidebar never
+/// polls on its own. It lives in memory and is never persisted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HostMetricsSummary {
+    cpu_percent: f32,
+    memory_percent: f32,
+}
+
+impl HostMetricsSummary {
+    fn from_metrics(metrics: &ServerMetrics) -> Self {
+        Self { cpu_percent: metrics.cpu_percent(), memory_percent: metrics.memory_percent() }
+    }
+
+    fn cpu_label(&self) -> String {
+        format!("CPU {:.0}%", self.cpu_percent)
+    }
+
+    fn ram_label(&self) -> String {
+        format!("RAM {:.0}%", self.memory_percent)
+    }
+
+    fn tooltip(&self) -> String {
+        format!(
+            "Últimas métricas conocidas de este host: CPU {:.0}% · RAM {:.0}%",
+            self.cpu_percent, self.memory_percent
+        )
+    }
+}
+
+/// Spanish label for the configured metrics poll interval (ARK-306).
+#[must_use]
+fn metrics_interval_label(seconds: u64) -> String {
+    format!("Sondeo cada {seconds} s")
 }
 
 /// Validated payload of the «Añadir worktree» form.
@@ -1088,6 +1133,12 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
         }
         _ => AuthMethod::Agent,
     };
+    let jump_host_id = match host.jump_host_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            raw.parse::<HostId>().map_err(|_| "Identificador de bastión inválido.".to_owned())?,
+        ),
+        _ => None,
+    };
     Ok(UpdateHost {
         id,
         name: host.name.clone(),
@@ -1097,7 +1148,7 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
         auth,
         tags: host.tags.clone(),
         group: group.map(str::to_owned),
-        jump_host_id: None,
+        jump_host_id,
         password: None,
     })
 }
@@ -1163,6 +1214,7 @@ impl ArkaApp {
         let host_key_prompts = runtime.host_key_prompts;
         let auth_prompts = runtime.auth_prompts;
         let auth_prompt_handle = runtime.auth_prompt_handle;
+        let metrics_interval_seconds = runtime.config.metrics_interval_seconds;
         let application = runtime.application;
         let profile = application.query(GetProfile).ok().flatten();
         let hosts = application.query(ListHosts).unwrap_or_default();
@@ -1207,6 +1259,8 @@ impl ArkaApp {
             git: GitPanel::default(),
             changes: None,
             host_git: HashMap::new(),
+            host_metrics: HashMap::new(),
+            metrics_interval_seconds,
             sftp: None,
             forwards: None,
             palette: None,
@@ -2342,6 +2396,7 @@ impl ArkaApp {
                         &self.selected_hosts,
                         &reasons,
                         &self.host_git,
+                        &self.host_metrics,
                         &mut action,
                     );
                 } else if let Some(node) = tree.first() {
@@ -2355,6 +2410,7 @@ impl ArkaApp {
                             self.selected_hosts.contains(&host.id),
                             reasons.get(&host.id).map(String::as_str),
                             self.host_git.get(&host.id),
+                            self.host_metrics.get(&host.id),
                         ) {
                             action = Some(selected);
                         }
@@ -2795,6 +2851,19 @@ impl ArkaApp {
 
     fn render_metrics(&mut self, ui: &mut Ui) {
         let accent = self.accent();
+        // ARK-306: this interval comes from `config.json`, but `terminal.rs`
+        // still polls every 2 s. The header shows the configured value and the
+        // tooltip documents the limitation until `MetricsState` accepts it.
+        let _ = ui
+            .label(
+                RichText::new(metrics_interval_label(self.metrics_interval_seconds))
+                    .small()
+                    .color(self.theme.muted),
+            )
+            .on_hover_text(
+                "Intervalo configurado en config.json. El sondeo real del terminal sigue \
+                 siendo cada 2 s.",
+            );
         let Some(index) = self.active else {
             ui.add_space(12.0);
             ui.label(RichText::new("MÉTRICAS").small().color(self.theme.muted));
@@ -4342,6 +4411,7 @@ impl ArkaApp {
             return;
         };
         let accent = self.accent();
+        let candidates = jump_candidates(&self.hosts, draft.editing.as_deref());
         let mut action = None;
 
         egui::Window::new(if draft.is_editing() { "Editar host" } else { "Nuevo host SSH" })
@@ -4407,6 +4477,50 @@ impl ArkaApp {
                 field(ui, &self.theme, "Grupo", &mut draft.group, "AWS, oficina…");
                 field(ui, &self.theme, "Tags (separados por coma)", &mut draft.tags, "prod, web");
 
+                ui.add_space(4.0);
+                ui.label(RichText::new("Bastión (ProxyJump)").small().color(self.theme.muted));
+                let selected_jump = draft
+                    .jump_host_id
+                    .as_deref()
+                    .and_then(|id| self.hosts.iter().find(|host| host.id == id))
+                    .map_or_else(|| "Ninguno".to_owned(), |host| host.name.clone());
+                egui::ComboBox::from_id_salt("host-jump-host")
+                    .selected_text(selected_jump)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(draft.jump_host_id.is_none(), "Ninguno").clicked() {
+                            draft.jump_host_id = None;
+                        }
+                        for candidate in &candidates {
+                            let selected =
+                                draft.jump_host_id.as_deref() == Some(candidate.id.as_str());
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    format!("{} · {}", candidate.name, candidate.endpoint()),
+                                )
+                                .clicked()
+                            {
+                                draft.jump_host_id = Some(candidate.id.clone());
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(jump_chain_preview(
+                        &self.hosts,
+                        draft.editing.as_deref(),
+                        draft.jump_host_id.as_deref(),
+                    ))
+                    .small()
+                    .color(self.theme.muted),
+                );
+                if let Some(error) = jump_cycle_error(
+                    &self.hosts,
+                    draft.editing.as_deref(),
+                    draft.jump_host_id.as_deref(),
+                ) {
+                    ui.label(RichText::new(error).small().color(self.theme.red));
+                }
+
                 if draft.is_editing() {
                     ui.add_space(6.0);
                     ui.label(
@@ -4458,6 +4572,15 @@ impl ArkaApp {
                     .cloned();
             }
             Some(HostEditorAction::Save) => {
+                if let Some(error) = jump_cycle_error(
+                    &self.hosts,
+                    draft.editing.as_deref(),
+                    draft.jump_host_id.as_deref(),
+                ) {
+                    draft.error = Some(error);
+                    self.draft = Some(draft);
+                    return;
+                }
                 let result = if draft.is_editing() {
                     draft.update_command().map_err(|error| error.to_string()).and_then(|command| {
                         self.application
@@ -4947,6 +5070,18 @@ impl eframe::App for ArkaApp {
         for tab in &mut self.tabs {
             tab.poll_metrics(&self.application, &ctx);
         }
+        let summaries: Vec<(String, HostMetricsSummary)> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let host_id = tab.host_id?;
+                let metrics = tab.metrics.latest.as_ref()?;
+                Some((host_id.to_string(), HostMetricsSummary::from_metrics(metrics)))
+            })
+            .collect();
+        for (host_id, summary) in summaries {
+            self.host_metrics.insert(host_id, summary);
+        }
         let git_updated = self.git.poll(&ctx);
         if git_updated {
             let summary = match (&self.git.target, &self.git.context) {
@@ -5100,6 +5235,7 @@ fn group_nodes(
     selected: &BTreeSet<String>,
     reasons: &HashMap<String, String>,
     host_git: &HashMap<String, HostGitSummary>,
+    host_metrics: &HashMap<String, HostMetricsSummary>,
     action: &mut Option<HostAction>,
 ) {
     for node in nodes {
@@ -5117,6 +5253,7 @@ fn group_nodes(
                         selected.contains(&host.id),
                         reasons.get(&host.id).map(String::as_str),
                         host_git.get(&host.id),
+                        host_metrics.get(&host.id),
                     ) {
                         *action = Some(selected_action);
                     }
@@ -5130,6 +5267,7 @@ fn group_nodes(
                     selected,
                     reasons,
                     host_git,
+                    host_metrics,
                     action,
                 );
             });
@@ -5192,6 +5330,7 @@ fn host_card(
     selected: bool,
     reason: Option<&str>,
     git_summary: Option<&HostGitSummary>,
+    metrics_summary: Option<&HostMetricsSummary>,
 ) -> Option<HostAction> {
     let mut action = None;
     let card = Frame::new().fill(palette.card).corner_radius(10).inner_margin(10).show(ui, |ui| {
@@ -5249,6 +5388,17 @@ fn host_card(
                     .scope(|ui| theme::chip(ui, &summary.chip_label(), color))
                     .response
                     .on_hover_text(summary.tooltip());
+            }
+            if let Some(summary) = metrics_summary {
+                for (label, value) in [
+                    (summary.cpu_label(), summary.cpu_percent),
+                    (summary.ram_label(), summary.memory_percent),
+                ] {
+                    let _ = ui
+                        .scope(|ui| theme::chip(ui, &label, theme::load_color(value)))
+                        .response
+                        .on_hover_text(summary.tooltip());
+                }
             }
         });
     });
@@ -5442,6 +5592,7 @@ mod tests {
             key_path: None,
             tags: Vec::new(),
             group: None,
+            jump_host_id: None,
             has_password: false,
             favorite: false,
             updated_at: String::new(),
@@ -6257,6 +6408,25 @@ mod tests {
     }
 
     #[test]
+    fn metrics_summary_formats_compact_badges() {
+        let metrics = ServerMetrics::new(42.4, 512, 1024, None, None, 12.0, chrono::Utc::now())
+            .expect("métricas válidas");
+        let summary = HostMetricsSummary::from_metrics(&metrics);
+
+        assert_eq!(summary.cpu_label(), "CPU 42%");
+        assert_eq!(summary.ram_label(), "RAM 50%");
+        let tooltip = summary.tooltip();
+        assert!(tooltip.contains("CPU 42%"), "tooltip inesperado: {tooltip}");
+        assert!(tooltip.contains("RAM 50%"), "tooltip inesperado: {tooltip}");
+    }
+
+    #[test]
+    fn metrics_interval_label_shows_the_configured_seconds() {
+        assert_eq!(metrics_interval_label(2), "Sondeo cada 2 s");
+        assert_eq!(metrics_interval_label(10), "Sondeo cada 10 s");
+    }
+
+    #[test]
     fn update_for_group_keeps_the_endpoint_and_changes_only_the_group() {
         let mut host_view = host_in_group("nope", "api", None);
         assert!(update_for_group(&host_view, Some("AWS")).is_err(), "id inválido");
@@ -6264,12 +6434,15 @@ mod tests {
         let host_id = HostId::new();
         host_view.id = host_id.to_string();
         host_view.tags = vec!["prod".into()];
+        let bastion = HostId::new();
+        host_view.jump_host_id = Some(bastion.to_string());
         let command = update_for_group(&host_view, Some("AWS/producción")).expect("comando");
         assert_eq!(command.id, host_id);
         assert_eq!(command.name, "api");
         assert_eq!(command.hostname, "example.com");
         assert_eq!(command.group.as_deref(), Some("AWS/producción"));
         assert_eq!(command.tags, vec!["prod".to_owned()]);
+        assert_eq!(command.jump_host_id, Some(bastion), "el bastión debe conservarse");
         assert!(matches!(command.auth, AuthMethod::Agent));
         assert!(command.password.is_none(), "no se toca el secreto guardado");
 

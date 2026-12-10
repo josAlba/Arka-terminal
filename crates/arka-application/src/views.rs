@@ -13,6 +13,8 @@ pub struct HostView {
     pub key_path: Option<String>,
     pub tags: Vec<String>,
     pub group: Option<String>,
+    /// Id of the saved bastion used to reach this host (ProxyJump, ARK-109).
+    pub jump_host_id: Option<String>,
     pub has_password: bool,
     pub favorite: bool,
     pub updated_at: String,
@@ -36,6 +38,7 @@ impl HostView {
             key_path,
             tags: host.tags().map(str::to_owned).collect(),
             group: host.group().map(str::to_owned),
+            jump_host_id: host.jump_host_id().map(|id| id.to_string()),
             has_password,
             favorite: host.is_favorite(),
             updated_at: host.updated_at().to_rfc3339(),
@@ -176,7 +179,7 @@ impl SessionView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arka_domain::{Profile, ProfileId};
+    use arka_domain::{Host, HostId, NewHost, Profile, ProfileId};
     use chrono::DateTime;
 
     fn profile() -> Profile {
@@ -188,6 +191,30 @@ mod tests {
             DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         )
         .expect("perfil válido")
+    }
+
+    #[test]
+    fn host_view_exposes_the_jump_host_id() {
+        let bastion = HostId::new();
+        let host = Host::create(
+            HostId::new(),
+            NewHost {
+                name: "Prod".into(),
+                hostname: "prod.example.com".into(),
+                port: None,
+                username: "deploy".into(),
+                auth: arka_domain::AuthMethod::Agent,
+                tags: Vec::new(),
+                group: None,
+                jump_host_id: Some(bastion),
+            },
+            DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
+        )
+        .expect("host válido");
+
+        let view = HostView::from_host(&host, false);
+
+        assert_eq!(view.jump_host_id.as_deref(), Some(bastion.to_string().as_str()));
     }
 
     #[test]

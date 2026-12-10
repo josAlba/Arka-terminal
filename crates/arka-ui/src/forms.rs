@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use arka_application::{
     CreateHost, CreateSnippet, HostView, KnownHostKeyView, ProfileView, QuickConnect, SaveProfile,
     SnippetView, UpdateHost, UpdateSnippet,
@@ -166,6 +168,115 @@ impl ProfileDraft {
     }
 }
 
+/// Whether the jump chain that starts at `start_id` reaches `target_id`.
+///
+/// Hosts are walked through their saved `jump_host_id`. A repeated id stops the
+/// walk, so a database with a pre-existing cycle can never make it loop.
+fn jump_chain_contains(hosts: &[HostView], start_id: &str, target_id: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut current = start_id.to_owned();
+    loop {
+        if !seen.insert(current.clone()) {
+            return false;
+        }
+        if current == target_id {
+            return true;
+        }
+        let Some(next) = hosts
+            .iter()
+            .find(|host| host.id == current)
+            .and_then(|host| host.jump_host_id.as_deref())
+        else {
+            return false;
+        };
+        current = next.to_owned();
+    }
+}
+
+/// Saved hosts that can act as the bastion of the host being edited.
+///
+/// Excludes the host itself and every host whose own chain reaches it, because
+/// selecting any of those would close a cycle (ARK-109).
+#[must_use]
+pub fn jump_candidates(hosts: &[HostView], editing_id: Option<&str>) -> Vec<HostView> {
+    hosts
+        .iter()
+        .filter(|candidate| Some(candidate.id.as_str()) != editing_id)
+        .filter(|candidate| match editing_id {
+            Some(target) => !jump_chain_contains(hosts, &candidate.id, target),
+            None => true,
+        })
+        .cloned()
+        .collect()
+}
+
+/// Display names of the saved hosts traversed by `jump_host_id`, in order.
+#[must_use]
+pub fn jump_chain_names(hosts: &[HostView], jump_host_id: Option<&str>) -> Vec<String> {
+    let Some(first) = jump_host_id else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut current = first.to_owned();
+    loop {
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        let Some(host) = hosts.iter().find(|host| host.id == current) else {
+            break;
+        };
+        names.push(host.name.clone());
+        let Some(next) = host.jump_host_id.as_deref() else {
+            break;
+        };
+        current = next.to_owned();
+    }
+    names
+}
+
+/// Spanish preview of the resulting connection chain.
+#[must_use]
+pub fn jump_chain_preview(
+    hosts: &[HostView],
+    editing_id: Option<&str>,
+    jump_host_id: Option<&str>,
+) -> String {
+    if jump_host_id.is_none() {
+        return "Conexión directa, sin bastión.".to_owned();
+    }
+    let own = editing_id
+        .and_then(|id| hosts.iter().find(|host| host.id == id))
+        .map_or_else(|| "este host".to_owned(), |host| host.name.clone());
+    let mut parts = vec![own];
+    parts.extend(jump_chain_names(hosts, jump_host_id));
+    format!("Conexión: {}", parts.join(" → "))
+}
+
+/// Spanish error when the selected bastion would close a cycle.
+#[must_use]
+pub fn jump_cycle_error(
+    hosts: &[HostView],
+    editing_id: Option<&str>,
+    jump_host_id: Option<&str>,
+) -> Option<String> {
+    let target = editing_id?;
+    let start = jump_host_id?;
+    jump_chain_contains(hosts, start, target).then(|| {
+        "El bastión elegido crea un ciclo en la cadena de jump hosts; elige otro.".to_owned()
+    })
+}
+
+fn parse_jump_host(raw: Option<&str>) -> Result<Option<HostId>, String> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => raw
+            .parse::<HostId>()
+            .map(Some)
+            .map_err(|_| "Identificador de bastión inválido.".to_owned()),
+        None => Ok(None),
+    }
+}
+
 /// Editable state of the host create/edit modal.
 #[derive(Debug, Clone)]
 pub struct HostDraft {
@@ -179,6 +290,8 @@ pub struct HostDraft {
     pub password: String,
     pub tags: String,
     pub group: String,
+    /// Saved bastion selected for this host (ProxyJump, ARK-109).
+    pub jump_host_id: Option<String>,
     pub known_keys: Vec<KnownHostKeyView>,
     pub known_hosts_error: Option<String>,
     pub error: Option<String>,
@@ -197,6 +310,7 @@ impl Default for HostDraft {
             password: String::new(),
             tags: String::new(),
             group: String::new(),
+            jump_host_id: None,
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -228,6 +342,7 @@ impl HostDraft {
             password: String::new(),
             tags: view.tags.join(", "),
             group: view.group.clone().unwrap_or_default(),
+            jump_host_id: view.jump_host_id.clone(),
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -314,7 +429,7 @@ impl HostDraft {
             auth: self.auth_method(),
             tags: self.tag_list(),
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
-            jump_host_id: None,
+            jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
         })
     }
@@ -336,7 +451,7 @@ impl HostDraft {
             auth: self.auth_method(),
             tags: self.tag_list(),
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
-            jump_host_id: None,
+            jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
         })
     }
@@ -699,6 +814,107 @@ mod tests {
         assert!(lines[0].contains("ssh-ed25519"), "línea inesperada: {}", lines[0]);
         assert!(lines[0].contains("SHA256:abc"), "línea inesperada: {}", lines[0]);
         assert!(lines[1].contains("SHA256:def"), "línea inesperada: {}", lines[1]);
+    }
+
+    fn view(id: &str, name: &str, jump_host_id: Option<&str>) -> HostView {
+        HostView {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            hostname: format!("{id}.example.com"),
+            port: 22,
+            username: "deploy".into(),
+            auth_kind: "agent".into(),
+            key_path: None,
+            tags: Vec::new(),
+            group: None,
+            jump_host_id: jump_host_id.map(str::to_owned),
+            has_password: false,
+            favorite: false,
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn host_draft_passes_the_selected_jump_host() {
+        let bastion = HostId::new();
+        let mut draft = HostDraft::new();
+        draft.name = "Prod".into();
+        draft.hostname = "prod.example.com".into();
+        draft.username = "deploy".into();
+        draft.jump_host_id = Some(bastion.to_string());
+
+        let command = draft.create_command().unwrap();
+        assert_eq!(command.jump_host_id, Some(bastion));
+
+        draft.editing = Some(HostId::new().to_string());
+        let command = draft.update_command().unwrap();
+        assert_eq!(command.jump_host_id, Some(bastion));
+
+        draft.jump_host_id = None;
+        assert_eq!(draft.update_command().unwrap().jump_host_id, None);
+    }
+
+    #[test]
+    fn host_draft_rejects_an_invalid_jump_host() {
+        let mut draft = HostDraft::new();
+        draft.name = "Prod".into();
+        draft.hostname = "prod.example.com".into();
+        draft.username = "deploy".into();
+        draft.jump_host_id = Some("no-es-un-uuid".into());
+
+        let error = draft.create_command().unwrap_err();
+        assert!(error.contains("bastión"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn jump_candidates_exclude_the_host_and_its_dependants() {
+        let hosts = vec![
+            view("a", "A", Some("b")),
+            view("b", "B", Some("c")),
+            view("c", "C", None),
+            view("d", "D", Some("b")),
+        ];
+
+        let candidates = jump_candidates(&hosts, Some("b"));
+        let ids: Vec<&str> = candidates.iter().map(|host| host.id.as_str()).collect();
+
+        assert_eq!(ids, vec!["c"], "b y sus dependientes (a, d) no pueden ser su bastión");
+    }
+
+    #[test]
+    fn jump_candidates_for_a_new_host_include_every_saved_host() {
+        let hosts = vec![view("a", "A", Some("b")), view("b", "B", None)];
+
+        let candidates = jump_candidates(&hosts, None);
+
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn jump_chain_preview_lists_the_hops_in_order() {
+        let hosts = vec![
+            view("a", "Producción", Some("b")),
+            view("b", "Bastión", Some("c")),
+            view("c", "Salto", None),
+        ];
+
+        assert_eq!(
+            jump_chain_preview(&hosts, Some("a"), Some("b")),
+            "Conexión: Producción → Bastión → Salto"
+        );
+        assert_eq!(jump_chain_preview(&hosts, Some("a"), None), "Conexión directa, sin bastión.");
+    }
+
+    #[test]
+    fn jump_cycle_error_flags_a_closed_chain() {
+        let hosts = vec![view("a", "A", None), view("b", "B", Some("a"))];
+
+        let error = jump_cycle_error(&hosts, Some("a"), Some("b")).expect("debe avisar del ciclo");
+        assert!(error.contains("ciclo"), "mensaje inesperado: {error}");
+        assert_eq!(jump_cycle_error(&hosts, Some("a"), Some("b")), Some(error));
+
+        let hosts = vec![view("a", "A", None), view("b", "B", None)];
+        assert_eq!(jump_cycle_error(&hosts, Some("a"), Some("b")), None);
     }
 
     #[test]
