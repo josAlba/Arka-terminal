@@ -13,16 +13,24 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
   keepalive y reconexión automática que reabre las pestañas.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
 - **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
-  local como en el host remoto; permite ver diff, stage/unstage y commit local.
+  local como en el host remoto; permite ver diff, stage/unstage, commit y
+  cambiar o crear ramas.
+- **Paneles divididos** (derecha/abajo) y pestañas reordenables por arrastre o
+  menú contextual.
+- **Búsqueda en el scrollback** con resaltado y navegación, historial de
+  comandos por pestaña y autocompletado del composer.
+- **Apariencia configurable**: temas oscuro, claro y alto contraste, tamaño de
+  fuente 12–24 px.
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
-- **Secretos en el keyring del sistema** con fallback a `secrets.json` (`0600`,
-  sin cifrar) y aviso de arranque si el keyring no está disponible.
+- **Secretos en el keyring del sistema** con fallback a `secrets.json` (`0600`),
+  cifrado opcional con passphrase (Argon2id + XChaCha20-Poly1305) y aviso de
+  arranque si el keyring no está disponible.
 
 > Estado: **MVP funcional**. Incluye terminal local y SSH, chat/terminal real,
 > métricas en vivo, git local y remoto, perfil con Gravatar, keyring con fallback,
-> reconexión con replay, snippets, conexión rápida y empaquetado Linux. Quedan
-> features de producto (SFTP, paneles divididos, diff/commit, shell integration)
-> en el backlog de GitHub.
+> reconexión con replay, snippets, conexión rápida, paneles divididos, temas y
+> empaquetado Linux/macOS/Windows. Quedan features de producto (SFTP, port
+> forwarding, jump host, shell integration, i18n) en el backlog de GitHub.
 
 ## Arranque rápido
 

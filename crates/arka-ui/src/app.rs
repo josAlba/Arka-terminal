@@ -18,7 +18,9 @@ use arka_application::{
 use arka_domain::{HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
 use eframe::CreationContext;
-use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align, Align2, Color32, Frame, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 use crate::{
     forms::{AuthKind, HostDraft, ProfileDraft, QuickConnectDraft, SnippetDraft},
@@ -50,6 +52,8 @@ pub struct ArkaApp {
     snippet_prompt: Option<SnippetPrompt>,
     tabs: Vec<SessionTab>,
     active: Option<usize>,
+    pane: PaneLayout,
+    focus: PaneFocus,
     git: GitPanel,
     changes: Option<ChangesPanel>,
     toast: Option<Toast>,
@@ -225,6 +229,125 @@ fn tab_git_target(tab: &SessionTab) -> Option<GitTarget> {
     }
 }
 
+/// Where the secondary pane goes when the workspace is split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitKind {
+    /// Secondary pane to the right of the primary (side by side).
+    Right,
+    /// Secondary pane below the primary (stacked).
+    Down,
+}
+
+/// Split-pane layout for the workspace (ARK-206).
+///
+/// The workspace holds **at most two** panes. The *primary* pane always shows
+/// the active tab (`ArkaApp::active`); the *secondary* pane shows one other tab,
+/// stored by index. Because the model is built on tab indices, every removal or
+/// reorder must be remapped through [`PaneLayout::after_removal`] and
+/// [`PaneLayout::after_move`] so the secondary keeps showing the same tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PaneLayout {
+    #[default]
+    Single,
+    /// Secondary pane to the right of the primary (side by side).
+    Horizontal { secondary: usize },
+    /// Secondary pane below the primary (stacked).
+    Vertical { secondary: usize },
+}
+
+impl PaneLayout {
+    /// Tab index shown in the secondary pane, if the workspace is split.
+    fn secondary(self) -> Option<usize> {
+        match self {
+            Self::Single => None,
+            Self::Horizontal { secondary } | Self::Vertical { secondary } => Some(secondary),
+        }
+    }
+
+    /// Builds a split when `candidate` is a valid tab that is not `active`.
+    fn split(kind: SplitKind, active: usize, candidate: usize, tabs: usize) -> Option<Self> {
+        if active >= tabs || candidate >= tabs || candidate == active {
+            return None;
+        }
+        Some(match kind {
+            SplitKind::Right => Self::Horizontal { secondary: candidate },
+            SplitKind::Down => Self::Vertical { secondary: candidate },
+        })
+    }
+
+    fn collapse(self) -> Self {
+        Self::Single
+    }
+
+    /// Replaces the secondary tab while keeping the current orientation.
+    fn with_secondary(self, secondary: usize) -> Self {
+        match self {
+            Self::Single => Self::Single,
+            Self::Horizontal { .. } => Self::Horizontal { secondary },
+            Self::Vertical { .. } => Self::Vertical { secondary },
+        }
+    }
+
+    /// Keeps the secondary valid after `removed` was deleted, leaving `len` tabs.
+    ///
+    /// The split collapses when the secondary itself disappears, when fewer than
+    /// two tabs remain, or when the surviving primary would point at the same
+    /// tab (a split must never show one tab twice).
+    fn after_removal(self, removed: usize, active: Option<usize>, len: usize) -> Self {
+        let Some(secondary) = self.secondary() else {
+            return Self::Single;
+        };
+        if secondary == removed || len < 2 {
+            return Self::Single;
+        }
+        let secondary = if secondary > removed { secondary - 1 } else { secondary };
+        if secondary >= len || Some(secondary) == active {
+            return Self::Single;
+        }
+        self.with_secondary(secondary)
+    }
+
+    /// Keeps the secondary valid after the tab at `from` moved to `to`.
+    fn after_move(self, from: usize, to: usize) -> Self {
+        match self.secondary() {
+            Some(secondary) => self.with_secondary(remap_index(secondary, from, to)),
+            None => Self::Single,
+        }
+    }
+}
+
+/// Which pane received the last click; input and snippet insertion follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PaneFocus {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+/// Index of `index` after the element at `from` is moved to `to`.
+fn remap_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// Moves `from` to `to` in place. Returns `false` when the move is a no-op or
+/// any index is out of bounds.
+fn move_tab<T>(tabs: &mut Vec<T>, from: usize, to: usize) -> bool {
+    if from == to || from >= tabs.len() || to >= tabs.len() {
+        return false;
+    }
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    true
+}
+
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
@@ -258,6 +381,8 @@ impl ArkaApp {
             snippet_prompt: None,
             tabs: Vec::new(),
             active: None,
+            pane: PaneLayout::Single,
+            focus: PaneFocus::Primary,
             git: GitPanel::default(),
             changes: None,
             toast: None,
@@ -328,8 +453,17 @@ impl ArkaApp {
         self.append_command(&snippet.command, &snippet.name);
     }
 
+    /// Tab that should receive snippet input: the secondary pane while it has
+    /// focus, otherwise the active (primary) tab.
+    fn focused_tab(&self) -> Option<usize> {
+        match (self.pane.secondary(), self.focus) {
+            (Some(secondary), PaneFocus::Secondary) => Some(secondary),
+            _ => self.active,
+        }
+    }
+
     fn append_command(&mut self, command: &str, label: &str) {
-        let Some(index) = self.active else {
+        let Some(index) = self.focused_tab() else {
             self.info("Abre un terminal para insertar el snippet.");
             return;
         };
@@ -474,16 +608,120 @@ impl ArkaApp {
         }
     }
 
+    /// Selects `index` as the primary tab (ARK-207 keeps panes coherent).
+    ///
+    /// In a split the active tab is the primary pane, so selecting the tab that
+    /// currently fills the secondary pane swaps both panes instead of showing
+    /// the same tab twice.
+    fn select_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.pane.secondary() == Some(index) {
+            match self.active {
+                Some(active) => self.pane = self.pane.with_secondary(active),
+                None => self.pane = self.pane.collapse(),
+            }
+        }
+        self.active = Some(index);
+    }
+
+    /// Moves a tab and keeps both the active index and the secondary pane
+    /// pointing at the same tab (ARK-207).
+    fn reorder_tab(&mut self, from: usize, to: usize) {
+        if !move_tab(&mut self.tabs, from, to) {
+            return;
+        }
+        self.active = self.active.map(|active| remap_index(active, from, to));
+        self.pane = self.pane.after_move(from, to);
+    }
+
     fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
         if let Some(tab) = self.tabs.get(index) {
             let _ =
                 self.application.dispatch(arka_application::CloseSession { session_id: tab.id });
         }
-        if index < self.tabs.len() {
-            self.tabs.remove(index);
+        let secondary = self.pane.secondary();
+        self.tabs.remove(index);
+        let len = self.tabs.len();
+        let new_active = if len == 0 {
+            None
+        } else {
+            match self.active {
+                Some(active) if active == index => {
+                    // The primary closes: promote the secondary to avoid losing
+                    // the other pane; the split then collapses to a single pane.
+                    secondary
+                        .map(|secondary| if secondary > index { secondary - 1 } else { secondary })
+                        .filter(|secondary| *secondary < len)
+                        .or_else(|| Some(index.min(len - 1)))
+                }
+                Some(active) if active > index => Some(active - 1),
+                Some(active) => Some(active),
+                None => Some(index.min(len - 1)),
+            }
+        };
+        self.pane = self.pane.after_removal(index, new_active, len);
+        self.active = new_active;
+        if self.pane.secondary().is_none() {
+            self.focus = PaneFocus::Primary;
         }
-        self.active =
-            if self.tabs.is_empty() { None } else { Some(index.min(self.tabs.len() - 1)) };
+    }
+
+    /// Splits the workspace so the first other tab fills the secondary pane.
+    fn split_pane(&mut self, kind: SplitKind) {
+        if let Some(secondary) = self.pane.secondary() {
+            // Already split: only re-orient the existing secondary pane.
+            self.pane = match kind {
+                SplitKind::Right => PaneLayout::Horizontal { secondary },
+                SplitKind::Down => PaneLayout::Vertical { secondary },
+            };
+            return;
+        }
+        let Some(active) = self.active else {
+            self.info("Abre un terminal para dividir el área.");
+            return;
+        };
+        let candidate = (0..self.tabs.len()).find(|index| *index != active);
+        match candidate
+            .and_then(|candidate| PaneLayout::split(kind, active, candidate, self.tabs.len()))
+        {
+            Some(layout) => {
+                self.pane = layout;
+                self.focus = PaneFocus::Primary;
+            }
+            None => self.info("Abre otra pestaña para dividir el área."),
+        }
+    }
+
+    /// Whether the pane that owns input is a raw terminal.
+    fn focused_tab_is_raw(&self) -> bool {
+        self.focused_tab().and_then(|index| self.tabs.get(index)).is_some_and(|tab| tab.raw_mode)
+    }
+
+    /// Global pane shortcuts. They are skipped while a raw terminal owns focus,
+    /// because there `Ctrl+Shift+E/O/W` are forwarded to the remote shell.
+    fn handle_pane_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.focused_tab_is_raw() {
+            return;
+        }
+        let chord = Modifiers::CTRL | Modifiers::SHIFT;
+        let split_right = ctx.input_mut(|input| input.consume_key(chord, Key::E));
+        let split_down = ctx.input_mut(|input| input.consume_key(chord, Key::O));
+        let close_pane = ctx.input_mut(|input| input.consume_key(chord, Key::W));
+        if split_right {
+            self.split_pane(SplitKind::Right);
+        }
+        if split_down {
+            self.split_pane(SplitKind::Down);
+        }
+        if close_pane {
+            self.pane = self.pane.collapse();
+            self.focus = PaneFocus::Primary;
+        }
     }
 
     /// Target the git panel should follow: the active tab's working copy, or
@@ -792,60 +1030,274 @@ impl ArkaApp {
         }
     }
 
-    fn render_workspace(&mut self, ui: &mut Ui) {
-        if !self.tabs.is_empty() {
-            let mut select = self.active;
-            let mut close = None;
-            ui.horizontal_wrapped(|ui| {
-                for (index, tab) in self.tabs.iter().enumerate() {
-                    let marker = match tab.status {
-                        TabStatus::Connected => "●",
-                        TabStatus::Connecting | TabStatus::Reconnecting => "◐",
-                        TabStatus::Failed => "×",
-                        TabStatus::Closed => "○",
-                    };
-                    let selected = self.active == Some(index);
+    /// Tab strip with selection, close, split controls and reordering (ARK-207).
+    fn render_tab_strip(&mut self, ui: &mut Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let mut select = None;
+        let mut close = None;
+        let mut reorder = None;
+        let mut split = None;
+        let mut collapse = false;
+
+        ui.horizontal_wrapped(|ui| {
+            for (index, tab) in self.tabs.iter().enumerate() {
+                let marker = match tab.status {
+                    TabStatus::Connected => "●",
+                    TabStatus::Connecting | TabStatus::Reconnecting => "◐",
+                    TabStatus::Failed => "×",
+                    TabStatus::Closed => "○",
+                };
+                let selected = self.active == Some(index);
+                let fill = if selected { self.theme.panel } else { Color32::TRANSPARENT };
+                let frame = Frame::new()
+                    .fill(fill)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let drag = ui.dnd_drag_source(
+                                egui::Id::unique(("arka-tab-drag", index)),
+                                index,
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{marker} {}", tab.title)).size(13.0),
+                                    );
+                                },
+                            );
+                            if drag.response.clicked() {
+                                select = Some(index);
+                            }
+                            if tab.bell {
+                                ui.label(
+                                    RichText::new("!").small().strong().color(self.theme.amber),
+                                )
+                                .on_hover_text("Este terminal pide atención");
+                            }
+                            if ui.small_button("×").on_hover_text("Cerrar pestaña").clicked() {
+                                close = Some(index);
+                            }
+                        });
+                    });
+                let response = frame.response;
+                if let Some(dragged) = response.dnd_release_payload::<usize>() {
+                    if *dragged != index {
+                        reorder = Some((*dragged, index));
+                    }
+                }
+                response.context_menu(|ui| {
                     if ui
-                        .selectable_label(
-                            selected,
-                            RichText::new(format!("{marker} {}", tab.title)).size(13.0),
+                        .add_enabled(index > 0, egui::Button::new("Mover a la izquierda"))
+                        .clicked()
+                    {
+                        reorder = Some((index, index - 1));
+                    }
+                    if ui
+                        .add_enabled(
+                            index + 1 < self.tabs.len(),
+                            egui::Button::new("Mover a la derecha"),
                         )
                         .clicked()
                     {
-                        select = Some(index);
+                        reorder = Some((index, index + 1));
                     }
-                    if tab.bell {
-                        ui.label(RichText::new("!").small().strong().color(self.theme.amber))
-                            .on_hover_text("Este terminal pide atención");
-                    }
-                    if ui.small_button("×").on_hover_text("Cerrar pestaña").clicked() {
-                        close = Some(index);
-                    }
-                    ui.add_space(2.0);
-                }
-            });
-            self.active = select;
-            if let Some(tab) = self.active.and_then(|index| self.tabs.get_mut(index)) {
-                tab.bell = false;
+                });
+                ui.add_space(2.0);
             }
             ui.separator();
-            if let Some(index) = close {
-                self.close_tab(index);
+            if self.pane.secondary().is_some() {
+                if ui
+                    .small_button("Cerrar panel")
+                    .on_hover_text("Cerrar el panel secundario (Ctrl+Shift+W)")
+                    .clicked()
+                {
+                    collapse = true;
+                }
+            } else {
+                if ui
+                    .small_button("Dividir →")
+                    .on_hover_text("Dividir a la derecha (Ctrl+Shift+E)")
+                    .clicked()
+                {
+                    split = Some(SplitKind::Right);
+                }
+                if ui
+                    .small_button("Dividir ↓")
+                    .on_hover_text("Dividir hacia abajo (Ctrl+Shift+O)")
+                    .clicked()
+                {
+                    split = Some(SplitKind::Down);
+                }
             }
+        });
+
+        if let Some((from, to)) = reorder {
+            self.reorder_tab(from, to);
         }
+        if let Some(index) = select {
+            self.select_tab(index);
+        }
+        if let Some(index) = close {
+            self.close_tab(index);
+        }
+        if collapse {
+            self.pane = self.pane.collapse();
+            self.focus = PaneFocus::Primary;
+        }
+        if let Some(kind) = split {
+            self.split_pane(kind);
+        }
+        if let Some(index) = self.active.and_then(|index| self.tabs.get_mut(index)) {
+            index.bell = false;
+        }
+    }
+
+    fn render_workspace(&mut self, ui: &mut Ui) {
+        self.render_tab_strip(ui);
 
         let Some(index) = self.active else {
             self.render_empty(ui);
             return;
         };
+        if index >= self.tabs.len() {
+            self.active = None;
+            self.pane = self.pane.collapse();
+            self.focus = PaneFocus::Primary;
+            self.render_empty(ui);
+            return;
+        }
+
+        // Defensive normalisation: a split never shows the primary tab twice
+        // nor a stale index. Anything invalid collapses to a single pane.
+        let layout = match self.pane {
+            PaneLayout::Horizontal { secondary }
+                if secondary < self.tabs.len() && secondary != index =>
+            {
+                PaneLayout::Horizontal { secondary }
+            }
+            PaneLayout::Vertical { secondary }
+                if secondary < self.tabs.len() && secondary != index =>
+            {
+                PaneLayout::Vertical { secondary }
+            }
+            _ => PaneLayout::Single,
+        };
+        self.pane = layout;
+        let Some(secondary) = layout.secondary() else {
+            self.focus = PaneFocus::Primary;
+            self.render_pane(ui, index, true);
+            return;
+        };
+
         let application = Arc::clone(&self.application);
         let profile = self.profile.clone();
         let accent = self.accent();
-        let Some(tab) = self.tabs.get_mut(index) else {
-            self.render_empty(ui);
+        match layout {
+            PaneLayout::Horizontal { .. } => {
+                egui::Panel::right("pane-secondary-right")
+                    .resizable(true)
+                    .default_size((ui.available_width() * 0.5).max(240.0))
+                    .size_range(egui::Rangef::new(180.0, (ui.available_width() - 180.0).max(180.0)))
+                    .show(ui, |ui| {
+                        self.render_secondary_pane(
+                            ui,
+                            secondary,
+                            &application,
+                            profile.as_ref(),
+                            accent,
+                        );
+                    });
+            }
+            PaneLayout::Vertical { .. } => {
+                egui::Panel::bottom("pane-secondary-bottom")
+                    .resizable(true)
+                    .default_size((ui.available_height() * 0.5).max(180.0))
+                    .size_range(egui::Rangef::new(
+                        120.0,
+                        (ui.available_height() - 160.0).max(120.0),
+                    ))
+                    .show(ui, |ui| {
+                        self.render_secondary_pane(
+                            ui,
+                            secondary,
+                            &application,
+                            profile.as_ref(),
+                            accent,
+                        );
+                    });
+            }
+            PaneLayout::Single => {}
+        }
+        // Metrics and git follow `active`, so only the primary pane feeds them.
+        self.render_pane(ui, index, true);
+    }
+
+    /// Renders one tab and records which pane owns input when it is clicked.
+    fn render_pane(&mut self, ui: &mut Ui, index: usize, primary: bool) {
+        let application = Arc::clone(&self.application);
+        let profile = self.profile.clone();
+        let accent = self.accent();
+        let pane_rect = ui.available_rect_before_wrap();
+        {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            tab.render(ui, &application, profile.as_ref(), accent);
+        }
+        if ui.rect_contains_pointer(pane_rect) && ui.input(|input| input.pointer.any_pressed()) {
+            self.focus = if primary { PaneFocus::Primary } else { PaneFocus::Secondary };
+        }
+    }
+
+    /// Secondary pane: a header picker plus the chosen tab's own view.
+    fn render_secondary_pane(
+        &mut self,
+        ui: &mut Ui,
+        secondary: usize,
+        application: &Arc<Application>,
+        profile: Option<&ProfileView>,
+        accent: Color32,
+    ) {
+        let mut chosen_apply = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PANEL SECUNDARIO").small().color(self.theme.muted));
+            let title = self.tabs.get(secondary).map(|tab| tab.title.clone()).unwrap_or_default();
+            let mut chosen = Some(secondary);
+            egui::ComboBox::from_id_salt("pane-secondary-picker").selected_text(title).show_ui(
+                ui,
+                |ui| {
+                    for (index, tab) in self.tabs.iter().enumerate() {
+                        if Some(index) == self.active {
+                            continue;
+                        }
+                        ui.selectable_value(&mut chosen, Some(index), &tab.title);
+                    }
+                },
+            );
+            if let Some(chosen) = chosen.filter(|chosen| *chosen != secondary) {
+                chosen_apply = Some(chosen);
+            }
+        });
+        if let Some(chosen) = chosen_apply {
+            if chosen < self.tabs.len() && Some(chosen) != self.active {
+                self.pane = self.pane.with_secondary(chosen);
+            }
+        }
+        ui.separator();
+        let Some(secondary) = self.pane.secondary() else {
             return;
         };
-        tab.render(ui, &application, profile.as_ref(), accent);
+        let pane_rect = ui.available_rect_before_wrap();
+        {
+            let Some(tab) = self.tabs.get_mut(secondary) else {
+                return;
+            };
+            tab.render(ui, application, profile, accent);
+        }
+        if ui.rect_contains_pointer(pane_rect) && ui.input(|input| input.pointer.any_pressed()) {
+            self.focus = PaneFocus::Secondary;
+        }
     }
 
     fn render_empty(&mut self, ui: &mut Ui) {
@@ -2185,6 +2637,9 @@ impl eframe::App for ArkaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_host_key_prompts();
+        if self.profile.is_some() {
+            self.handle_pane_shortcuts(&ctx);
+        }
         let mut cwds = Vec::new();
         for tab in &mut self.tabs {
             cwds.extend(tab.poll_events());
@@ -2793,5 +3248,99 @@ mod tests {
     fn no_bell_means_no_notification() {
         let mut tabs = vec![tab(None, None)];
         assert_eq!(take_bell_notification(&mut tabs, None), None);
+    }
+
+    #[test]
+    fn splitting_needs_two_distinct_tabs() {
+        assert_eq!(
+            PaneLayout::split(SplitKind::Right, 0, 1, 2),
+            Some(PaneLayout::Horizontal { secondary: 1 })
+        );
+        assert_eq!(
+            PaneLayout::split(SplitKind::Down, 0, 1, 2),
+            Some(PaneLayout::Vertical { secondary: 1 })
+        );
+        assert_eq!(
+            PaneLayout::split(SplitKind::Right, 0, 0, 2),
+            None,
+            "una pestaña no puede dividirse consigo misma"
+        );
+        assert_eq!(PaneLayout::split(SplitKind::Right, 0, 2, 2), None, "candidato fuera de rango");
+        assert_eq!(PaneLayout::split(SplitKind::Right, 2, 0, 2), None, "activa fuera de rango");
+    }
+
+    #[test]
+    fn collapsing_always_returns_to_single() {
+        assert_eq!(PaneLayout::Horizontal { secondary: 1 }.collapse(), PaneLayout::Single);
+        assert_eq!(PaneLayout::Vertical { secondary: 0 }.collapse(), PaneLayout::Single);
+        assert_eq!(PaneLayout::Single.collapse(), PaneLayout::Single);
+        assert_eq!(PaneLayout::Single.secondary(), None);
+    }
+
+    #[test]
+    fn removing_the_secondary_collapses_the_split() {
+        let pane = PaneLayout::Horizontal { secondary: 1 };
+        assert_eq!(pane.after_removal(1, Some(0), 1), PaneLayout::Single);
+    }
+
+    #[test]
+    fn removing_before_the_secondary_shifts_its_index() {
+        let pane = PaneLayout::Vertical { secondary: 2 };
+        assert_eq!(
+            pane.after_removal(0, Some(0), 2),
+            PaneLayout::Vertical { secondary: 1 },
+            "la pestaña secundaria sigue siendo la misma"
+        );
+    }
+
+    #[test]
+    fn removing_an_unrelated_tab_keeps_the_split() {
+        let pane = PaneLayout::Horizontal { secondary: 0 };
+        assert_eq!(pane.after_removal(1, Some(2), 2), PaneLayout::Horizontal { secondary: 0 });
+    }
+
+    #[test]
+    fn a_removal_that_would_duplicate_the_primary_collapses() {
+        let pane = PaneLayout::Horizontal { secondary: 1 };
+        assert_eq!(
+            pane.after_removal(0, Some(1), 1),
+            PaneLayout::Single,
+            "el primario y el secundario nunca muestran la misma pestaña"
+        );
+    }
+
+    #[test]
+    fn moving_a_tab_reorders_at_bounds() {
+        let mut tabs = vec!["a", "b", "c"];
+        assert!(move_tab(&mut tabs, 0, 2));
+        assert_eq!(tabs, vec!["b", "c", "a"]);
+        assert!(move_tab(&mut tabs, 2, 0));
+        assert_eq!(tabs, vec!["a", "b", "c"]);
+        assert!(!move_tab(&mut tabs, 1, 1), "mover a la misma posición no cambia nada");
+        assert!(!move_tab(&mut tabs, 0, 3), "destino fuera de rango");
+        assert!(!move_tab(&mut tabs, 3, 0), "origen fuera de rango");
+        assert_eq!(tabs, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn remapping_tracks_the_moved_and_shifted_indices() {
+        assert_eq!(remap_index(0, 0, 2), 2, "la pestaña movida sigue su nuevo sitio");
+        assert_eq!(remap_index(2, 2, 0), 0);
+        assert_eq!(remap_index(1, 0, 2), 0, "las intermedias se desplazan a la izquierda");
+        assert_eq!(remap_index(2, 0, 2), 1);
+        assert_eq!(remap_index(1, 2, 0), 2, "las intermedias se desplazan a la derecha");
+        assert_eq!(remap_index(0, 2, 0), 1);
+        assert_eq!(remap_index(1, 1, 1), 1);
+    }
+
+    #[test]
+    fn reordering_remaps_the_secondary_pane() {
+        let pane = PaneLayout::Horizontal { secondary: 2 };
+        assert_eq!(
+            pane.after_move(0, 2),
+            PaneLayout::Horizontal { secondary: 1 },
+            "el panel secundario sigue mostrando la misma pestaña"
+        );
+        assert_eq!(PaneLayout::Single.after_move(0, 2), PaneLayout::Single);
     }
 }
