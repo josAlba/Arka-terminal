@@ -180,6 +180,8 @@ dibujan iniciales con el color de acento elegido.
 - [`docs/architecture.md`](docs/architecture.md)
 - [`docs/installation.md`](docs/installation.md) — compilar, instalar y
   desinstalar en Linux.
+- [`docs/performance.md`](docs/performance.md) — tamaño del binario, perfil de
+  release y traza de arranque (`ARKA_STARTUP_TRACE`).
 - [`docs/user-guide.md`](docs/user-guide.md) — guía práctica: primer arranque,
   terminal, hosts SSH, auth, métricas, git y snippets.
 - [`docs/releases.md`](docs/releases.md) — publicar releases, builds

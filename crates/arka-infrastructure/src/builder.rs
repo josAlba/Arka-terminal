@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{mpsc::Receiver, Arc, Mutex},
+    sync::{mpsc::Receiver, Arc, Mutex, OnceLock},
+    time::Instant,
 };
 
 use arka_application::{
@@ -50,6 +51,72 @@ pub enum BootstrapError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     InstanceLock(#[from] InstanceLockError),
+}
+
+/// Environment variable that turns the startup trace on.
+const STARTUP_TRACE_ENV: &str = "ARKA_STARTUP_TRACE";
+
+/// Process-wide origin for opt-in startup timings.
+///
+/// `main` and [`bootstrap`] each hold their own [`StartupTrace`], but every
+/// mark is reported against this single instant so the phases stay comparable.
+fn startup_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+/// Opt-in startup profiler driven by `ARKA_STARTUP_TRACE`.
+///
+/// When `ARKA_STARTUP_TRACE` is `1`/`true`/`yes`/`on`, each
+/// [`StartupTrace::mark`] writes one line to stderr with the delta since the
+/// previous mark and the total since the process origin. With the variable
+/// unset (the default) every method is a no-op, so startup order, behavior and
+/// output do not change. It is a local diagnostic only: nothing is collected
+/// or sent anywhere.
+#[derive(Debug)]
+pub struct StartupTrace {
+    enabled: bool,
+    last: Instant,
+}
+
+impl StartupTrace {
+    /// Builds a trace honoring `ARKA_STARTUP_TRACE`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let enabled =
+            std::env::var(STARTUP_TRACE_ENV).is_ok_and(|value| trace_enabled(Some(value.as_str())));
+        let origin = if enabled { startup_origin() } else { Instant::now() };
+        Self { enabled, last: origin }
+    }
+
+    /// Whether marks will be printed. Lets callers skip trace-only wrapping.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Prints a phase mark to stderr. No-op when tracing is disabled.
+    pub fn mark(&mut self, phase: &str) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        eprintln!(
+            "arka-startup: {phase:<14} +{:>7.1} ms  total {:>7.1} ms",
+            now.duration_since(self.last).as_secs_f64() * 1000.0,
+            now.duration_since(startup_origin()).as_secs_f64() * 1000.0,
+        );
+        self.last = now;
+    }
+}
+
+/// Parses the accepted truthy values for [`STARTUP_TRACE_ENV`].
+#[must_use]
+fn trace_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 /// Fully wired application plus the data directory it uses.
@@ -195,10 +262,13 @@ impl TerminalBackend for TerminalRouter {
 
 /// Composition root: opens storage, builds adapters and the CQRS application.
 pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
+    let mut trace = StartupTrace::from_env();
     let config = crate::config::resolve();
+    trace.mark("config");
     let data_dir = ensure_data_dir_at(&config.data_dir)?;
     // Refuse a second writer before opening the database.
     let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
+    trace.mark("data-dir+lock");
     // The database and the `secrets.json` fallback share one passphrase. It is
     // resolved once here; parsing only happens when some encryption is on, so a
     // stale passphrase variable never breaks a plaintext setup.
@@ -209,6 +279,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     } else {
         None
     };
+    trace.mark("passphrase");
     let database_path = data_dir.join("arka.db");
     let database_key =
         database_key(config.database_encryption, passphrase.as_ref().map(|value| value.as_str()))?;
@@ -216,6 +287,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         Some(key) => Arc::new(SqliteStore::open_encrypted(&database_path, key)?),
         None => Arc::new(SqliteStore::open(&database_path)?),
     };
+    trace.mark("database");
     // At-rest encryption is opt-in. When it is enabled, bootstrap fails fast
     // if no passphrase is available instead of persisting plaintext.
     let encryption = {
@@ -228,11 +300,13 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         )?
     };
     let secrets = Arc::new(fallback_store(data_dir.join("secrets.json"), encryption)?);
+    trace.mark("secrets");
     // A single startup probe of the keyring decides whether to warn the user
     // that passwords will fall back to plaintext `secrets.json`. It may block
     // briefly on DBus but never fails bootstrap. When the fallback is
     // encrypted, an unreachable keyring is not a plaintext risk.
     let keyring_health = if config.secrets_encryption { None } else { secrets.keyring_available() };
+    trace.mark("keyring");
     let mut warnings = startup_warnings(store.recovered_from(), keyring_health);
     warnings.extend(config.warnings.iter().cloned());
     // Retention is best effort: a failure warns but never blocks startup.
@@ -246,6 +320,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
             warnings.push(format!("No se pudo aplicar la retención de historial: {error}"))
         }
     }
+    trace.mark("retention");
     // The SSH adapter reads its policy from the environment when it is built.
     // A policy coming from `config.json` is bridged here, before construction;
     // the environment always wins when it is already set.
@@ -301,6 +376,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         Arc::new(FileVaultStore::new(data_dir.join("vault-export.json")));
     // Local status/diff/stage/commit; remote git stays read-only for now.
     let git_ops: Arc<dyn GitOperations> = Arc::new(CliGitOperations);
+    trace.mark("adapters");
 
     let application = Application::new(Dependencies {
         hosts: store.clone(),
@@ -321,6 +397,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
         file_transfer,
         port_forwarder,
     });
+    trace.mark("application");
 
     Ok(ArkaRuntime {
         application: Arc::new(application),
@@ -398,6 +475,17 @@ mod tests {
         assert!(message.contains("database_encryption"), "mensaje inesperado: {message}");
         assert!(message.contains("passphrase"), "mensaje inesperado: {message}");
         assert!(message.contains("ARKA_SECRETS_PASSPHRASE"));
+    }
+
+    #[test]
+    fn startup_trace_is_opt_in() {
+        assert!(!trace_enabled(None), "sin variable la traza debe estar apagada");
+        for off in ["", "0", "false", "no", "off", "maybe"] {
+            assert!(!trace_enabled(Some(off)), "{off} no debe activar la traza");
+        }
+        for on in ["1", "true", "TRUE", "yes", "on", " true "] {
+            assert!(trace_enabled(Some(on)), "{on} debe activar la traza");
+        }
     }
 
     #[test]

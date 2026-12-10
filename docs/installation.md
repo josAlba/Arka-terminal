@@ -54,6 +54,22 @@ cargo build --release -p arka-ui
 El paquete se llama `arka-ui` y el binario resultante es `arka`; al instalarlo
 se renombra a `arka-terminal` para que coincida con la entrada de escritorio.
 
+### Tamaño y arranque
+
+El perfil `release` usa LTO thin, una sola codegen unit, `strip = "symbols"` y
+`panic = "abort"` para reducir el binario (objetivo < 30 MB, ARK-1007); el build
+de release tarda más que el de desarrollo. Para medir:
+
+```bash
+ls -lh target/release/arka
+ARKA_STARTUP_TRACE=1 ./target/release/arka 2> /tmp/arka-startup.log
+```
+
+La traza imprime las fases (config, base de datos, secretos, keyring,
+adaptadores y primer frame) solo en stderr y solo cuando la variable está
+activa; sin ella no cambia nada. Detalles, cifras y benchmarks en
+[`docs/performance.md`](performance.md).
+
 ## Instalar en el sistema
 
 El script `packaging/install-linux.sh` instala el binario, la entrada de
@@ -236,6 +252,7 @@ sobrescribe). Por defecto:
 | --- | --- |
 | `ARKA_DATA_DIR` | Cambia el directorio de datos (pruebas o modo portable). |
 | `ARKA_SSH_HOST_KEY_POLICY` | `tofu` (default) \| `strict` \| `insecure`. Controla la verificación de host key SSH contra `~/.ssh/known_hosts`. |
+| `ARKA_STARTUP_TRACE` | `1` imprime fases de arranque en stderr (diagnóstico local, sin telemetría). Ver [`performance.md`](performance.md). |
 
 ## Desinstalar
 
