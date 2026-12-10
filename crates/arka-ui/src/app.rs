@@ -24,6 +24,7 @@ use egui::{
 
 use crate::{
     forms::{AuthKind, HostDraft, ProfileDraft, QuickConnectDraft, SnippetDraft},
+    shortcuts::Shortcut,
     terminal::{
         format_latency, key_info_summary, key_info_tooltip, latency_color, SessionTab, TabStatus,
     },
@@ -56,6 +57,9 @@ pub struct ArkaApp {
     focus: PaneFocus,
     git: GitPanel,
     changes: Option<ChangesPanel>,
+    palette: Option<PaletteState>,
+    /// Last snapshot written to `tabs.json`, to avoid rewriting every frame.
+    last_tabs_snapshot: String,
     toast: Option<Toast>,
 }
 
@@ -81,6 +85,55 @@ struct ChangesPanel {
     selected_branch: Option<String>,
     new_branch: String,
     error: Option<String>,
+}
+
+/// Ephemeral state of the command palette (ARK-511).
+struct PaletteState {
+    query: String,
+    selected: usize,
+    focus_requested: bool,
+}
+
+/// One runnable command offered by the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteAction {
+    NewLocal,
+    ConnectHost { id: String, label: String },
+    Search,
+    SplitRight,
+    SplitDown,
+    CloseTab,
+    Profile,
+    Appearance,
+    RefreshGit,
+    OpenChanges,
+}
+
+impl PaletteAction {
+    fn label(&self) -> String {
+        match self {
+            Self::NewLocal => "Nueva pestaña local".to_owned(),
+            Self::ConnectHost { label, .. } => label.clone(),
+            Self::Search => "Buscar en la sesión".to_owned(),
+            Self::SplitRight => "Dividir a la derecha".to_owned(),
+            Self::SplitDown => "Dividir hacia abajo".to_owned(),
+            Self::CloseTab => "Cerrar pestaña".to_owned(),
+            Self::Profile => "Abrir perfil".to_owned(),
+            Self::Appearance => "Configuración de apariencia".to_owned(),
+            Self::RefreshGit => "Refrescar git".to_owned(),
+            Self::OpenChanges => "Abrir cambios".to_owned(),
+        }
+    }
+}
+
+/// Case-insensitive substring filter that keeps the original action order.
+fn filter_actions(query: &str, actions: &[PaletteAction]) -> Vec<PaletteAction> {
+    let needle = query.trim().to_lowercase();
+    actions
+        .iter()
+        .filter(|action| needle.is_empty() || action.label().to_lowercase().contains(&needle))
+        .cloned()
+        .collect()
 }
 
 /// What the git panel should inspect: a local path or a remote working copy.
@@ -348,6 +401,128 @@ fn move_tab<T>(tabs: &mut Vec<T>, from: usize, to: usize) -> bool {
     true
 }
 
+/// File that remembers the open tabs between runs (ARK-208).
+const TABS_FILE: &str = "tabs.json";
+/// Opening more shells than this at startup would be hostile, so restore caps.
+const MAX_RESTORE_TABS: usize = 20;
+
+/// Minimal, secret-free description of a tab for `tabs.json`.
+///
+/// Only the host id (when remote) and the title are stored: never passwords,
+/// keys, environment or the remote working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TabSnapshot {
+    host_id: Option<String>,
+    title: String,
+    local: bool,
+}
+
+impl TabSnapshot {
+    fn from_tab(tab: &SessionTab) -> Self {
+        let host_id = tab.host_id.map(|id| id.to_string());
+        Self { local: host_id.is_none(), host_id, title: tab.title.clone() }
+    }
+
+    fn render_line(&self) -> String {
+        let title = self.title.replace(['\r', '\n'], " ");
+        match &self.host_id {
+            Some(host_id) => format!("tab=host|{host_id}|{title}\n"),
+            None => format!("tab=local|{title}\n"),
+        }
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let value = line.strip_prefix("tab=")?;
+        let mut parts = value.splitn(3, '|');
+        match parts.next()?.trim() {
+            "local" => Some(Self {
+                host_id: None,
+                local: true,
+                title: parts.next().unwrap_or_default().trim().to_owned(),
+            }),
+            "host" => {
+                let host_id = parts.next()?.trim();
+                if host_id.is_empty() {
+                    return None;
+                }
+                Some(Self {
+                    host_id: Some(host_id.to_owned()),
+                    local: false,
+                    title: parts.next().unwrap_or_default().trim().to_owned(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn snapshot_tabs(tabs: &[SessionTab]) -> Vec<TabSnapshot> {
+    tabs.iter().take(MAX_RESTORE_TABS).map(TabSnapshot::from_tab).collect()
+}
+
+fn render_tab_snapshot(snapshots: &[TabSnapshot]) -> String {
+    snapshots.iter().map(TabSnapshot::render_line).collect()
+}
+
+/// Parses a snapshot, ignoring damaged lines and stopping at the restore cap.
+fn parse_tabs(text: &str) -> Vec<TabSnapshot> {
+    text.lines().filter_map(TabSnapshot::parse).take(MAX_RESTORE_TABS).collect()
+}
+
+/// Reads `<data_dir>/tabs.json`; a missing or unreadable file means "no tabs".
+fn load_tabs(data_dir: &Path) -> Vec<TabSnapshot> {
+    std::fs::read_to_string(data_dir.join(TABS_FILE))
+        .map_or_else(|_| Vec::new(), |text| parse_tabs(&text))
+}
+
+fn save_tabs(data_dir: &Path, snapshots: &[TabSnapshot]) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(data_dir.join(TABS_FILE), render_tab_snapshot(snapshots))
+}
+
+/// What startup should reopen for one saved tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestoreTarget {
+    Local,
+    Remote(HostId),
+}
+
+/// Resolves saved tabs against the current host list.
+///
+/// Unknown or malformed hosts are skipped with a Spanish warning instead of
+/// aborting the whole restore.
+fn plan_restore(
+    snapshots: &[TabSnapshot],
+    hosts: &[HostView],
+) -> (Vec<RestoreTarget>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut warnings = Vec::new();
+    for snapshot in snapshots.iter().take(MAX_RESTORE_TABS) {
+        if snapshot.local {
+            targets.push(RestoreTarget::Local);
+            continue;
+        }
+        let Some(raw) = snapshot.host_id.as_deref() else {
+            warnings.push(format!("No se pudo restaurar «{}»: falta el host.", snapshot.title));
+            continue;
+        };
+        let Ok(host_id) = raw.parse::<HostId>() else {
+            warnings.push(format!(
+                "No se pudo restaurar «{}»: identificador de host inválido.",
+                snapshot.title
+            ));
+            continue;
+        };
+        if hosts.iter().any(|host| host.id.parse::<HostId>().ok() == Some(host_id)) {
+            targets.push(RestoreTarget::Remote(host_id));
+        } else {
+            warnings
+                .push(format!("No se pudo restaurar «{}»: el host ya no existe.", snapshot.title));
+        }
+    }
+    (targets, warnings)
+}
+
 impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
@@ -385,10 +560,15 @@ impl ArkaApp {
             focus: PaneFocus::Primary,
             git: GitPanel::default(),
             changes: None,
+            palette: None,
+            last_tabs_snapshot: String::new(),
             toast: None,
         };
         if let Some(target) = local_git_target(None) {
             app.git.refresh(&app.application, target, true);
+        }
+        if app.profile.is_some() {
+            app.restore_tabs();
         }
         app
     }
@@ -702,25 +882,259 @@ impl ArkaApp {
         self.focused_tab().and_then(|index| self.tabs.get(index)).is_some_and(|tab| tab.raw_mode)
     }
 
-    /// Global pane shortcuts. They are skipped while a raw terminal owns focus,
-    /// because there `Ctrl+Shift+E/O/W` are forwarded to the remote shell.
-    fn handle_pane_shortcuts(&mut self, ctx: &egui::Context) {
+    /// Global shortcuts (ARK-224). They are skipped while a raw terminal owns
+    /// focus, because there every chord belongs to the remote shell.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.focused_tab_is_raw() {
             return;
         }
-        let chord = Modifiers::CTRL | Modifiers::SHIFT;
-        let split_right = ctx.input_mut(|input| input.consume_key(chord, Key::E));
-        let split_down = ctx.input_mut(|input| input.consume_key(chord, Key::O));
-        let close_pane = ctx.input_mut(|input| input.consume_key(chord, Key::W));
-        if split_right {
-            self.split_pane(SplitKind::Right);
+        let triggered = Shortcut::ALL.into_iter().find(|shortcut| {
+            let (modifiers, key) = shortcut.chord();
+            ctx.input_mut(|input| input.consume_key(modifiers, key))
+        });
+        let Some(shortcut) = triggered else {
+            return;
+        };
+        match shortcut {
+            Shortcut::NewTab => self.open_local(),
+            Shortcut::CloseTab => {
+                if let Some(active) = self.active {
+                    self.close_tab(active);
+                }
+            }
+            Shortcut::NextTab => self.cycle_tab(true),
+            Shortcut::PrevTab => self.cycle_tab(false),
+            Shortcut::Search => self.open_search(),
+            Shortcut::CommandPalette => self.open_palette(),
+            Shortcut::SplitRight => self.split_pane(SplitKind::Right),
+            Shortcut::SplitDown => self.split_pane(SplitKind::Down),
+            Shortcut::ClosePane => {
+                self.pane = self.pane.collapse();
+                self.focus = PaneFocus::Primary;
+            }
         }
-        if split_down {
-            self.split_pane(SplitKind::Down);
+    }
+
+    /// Moves the active tab forward or backward, wrapping around.
+    fn cycle_tab(&mut self, forward: bool) {
+        let len = self.tabs.len();
+        if len == 0 {
+            return;
         }
-        if close_pane {
-            self.pane = self.pane.collapse();
-            self.focus = PaneFocus::Primary;
+        let current = self.active.unwrap_or(0).min(len - 1);
+        let next = if forward { (current + 1) % len } else { (current + len - 1) % len };
+        self.select_tab(next);
+    }
+
+    /// Opens the search panel on the tab that owns input (ARK-209).
+    fn open_search(&mut self) {
+        let Some(index) = self.focused_tab() else {
+            self.info("Abre un terminal para buscar.");
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.search_open = true;
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette =
+            Some(PaletteState { query: String::new(), selected: 0, focus_requested: false });
+    }
+
+    /// Actions offered by the palette: static commands plus one per host.
+    fn palette_actions(&self) -> Vec<PaletteAction> {
+        let mut actions = vec![PaletteAction::NewLocal];
+        for host in &self.hosts {
+            actions.push(PaletteAction::ConnectHost {
+                id: host.id.clone(),
+                label: format!("Conectar: {}", host.name),
+            });
+        }
+        actions.extend([
+            PaletteAction::Search,
+            PaletteAction::SplitRight,
+            PaletteAction::SplitDown,
+            PaletteAction::CloseTab,
+            PaletteAction::Profile,
+            PaletteAction::Appearance,
+            PaletteAction::RefreshGit,
+            PaletteAction::OpenChanges,
+        ]);
+        actions
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::NewLocal => self.open_local(),
+            PaletteAction::ConnectHost { id, label } => {
+                match self.hosts.iter().find(|host| host.id == id).cloned() {
+                    Some(host) => self.connect_host(&host),
+                    None => self.error(format!("No se encontró el host de «{label}».")),
+                }
+            }
+            PaletteAction::Search => self.open_search(),
+            PaletteAction::SplitRight => self.split_pane(SplitKind::Right),
+            PaletteAction::SplitDown => self.split_pane(SplitKind::Down),
+            PaletteAction::CloseTab => match self.active {
+                Some(active) => self.close_tab(active),
+                None => self.info("No hay pestaña que cerrar."),
+            },
+            PaletteAction::Profile => match self.profile.clone() {
+                Some(profile) => self.profile_editor = Some(ProfileDraft::from_view(&profile)),
+                None => self.info("Crea tu perfil para editarlo."),
+            },
+            PaletteAction::Appearance => {
+                if let Some(profile) = self.profile.clone() {
+                    self.profile_editor = Some(ProfileDraft::from_view(&profile));
+                    self.info("La apariencia está en «Tu perfil».");
+                } else {
+                    self.info("Completa el onboarding para cambiar la apariencia.");
+                }
+            }
+            PaletteAction::RefreshGit => {
+                if let Some(target) = self.active_git_target() {
+                    self.git.refresh(&self.application, target, true);
+                } else {
+                    self.info("No hay un destino git para refrescar.");
+                }
+            }
+            PaletteAction::OpenChanges => {
+                let root = self
+                    .git
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.git())
+                    .map(|git| git.root().to_owned());
+                match root {
+                    Some(root) => self.open_changes(&root),
+                    None => self.info("No hay repositorio git para abrir cambios."),
+                }
+            }
+        }
+    }
+
+    /// Reopens the tabs saved by a previous run, skipping missing hosts.
+    fn restore_tabs(&mut self) {
+        let snapshots = load_tabs(&self.data_dir);
+        let (targets, warnings) = plan_restore(&snapshots, &self.hosts);
+        if !warnings.is_empty() {
+            self.error(warnings.join(" "));
+        }
+        for target in targets {
+            match target {
+                RestoreTarget::Local => self.open_local(),
+                RestoreTarget::Remote(host_id) => {
+                    if let Some(host) = self
+                        .hosts
+                        .iter()
+                        .find(|host| host.id.parse::<HostId>().ok() == Some(host_id))
+                        .cloned()
+                    {
+                        self.connect_host(&host);
+                    }
+                }
+            }
+        }
+        self.last_tabs_snapshot = render_tab_snapshot(&snapshot_tabs(&self.tabs));
+    }
+
+    /// Persists the tab list whenever it changes. Errors are intentionally
+    /// silent: a read-only data dir must not spam a toast every frame.
+    fn persist_tabs(&mut self) {
+        let snapshots = snapshot_tabs(&self.tabs);
+        let rendered = render_tab_snapshot(&snapshots);
+        if rendered == self.last_tabs_snapshot {
+            return;
+        }
+        if save_tabs(&self.data_dir, &snapshots).is_ok() {
+            self.last_tabs_snapshot = rendered;
+        }
+    }
+
+    /// Command palette modal (ARK-511).
+    fn render_palette(&mut self, ctx: &egui::Context) {
+        let Some(mut palette) = self.palette.take() else {
+            return;
+        };
+        let actions = self.palette_actions();
+
+        // Consume navigation keys before the text field is built so the field
+        // does not move its cursor with the arrows.
+        let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+        let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+
+        let mut close = escape;
+        let mut run = None;
+        egui::Window::new("Paleta de comandos")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut palette.query)
+                        .hint_text("Filtra acciones y hosts…")
+                        .desired_width(f32::INFINITY),
+                );
+                if !palette.focus_requested {
+                    response.request_focus();
+                    palette.focus_requested = true;
+                }
+                if response.changed() {
+                    palette.selected = 0;
+                }
+                ui.label(
+                    RichText::new("↑↓ mover · Enter ejecutar · Esc cerrar")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                ui.separator();
+
+                let filtered = filter_actions(&palette.query, &actions);
+                if filtered.is_empty() {
+                    palette.selected = 0;
+                } else {
+                    if down {
+                        palette.selected = (palette.selected + 1) % filtered.len();
+                    }
+                    if up {
+                        palette.selected = (palette.selected + filtered.len() - 1) % filtered.len();
+                    }
+                    if palette.selected >= filtered.len() {
+                        palette.selected = filtered.len() - 1;
+                    }
+                }
+
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("Sin coincidencias.").small().color(self.theme.muted),
+                        );
+                    }
+                    for (index, action) in filtered.iter().enumerate() {
+                        if ui.selectable_label(index == palette.selected, action.label()).clicked()
+                        {
+                            run = Some(action.clone());
+                        }
+                    }
+                });
+
+                if enter && !filtered.is_empty() {
+                    run = filtered.get(palette.selected).cloned();
+                }
+            });
+
+        if let Some(action) = run {
+            close = true;
+            self.run_palette_action(action);
+        }
+        if close {
+            self.palette = None;
+        } else {
+            self.palette = Some(palette);
         }
     }
 
@@ -783,6 +1197,17 @@ impl ArkaApp {
             }
             if ui.button("Conexión rápida").clicked() {
                 self.quick = Some(QuickConnectDraft::new());
+            }
+            if ui
+                .button("Comandos")
+                .on_hover_text(format!(
+                    "{} ({})",
+                    Shortcut::CommandPalette.label(),
+                    Shortcut::CommandPalette.keys_label()
+                ))
+                .clicked()
+            {
+                self.open_palette();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let profile = self.profile.clone();
@@ -1117,14 +1542,22 @@ impl ArkaApp {
             } else {
                 if ui
                     .small_button("Dividir →")
-                    .on_hover_text("Dividir a la derecha (Ctrl+Shift+E)")
+                    .on_hover_text(format!(
+                        "{} ({})",
+                        Shortcut::SplitRight.label(),
+                        Shortcut::SplitRight.keys_label()
+                    ))
                     .clicked()
                 {
                     split = Some(SplitKind::Right);
                 }
                 if ui
                     .small_button("Dividir ↓")
-                    .on_hover_text("Dividir hacia abajo (Ctrl+Shift+O)")
+                    .on_hover_text(format!(
+                        "{} ({})",
+                        Shortcut::SplitDown.label(),
+                        Shortcut::SplitDown.keys_label()
+                    ))
                     .clicked()
                 {
                     split = Some(SplitKind::Down);
@@ -1676,6 +2109,7 @@ impl ArkaApp {
         self.render_quick_connect(ctx);
         self.render_snippet_prompt(ctx);
         self.render_changes(ctx);
+        self.render_palette(ctx);
     }
 
     fn open_changes(&mut self, root: &str) {
@@ -2638,7 +3072,7 @@ impl eframe::App for ArkaApp {
         let ctx = ui.ctx().clone();
         self.poll_host_key_prompts();
         if self.profile.is_some() {
-            self.handle_pane_shortcuts(&ctx);
+            self.handle_shortcuts(&ctx);
         }
         let mut cwds = Vec::new();
         for tab in &mut self.tabs {
@@ -2673,6 +3107,7 @@ impl eframe::App for ArkaApp {
 
         self.render_modals(&ctx);
         self.render_toast(&ctx);
+        self.persist_tabs();
         ctx.request_repaint_after(Duration::from_millis(450));
     }
 }
@@ -2973,6 +3408,137 @@ mod tests {
         );
         tab.cwd = cwd.map(PathBuf::from);
         tab
+    }
+
+    fn unique_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("arka-ui-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    fn host(id: &str, name: &str) -> HostView {
+        HostView {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            hostname: "example.com".into(),
+            port: 22,
+            username: "root".into(),
+            auth_kind: "agent".into(),
+            key_path: None,
+            tags: Vec::new(),
+            group: None,
+            has_password: false,
+            favorite: false,
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn tab_snapshot_roundtrips_local_and_remote_tabs() {
+        let remote = HostId::new();
+        let mut local = tab(None, None);
+        local.title = "Terminal local".into();
+        let mut ssh = tab(Some(remote), Some("/home/remote/project"));
+        ssh.title = "Producción | web".into();
+
+        let snapshots = snapshot_tabs(&[local, ssh]);
+        let text = render_tab_snapshot(&snapshots);
+
+        assert!(text.contains("tab=local|Terminal local"));
+        assert!(text.contains(&format!("tab=host|{remote}|Producción | web")));
+        assert_eq!(parse_tabs(&text), snapshots);
+        assert!(!text.contains("/home/remote/project"), "el cwd remoto no se persiste");
+    }
+
+    #[test]
+    fn tab_snapshot_ignores_corrupt_lines_and_caps_restore() {
+        let text = "basura\n\
+                    tab=local|Terminal local\n\
+                    tab=host||sin-id\n\
+                    =otra basura\n";
+        let parsed = parse_tabs(text);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].local);
+        assert_eq!(parsed[0].title, "Terminal local");
+
+        let many: String =
+            (0..MAX_RESTORE_TABS + 5).map(|index| format!("tab=local|tab {index}\n")).collect();
+        assert_eq!(parse_tabs(&many).len(), MAX_RESTORE_TABS);
+    }
+
+    #[test]
+    fn tabs_file_roundtrips_and_missing_file_is_empty() {
+        let dir = unique_dir("tabs-roundtrip");
+        let snapshots = vec![
+            TabSnapshot { host_id: None, title: "Terminal local".into(), local: true },
+            TabSnapshot {
+                host_id: Some(HostId::new().to_string()),
+                title: "Remoto".into(),
+                local: false,
+            },
+        ];
+        save_tabs(&dir, &snapshots).expect("guardar tabs");
+        assert_eq!(load_tabs(&dir), snapshots);
+
+        let missing = unique_dir("tabs-missing");
+        assert!(load_tabs(&missing).is_empty());
+
+        std::fs::write(dir.join(TABS_FILE), "archivo corrupto\n").expect("escribir corrupto");
+        assert!(load_tabs(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_restore_skips_unknown_hosts_with_a_warning() {
+        let known = HostId::new();
+        let unknown = HostId::new();
+        let hosts = vec![host(&known.to_string(), "Casa")];
+        let snapshots = vec![
+            TabSnapshot { host_id: None, title: "Local".into(), local: true },
+            TabSnapshot { host_id: Some(known.to_string()), title: "Casa".into(), local: false },
+            TabSnapshot {
+                host_id: Some(unknown.to_string()),
+                title: "Perdido".into(),
+                local: false,
+            },
+            TabSnapshot { host_id: Some("no-es-uuid".into()), title: "Roto".into(), local: false },
+        ];
+
+        let (targets, warnings) = plan_restore(&snapshots, &hosts);
+
+        assert_eq!(targets, vec![RestoreTarget::Local, RestoreTarget::Remote(known)]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("Perdido"));
+        assert!(warnings[0].contains("el host ya no existe"));
+        assert!(warnings[1].contains("Roto"));
+    }
+
+    #[test]
+    fn palette_filter_is_case_insensitive_and_keeps_order() {
+        let actions = vec![
+            PaletteAction::NewLocal,
+            PaletteAction::SplitRight,
+            PaletteAction::SplitDown,
+            PaletteAction::CloseTab,
+        ];
+
+        let filtered = filter_actions("DIVIDIR", &actions);
+        assert_eq!(filtered, vec![PaletteAction::SplitRight, PaletteAction::SplitDown]);
+
+        assert_eq!(filter_actions("  nueva  ", &actions), vec![PaletteAction::NewLocal]);
+        assert!(filter_actions("no-existe", &actions).is_empty());
+        assert_eq!(filter_actions("", &actions), actions, "sin filtro se mantiene el orden");
+    }
+
+    #[test]
+    fn palette_filter_matches_host_labels() {
+        let actions = vec![
+            PaletteAction::NewLocal,
+            PaletteAction::ConnectHost { id: "1".into(), label: "Conectar: Producción".into() },
+        ];
+        assert_eq!(filter_actions("producción", &actions), vec![actions[1].clone()]);
     }
 
     fn flatten_shape(shape: egui::Shape, out: &mut Vec<egui::Shape>) {

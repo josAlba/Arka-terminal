@@ -88,8 +88,13 @@ una aplicación de pantalla completa, Arka muestra un aviso con el botón
   **PgUp/PgDn**, **Enter** y **Backspace** funcionan como en una terminal
   normal.
 - En Terminal, **Shift+Enter** envía un salto de línea (LF).
-- No hay atajos globales de la aplicación para copiar o buscar: la copia del
-  terminal real se hace con el ratón (ver abajo).
+- **Ctrl+F** abre la búsqueda en el Chat; **Ctrl+T** nueva pestaña local,
+  **Ctrl+W** cerrar pestaña, **Ctrl+Tab / Ctrl+Shift+Tab** cambiar de pestaña,
+  **Ctrl+K** paleta de comandos.
+- **Ctrl+Shift+E** divide a la derecha, **Ctrl+Shift+O** divide abajo y
+  **Ctrl+Shift+W** cierra el panel secundario. En Terminal real esos atajos se
+  envían al shell.
+- La copia del terminal real se hace con el ratón (ver abajo).
 
 ### Selección y copia
 
@@ -104,13 +109,35 @@ una aplicación de pantalla completa, Arka muestra un aviso con el botón
 
 ### Búsqueda
 
-El botón **Buscar** del Chat abre un filtro de mensajes:
+El botón **Buscar** (o **Ctrl+F**) abre la búsqueda en todo el transcript:
 
-- Búsqueda de subcadena, sin distinguir mayúsculas/minúsculas.
-- Muestra el número de coincidencias y permite **Limpiar** o **Cerrar**.
-- **Escape** cierra el buscador.
+- Subcadena literal, sin distinguir mayúsculas/minúsculas (puedes activar
+  «Mayúsculas»).
+- Muestra «N de M», resalta la coincidencia activa y salta al mensaje.
+- **Anterior/Siguiente**, **Enter** y **Shift+Enter** navegan con wrap;
+  **Escape** cierra y limpia.
+- Cap de 500 coincidencias para evitar búsquedas patológicas.
 
-La búsqueda filtra los mensajes del Chat, no el scrollback del terminal real.
+La búsqueda cubre el chat; el grid del terminal real no se indexa.
+
+### Historial y autocompletado
+
+- **↑/↓** en el composer recorren los comandos enviados en esa pestaña.
+- **Escape** cancela la navegación y restaura lo que estabas escribiendo.
+- Con 2+ caracteres aparece una tira de sugerencias (historial + comandos
+  habituales); **Tab** o un clic rellenan el composer.
+- El historial vive en memoria y no se comparte con el shell remoto.
+
+### Paneles y pestañas
+
+- **Dividir →** / **Dividir ↓** abren un segundo panel con otra pestaña; el
+  divisor se arrastra para redimensionar.
+- El panel con foco recibe los comandos y snippets; el panel principal es el
+  que muestra métricas y git.
+- Arrastra una pestaña para reordenarla o usa el menú contextual
+  **Mover a la izquierda/derecha**.
+- El orden y el layout viven en memoria; al reiniciar se restauran las pestañas
+  guardadas, no la división.
 
 ## 4. Hosts SSH
 
@@ -347,10 +374,15 @@ El directorio se crea con permisos `0700`; la base y `secrets.json` con `0600`.
 
 - El **keyring del sistema** (Secret Service/Keychain, servicio
   `arka-terminal`) es el almacén preferente para contraseñas.
-- Si no está disponible, se usa `secrets.json` como fallback. **Ese archivo no
-  está cifrado** y contiene las contraseñas en claro con permisos `0600`.
-- Al arrancar sin keyring, Arka muestra un aviso. El fallback permite seguir
-  trabajando; el cifrado del archivo sigue pendiente.
+- Si no está disponible, se usa `secrets.json` como fallback con permisos
+  `0600`. Puedes cifrarlo: pon `"secrets_encryption": "passphrase"` en
+  `config.json` y define `ARKA_SECRETS_PASSPHRASE` (o
+  `ARKA_SECRETS_PASSPHRASE_FILE`). Usa Argon2id + XChaCha20-Poly1305.
+- Sin cifrado configurado, el archivo guarda las contraseñas en claro y Arka
+  avisa al arrancar si el keyring no está disponible. Con cifrado activo y sin
+  passphrase, el arranque falla con un error claro.
+- Cambiar la passphrase no re-cifra automáticamente el archivo; hay que volver a
+  guardar los secretos.
 - Al volver a guardar una contraseña con el keyring disponible, la nueva copia
   se escribe en el keyring y se usa con prioridad; el archivo de fallback puede
   conservar la entrada antigua.
@@ -368,7 +400,13 @@ solo escribe ahí cuando aceptas una clave nueva o un cambio en el modal.
 | Variable | Uso |
 | --- | --- |
 | `ARKA_DATA_DIR` | Cambia el directorio de datos (pruebas o modo portable). |
+| `ARKA_PORTABLE` | `1` guarda los datos en `./arka-data`. |
 | `ARKA_SSH_HOST_KEY_POLICY` | `tofu` (default), `strict` o `insecure`. |
+| `ARKA_SECRETS_PASSPHRASE` | Passphrase para cifrar `secrets.json`. |
+| `ARKA_SECRETS_PASSPHRASE_FILE` | Archivo con la passphrase (una línea). |
+
+El resto de ajustes (`metrics_interval_seconds`, `history_retention_days`, …)
+vive en `config.json`; ver `docs/configuration.md`.
 
 No hay telemetría ni sincronización en la nube. Con email configurado, la app
 hace una petición a Gravatar para descargar el avatar.
@@ -420,8 +458,10 @@ Revisa, por este orden:
 
 ## 12. Limitaciones actuales
 
-- Sin SFTP, reenvío de puertos, paneles divididos ni pestañas arrastrables.
-- Sin búsqueda en el scrollback del terminal real ni enlaces clicables.
+- Sin SFTP, reenvío de puertos ni jump host.
+- La búsqueda cubre el chat, no el grid del terminal real.
+- La shell integration solo consume OSC 133 si tu shell/tmux lo emite; Arka no
+  lo inyecta automáticamente.
 - Sin instalación automática de shell integration (OSC 7); el cwd puede quedar
   desactualizado o caer al home remoto.
 - El replay de SSH abre una shell nueva: no se conserva el estado del proceso
@@ -429,13 +469,12 @@ Revisa, por este orden:
 - Sin `keyboard-interactive` ni 2FA interactivo.
 - Las claves privadas con passphrase necesitan el agente SSH; no hay prompt de
   passphrase.
-- El fallback `secrets.json` no está cifrado.
+- El fallback `secrets.json` solo se cifra si configuras una passphrase.
 - La conexión rápida no guarda el host, así que no tiene métricas ni contexto
   git remoto.
 - El grupo del host es metadato; no hay árbol de grupos.
 - Sin avatar desde archivo local en la UI (Gravatar o iniciales).
-- Sin sincronización entre dispositivos, diff/commit ni integración de
-  despliegues.
+- Sin sincronización entre dispositivos ni integración de despliegues.
 
 El backlog y las limitaciones se siguen en
 [GitHub Issues](https://github.com/josAlba/Arka-terminal/issues).
