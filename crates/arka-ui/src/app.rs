@@ -20,7 +20,9 @@ use arka_application::{
     UpdateHost, UpdateProfileAvatar,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
-use arka_domain::{AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext};
+use arka_domain::{
+    AlertThresholds, AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext,
+};
 use arka_infrastructure::{
     AuthPromptHandle, AuthPromptRequest, HostKeyDecision, HostKeyPromptRequest, HostKeyStatus,
     Zeroizing, AUTH_PROMPT_TIMEOUT,
@@ -1184,6 +1186,7 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
         group: group.map(str::to_owned),
         jump_host_id,
         shell_enabled: host.shell_enabled,
+        alert_thresholds: host.alert_thresholds,
         password: None,
     })
 }
@@ -5275,8 +5278,13 @@ impl eframe::App for ArkaApp {
         if let Some(message) = take_bell_notification(&mut self.tabs, self.active) {
             self.info(message);
         }
+        let thresholds: HashMap<String, AlertThresholds> =
+            self.hosts.iter().map(|host| (host.id.clone(), host.alert_thresholds)).collect();
         for tab in &mut self.tabs {
             tab.set_metrics_interval(self.metrics_interval_seconds);
+            if let Some(thresholds) = tab.host_id.and_then(|id| thresholds.get(&id.to_string())) {
+                tab.set_alert_thresholds(*thresholds);
+            }
             tab.poll_metrics(&self.application, &ctx);
         }
         let summaries: Vec<(String, HostMetricsSummary)> = self
@@ -5803,6 +5811,7 @@ mod tests {
             group: None,
             jump_host_id: None,
             shell_enabled: true,
+            alert_thresholds: AlertThresholds::default(),
             has_password: false,
             favorite: false,
             updated_at: String::new(),

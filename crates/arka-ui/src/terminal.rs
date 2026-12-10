@@ -961,6 +961,8 @@ pub struct MetricsState {
     last_poll: Option<Instant>,
     /// Configured poll interval in seconds (1..=300), from `config.json`.
     interval_seconds: u64,
+    /// Per-host alert thresholds (ARK-310).
+    thresholds: AlertThresholds,
 }
 
 impl Default for MetricsState {
@@ -977,6 +979,7 @@ impl Default for MetricsState {
             rx: None,
             last_poll: None,
             interval_seconds: 2,
+            thresholds: AlertThresholds::default(),
         }
     }
 }
@@ -999,6 +1002,10 @@ impl MetricsState {
         self.interval_seconds = seconds.clamp(1, 300);
     }
 
+    fn set_thresholds(&mut self, thresholds: AlertThresholds) {
+        self.thresholds = thresholds;
+    }
+
     fn record(&mut self, metrics: ServerMetrics) {
         let captured_at = metrics.captured_at();
         self.history.push(metrics.cpu_percent());
@@ -1011,8 +1018,8 @@ impl MetricsState {
         while self.samples.len() > METRICS_HISTORY_CAP {
             self.samples.remove(0);
         }
-        let alerts =
-            evaluate_alerts(&metrics, &AlertThresholds::default(), &mut self.alert_cooldowns);
+        let thresholds = self.thresholds;
+        let alerts = evaluate_alerts(&metrics, &thresholds, &mut self.alert_cooldowns);
         if let Some(alert) = alerts.into_iter().last() {
             self.last_alert = Some((alert, Instant::now()));
         }
@@ -1611,6 +1618,17 @@ impl SessionTab {
     /// Applies the configured poll interval (ARK-306).
     pub fn set_metrics_interval(&mut self, seconds: u64) {
         self.metrics.set_interval(seconds);
+    }
+
+    /// Applies a saved host's alert thresholds (ARK-310).
+    pub fn set_alert_thresholds(&mut self, thresholds: arka_domain::AlertThresholds) {
+        self.metrics.set_thresholds(AlertThresholds {
+            cpu_percent: f32::from(thresholds.cpu_percent()),
+            memory_percent: f32::from(thresholds.ram_percent()),
+            disk_percent: f32::from(thresholds.disk_percent()),
+            load_per_core: f64::from(thresholds.load_multiplier()),
+            cooldown: ALERT_COOLDOWN,
+        });
     }
 
     /// Changes how many lines of terminal scrollback the raw grid keeps.
@@ -5616,5 +5634,18 @@ mod tests {
         assert_eq!(state.interval_seconds, 1);
         state.set_interval(9_999);
         assert_eq!(state.interval_seconds, 300);
+    }
+
+    #[test]
+    fn custom_thresholds_drive_the_alert_banner() {
+        let mut state = MetricsState::new();
+        state.set_thresholds(AlertThresholds { cpu_percent: 50.0, ..AlertThresholds::default() });
+        let sample =
+            ServerMetrics::new(75.0, 1_000, 10_000, None, None, 1.0, chrono::Utc::now()).unwrap();
+        state.record(sample);
+        assert!(
+            matches!(state.last_alert, Some((Alert { kind: AlertKind::Cpu, .. }, _))),
+            "un umbral de 50 % debe disparar con 75 %"
+        );
     }
 }

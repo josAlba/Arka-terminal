@@ -9,8 +9,8 @@ use arka_application::{
     HostRepository, ProfileRepository, RepositoryError, SessionRepository, SnippetRepository,
 };
 use arka_domain::{
-    AuthMethod, AvatarSource, Host, HostId, Profile, ProfileId, Session, SessionId, SessionStatus,
-    SessionTarget, Snippet, SnippetId,
+    AlertThresholds, AuthMethod, AvatarSource, Host, HostId, Profile, ProfileId, Session,
+    SessionId, SessionStatus, SessionTarget, Snippet, SnippetId,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -101,7 +101,16 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(MIGRATION_V4),
     Migration::Sql(MIGRATION_V5),
     Migration::Sql(MIGRATION_V6),
+    Migration::Sql(MIGRATION_V7),
 ];
+
+/// v7 → v8: per-host alert thresholds (ARK-310).
+const MIGRATION_V7: &str = r#"
+ALTER TABLE hosts ADD COLUMN alert_cpu_percent INTEGER NOT NULL DEFAULT 90;
+ALTER TABLE hosts ADD COLUMN alert_ram_percent INTEGER NOT NULL DEFAULT 90;
+ALTER TABLE hosts ADD COLUMN alert_disk_percent INTEGER NOT NULL DEFAULT 90;
+ALTER TABLE hosts ADD COLUMN alert_load_multiplier REAL NOT NULL DEFAULT 1.0;
+"#;
 
 /// v6 → v7: exec-only hosts that never open a shell (ARK-313).
 const MIGRATION_V6: &str = r#"
@@ -117,7 +126,7 @@ ALTER TABLE hosts ADD COLUMN jump_host_id TEXT;
 "#;
 
 /// Schema version this build of Arka writes and understands.
-const CURRENT_SCHEMA_VERSION: u32 = 7;
+const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// SQLite adapter implementing the three persistence ports.
 pub struct SqliteStore {
@@ -642,8 +651,8 @@ impl HostRepository for SqliteStore {
         self.connection()?
             .execute(
                 "INSERT INTO hosts
-                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at, jump_host_id, shell_enabled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name, favorite, created_at, updated_at, jump_host_id, shell_enabled, alert_cpu_percent, alert_ram_percent, alert_disk_percent, alert_load_multiplier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     hostname = excluded.hostname,
@@ -656,7 +665,11 @@ impl HostRepository for SqliteStore {
                     favorite = excluded.favorite,
                     updated_at = excluded.updated_at,
                     jump_host_id = excluded.jump_host_id,
-                    shell_enabled = excluded.shell_enabled",
+                    shell_enabled = excluded.shell_enabled,
+                    alert_cpu_percent = excluded.alert_cpu_percent,
+                    alert_ram_percent = excluded.alert_ram_percent,
+                    alert_disk_percent = excluded.alert_disk_percent,
+                    alert_load_multiplier = excluded.alert_load_multiplier",
                 params![
                     host.id().to_string(),
                     host.name(),
@@ -672,6 +685,10 @@ impl HostRepository for SqliteStore {
                     host.updated_at().to_rfc3339(),
                     host.jump_host_id().map(|id| id.to_string()),
                     i64::from(host.shell_enabled()),
+                    i64::from(host.alert_thresholds().cpu_percent()),
+                    i64::from(host.alert_thresholds().ram_percent()),
+                    i64::from(host.alert_thresholds().disk_percent()),
+                    f64::from(host.alert_thresholds().load_multiplier()),
                 ],
             )
             .map_err(db_error)?;
@@ -682,7 +699,7 @@ impl HostRepository for SqliteStore {
         let raw = self
             .connection()?
             .query_row(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled, alert_cpu_percent, alert_ram_percent, alert_disk_percent, alert_load_multiplier
                  FROM hosts WHERE id = ?1",
                 params![id.to_string()],
                 RawHost::from_row,
@@ -696,7 +713,7 @@ impl HostRepository for SqliteStore {
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled
+                "SELECT id, name, hostname, port, username, auth_kind, key_path, tags, group_name, created_at, updated_at, favorite, jump_host_id, shell_enabled, alert_cpu_percent, alert_ram_percent, alert_disk_percent, alert_load_multiplier
                  FROM hosts ORDER BY name COLLATE NOCASE ASC",
             )
             .map_err(db_error)?;
@@ -946,6 +963,10 @@ struct RawHost {
     favorite: bool,
     jump_host_id: Option<String>,
     shell_enabled: bool,
+    alert_cpu_percent: i64,
+    alert_ram_percent: i64,
+    alert_disk_percent: i64,
+    alert_load_multiplier: f64,
 }
 
 impl RawHost {
@@ -965,10 +986,26 @@ impl RawHost {
             favorite: row.get(11)?,
             jump_host_id: row.get(12)?,
             shell_enabled: row.get(13)?,
+            alert_cpu_percent: row.get(14)?,
+            alert_ram_percent: row.get(15)?,
+            alert_disk_percent: row.get(16)?,
+            alert_load_multiplier: row.get(17)?,
         })
     }
 
+    fn alert_thresholds(&self) -> Result<AlertThresholds, RepositoryError> {
+        let clamp = |value: i64| u8::try_from(value.clamp(0, 100)).unwrap_or(90);
+        AlertThresholds::new(
+            clamp(self.alert_cpu_percent),
+            clamp(self.alert_ram_percent),
+            clamp(self.alert_disk_percent),
+            self.alert_load_multiplier as f32,
+        )
+        .map_err(|error| RepositoryError::new(error.to_string()))
+    }
+
     fn into_host(self) -> Result<Host, RepositoryError> {
+        let alert_thresholds = self.alert_thresholds()?;
         let auth = match self.auth_kind.as_str() {
             "agent" => AuthMethod::Agent,
             "password" => AuthMethod::Password,
@@ -1002,6 +1039,7 @@ impl RawHost {
             jump_host_id,
             self.favorite,
             self.shell_enabled,
+            alert_thresholds,
             parse_time(&self.created_at)?,
             parse_time(&self.updated_at)?,
         )
@@ -1823,6 +1861,7 @@ mod tests {
             Some(jump.id()),
             target.is_favorite(),
             target.shell_enabled(),
+            target.alert_thresholds(),
             target.created_at(),
             target.updated_at(),
         )
@@ -1863,6 +1902,61 @@ mod tests {
             assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
             let loaded = HostRepository::find_by_id(&store, id).unwrap().unwrap();
             assert_eq!(loaded.jump_host_id(), None);
+            migration_backups_of(&path)
+        };
+
+        remove_backups(&backups);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn alert_thresholds_roundtrip_and_default() {
+        let store = store();
+        let mut host = host();
+        assert_eq!(host.alert_thresholds().cpu_percent(), 90);
+        HostRepository::save(&store, &host).unwrap();
+        let loaded = HostRepository::find_by_id(&store, host.id()).unwrap().unwrap();
+        assert_eq!(loaded.alert_thresholds().cpu_percent(), 90);
+
+        host.set_alert_thresholds(AlertThresholds::new(70, 80, 85, 2.0).unwrap(), Utc::now());
+        HostRepository::save(&store, &host).unwrap();
+        let loaded = HostRepository::find_by_id(&store, host.id()).unwrap().unwrap();
+        assert_eq!(loaded.alert_thresholds().cpu_percent(), 70);
+        assert_eq!(loaded.alert_thresholds().disk_percent(), 85);
+        assert!((loaded.alert_thresholds().load_multiplier() - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn version_seven_database_adds_default_alert_thresholds() {
+        let path = temp_path("v7-alerts");
+        cleanup(&path);
+        let id = HostId::new();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch(MIGRATION_V4).unwrap();
+            conn.execute_batch(MIGRATION_V5).unwrap();
+            conn.execute_batch(MIGRATION_V6).unwrap();
+            conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+            conn.execute(
+                "INSERT INTO hosts
+                 (id, name, hostname, port, username, auth_kind, key_path, tags, group_name,
+                  favorite, created_at, updated_at, jump_host_id, shell_enabled)
+                 VALUES (?1, 'Viejo', 'old.example.com', 22, 'deploy', 'agent', NULL, '[]', NULL,
+                         0, ?2, ?2, NULL, 1)",
+                params![id.to_string(), Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        let backups = {
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(schema_version(&store), CURRENT_SCHEMA_VERSION);
+            let loaded = HostRepository::find_by_id(&store, id).unwrap().unwrap();
+            assert_eq!(loaded.alert_thresholds().cpu_percent(), 90);
+            assert_eq!(loaded.alert_thresholds().ram_percent(), 90);
             migration_backups_of(&path)
         };
 

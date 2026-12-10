@@ -4,8 +4,8 @@ use std::{
 };
 
 use arka_domain::{
-    AuthMethod, Host, HostId, HostUpdate, NewHost, ServerMetrics, Session, SessionError, SessionId,
-    SessionTarget, Snippet, SnippetId, WorkspaceContext,
+    AlertThresholds, AuthMethod, Host, HostId, HostUpdate, NewHost, ServerMetrics, Session,
+    SessionError, SessionId, SessionTarget, Snippet, SnippetId, WorkspaceContext,
 };
 
 use crate::{
@@ -43,6 +43,8 @@ pub struct CreateHost {
     pub jump_host_id: Option<HostId>,
     /// `false` disables the interactive shell but keeps exec-only features.
     pub shell_enabled: bool,
+    /// Per-host alert thresholds (ARK-310).
+    pub alert_thresholds: AlertThresholds,
     pub password: Option<String>,
 }
 
@@ -77,7 +79,7 @@ impl CommandHandler<CreateHost> for CreateHostHandler {
         }
 
         let id = self.ids.host_id();
-        let host = Host::create(
+        let mut host = Host::create(
             id,
             NewHost {
                 name: command.name,
@@ -92,6 +94,7 @@ impl CommandHandler<CreateHost> for CreateHostHandler {
             },
             self.clock.now(),
         )?;
+        host.set_alert_thresholds(command.alert_thresholds, self.clock.now());
 
         if let Some(existing) = self.hosts.list()?.into_iter().find(|existing| {
             existing.hostname() == host.hostname()
@@ -130,6 +133,7 @@ pub struct UpdateHost {
     pub group: Option<String>,
     pub jump_host_id: Option<HostId>,
     pub shell_enabled: bool,
+    pub alert_thresholds: AlertThresholds,
     pub password: Option<String>,
 }
 
@@ -185,6 +189,7 @@ impl CommandHandler<UpdateHost> for UpdateHostHandler {
             },
             self.clock.now(),
         )?;
+        host.set_alert_thresholds(command.alert_thresholds, self.clock.now());
         self.hosts.save(&host)?;
         Ok(())
     }

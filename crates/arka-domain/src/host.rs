@@ -49,6 +49,10 @@ pub enum HostError {
     JumpTooDeep,
     #[error("el jump host referenciado no existe")]
     JumpHostNotFound,
+    #[error("el umbral de alerta debe estar entre 0 y 100")]
+    InvalidAlertThreshold,
+    #[error("el multiplicador de carga debe estar entre 0.1 y 10")]
+    InvalidLoadMultiplier,
     #[error("identificador de host inválido: {0}")]
     InvalidId(String),
 }
@@ -326,6 +330,72 @@ impl AuthMethod {
     }
 }
 
+/// Per-host thresholds that trigger a metrics alert (ARK-310).
+///
+/// Percentages are whole numbers in `0..=100`; `load_multiplier` scales the
+/// number of cores (1.0 means "load above the core count").
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlertThresholds {
+    cpu_percent: u8,
+    ram_percent: u8,
+    disk_percent: u8,
+    load_multiplier: f32,
+}
+
+// The constructor only accepts finite multipliers in `0.1..=10`, so comparing
+// two values is reflexive and `Eq` is sound.
+impl Eq for AlertThresholds {}
+
+/// Smallest accepted load multiplier.
+pub const MIN_LOAD_MULTIPLIER: f32 = 0.1;
+/// Largest accepted load multiplier.
+pub const MAX_LOAD_MULTIPLIER: f32 = 10.0;
+
+impl AlertThresholds {
+    pub fn new(
+        cpu_percent: u8,
+        ram_percent: u8,
+        disk_percent: u8,
+        load_multiplier: f32,
+    ) -> Result<Self, HostError> {
+        if cpu_percent > 100 || ram_percent > 100 || disk_percent > 100 {
+            return Err(HostError::InvalidAlertThreshold);
+        }
+        if !load_multiplier.is_finite()
+            || !(MIN_LOAD_MULTIPLIER..=MAX_LOAD_MULTIPLIER).contains(&load_multiplier)
+        {
+            return Err(HostError::InvalidLoadMultiplier);
+        }
+        Ok(Self { cpu_percent, ram_percent, disk_percent, load_multiplier })
+    }
+
+    #[must_use]
+    pub const fn cpu_percent(self) -> u8 {
+        self.cpu_percent
+    }
+
+    #[must_use]
+    pub const fn ram_percent(self) -> u8 {
+        self.ram_percent
+    }
+
+    #[must_use]
+    pub const fn disk_percent(self) -> u8 {
+        self.disk_percent
+    }
+
+    #[must_use]
+    pub const fn load_multiplier(self) -> f32 {
+        self.load_multiplier
+    }
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self { cpu_percent: 90, ram_percent: 90, disk_percent: 90, load_multiplier: 1.0 }
+    }
+}
+
 /// Input required to create a new host.
 #[derive(Debug, Clone)]
 pub struct NewHost {
@@ -371,6 +441,7 @@ pub struct Host {
     jump_host_id: Option<HostId>,
     favorite: bool,
     shell_enabled: bool,
+    alert_thresholds: AlertThresholds,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -392,6 +463,7 @@ impl Host {
             jump_host_id: new.jump_host_id,
             favorite: false,
             shell_enabled: new.shell_enabled,
+            alert_thresholds: AlertThresholds::default(),
             created_at: now,
             updated_at: now,
         };
@@ -421,6 +493,7 @@ impl Host {
             jump_host_id: self.jump_host_id,
             favorite: self.favorite,
             shell_enabled: self.shell_enabled,
+            alert_thresholds: self.alert_thresholds,
             created_at: now,
             updated_at: now,
         })
@@ -440,6 +513,7 @@ impl Host {
         jump_host_id: Option<HostId>,
         favorite: bool,
         shell_enabled: bool,
+        alert_thresholds: AlertThresholds,
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
     ) -> Result<Self, HostError> {
@@ -458,6 +532,7 @@ impl Host {
             jump_host_id,
             favorite,
             shell_enabled,
+            alert_thresholds,
             created_at,
             updated_at,
         })
@@ -574,6 +649,20 @@ impl Host {
     #[must_use]
     pub const fn shell_enabled(&self) -> bool {
         self.shell_enabled
+    }
+
+    /// Thresholds used to raise metrics alerts for this host (ARK-310).
+    #[must_use]
+    pub const fn alert_thresholds(&self) -> AlertThresholds {
+        self.alert_thresholds
+    }
+
+    /// Replaces the alert thresholds. Only a real change moves `updated_at`.
+    pub fn set_alert_thresholds(&mut self, thresholds: AlertThresholds, now: DateTime<Utc>) {
+        if self.alert_thresholds != thresholds {
+            self.alert_thresholds = thresholds;
+            self.updated_at = now;
+        }
     }
 
     #[must_use]
@@ -777,6 +866,7 @@ mod tests {
             None,
             true,
             true,
+            AlertThresholds::default(),
             now(),
             now(),
         )
@@ -1001,5 +1091,35 @@ mod tests {
             jump_depth(a, |id| (id == a).then(|| host.clone())),
             Err(HostError::JumpHostNotFound)
         );
+    }
+
+    #[test]
+    fn alert_thresholds_default_and_validate() {
+        let defaults = AlertThresholds::default();
+        assert_eq!(defaults.cpu_percent(), 90);
+        assert_eq!(defaults.ram_percent(), 90);
+        assert_eq!(defaults.disk_percent(), 90);
+        assert!((defaults.load_multiplier() - 1.0).abs() < f32::EPSILON);
+
+        assert!(AlertThresholds::new(101, 90, 90, 1.0).is_err());
+        assert!(AlertThresholds::new(90, 90, 90, 0.0).is_err());
+        assert!(AlertThresholds::new(90, 90, 90, f32::NAN).is_err());
+        let custom = AlertThresholds::new(70, 80, 85, 2.0).unwrap();
+        assert_eq!(custom.cpu_percent(), 70);
+        assert!((custom.load_multiplier() - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn set_alert_thresholds_moves_updated_at_only_on_change() {
+        let mut host = Host::create(HostId::new(), new_host(), now()).unwrap();
+        let created = host.updated_at();
+        let later = now() + chrono::Duration::seconds(5);
+        host.set_alert_thresholds(host.alert_thresholds(), later);
+        assert_eq!(host.updated_at(), created, "sin cambios no se toca updated_at");
+
+        let custom = AlertThresholds::new(70, 80, 85, 1.5).unwrap();
+        host.set_alert_thresholds(custom, later);
+        assert_eq!(host.alert_thresholds().cpu_percent(), 70);
+        assert_eq!(host.updated_at(), later);
     }
 }

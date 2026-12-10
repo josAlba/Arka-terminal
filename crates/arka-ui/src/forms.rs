@@ -4,7 +4,9 @@ use arka_application::{
     CreateHost, CreateSnippet, HostView, KnownHostKeyView, ProfileView, QuickConnect, SaveProfile,
     SnippetView, UpdateHost, UpdateSnippet,
 };
-use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId, SnippetId};
+use arka_domain::{
+    gravatar_hash, AccentColor, AlertThresholds, AuthMethod, Email, HostId, SnippetId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
@@ -294,6 +296,11 @@ pub struct HostDraft {
     pub jump_host_id: Option<String>,
     /// Exec-only hosts never open a shell (ARK-313).
     pub shell_enabled: bool,
+    /// Alert thresholds as editable text (ARK-310).
+    pub alert_cpu: String,
+    pub alert_ram: String,
+    pub alert_disk: String,
+    pub alert_load: String,
     pub known_keys: Vec<KnownHostKeyView>,
     pub known_hosts_error: Option<String>,
     pub error: Option<String>,
@@ -314,6 +321,10 @@ impl Default for HostDraft {
             group: String::new(),
             jump_host_id: None,
             shell_enabled: true,
+            alert_cpu: "90".into(),
+            alert_ram: "90".into(),
+            alert_disk: "90".into(),
+            alert_load: "1.0".into(),
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -347,6 +358,10 @@ impl HostDraft {
             group: view.group.clone().unwrap_or_default(),
             jump_host_id: view.jump_host_id.clone(),
             shell_enabled: view.shell_enabled,
+            alert_cpu: view.alert_thresholds.cpu_percent().to_string(),
+            alert_ram: view.alert_thresholds.ram_percent().to_string(),
+            alert_disk: view.alert_thresholds.disk_percent().to_string(),
+            alert_load: format!("{:.1}", view.alert_thresholds.load_multiplier()),
             known_keys: Vec::new(),
             known_hosts_error: None,
             error: None,
@@ -423,6 +438,27 @@ impl HostDraft {
             .collect()
     }
 
+    fn alert_thresholds(&self) -> Result<AlertThresholds, String> {
+        let parse_percent =
+            |value: &str, label: &str| -> Result<u8, String> {
+                value.trim().parse::<u8>().ok().filter(|value| *value <= 100).ok_or_else(|| {
+                    format!("El umbral de {label} debe ser un número entre 0 y 100.")
+                })
+            };
+        let load = self
+            .alert_load
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| "El multiplicador de carga debe ser un número.".to_owned())?;
+        AlertThresholds::new(
+            parse_percent(&self.alert_cpu, "CPU")?,
+            parse_percent(&self.alert_ram, "RAM")?,
+            parse_percent(&self.alert_disk, "disco")?,
+            load,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     pub fn create_command(&mut self) -> Result<CreateHost, String> {
         self.validate()?;
         Ok(CreateHost {
@@ -436,6 +472,7 @@ impl HostDraft {
             jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
             shell_enabled: self.shell_enabled,
+            alert_thresholds: self.alert_thresholds()?,
         })
     }
 
@@ -459,6 +496,7 @@ impl HostDraft {
             jump_host_id: parse_jump_host(self.jump_host_id.as_deref())?,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
             shell_enabled: self.shell_enabled,
+            alert_thresholds: self.alert_thresholds()?,
         })
     }
 }
@@ -835,6 +873,7 @@ mod tests {
             group: None,
             jump_host_id: jump_host_id.map(str::to_owned),
             shell_enabled: true,
+            alert_thresholds: AlertThresholds::default(),
             has_password: false,
             favorite: false,
             updated_at: String::new(),
@@ -996,5 +1035,21 @@ mod tests {
         draft.port = "99999".into();
 
         assert!(draft.command(80, 24).is_err());
+    }
+
+    #[test]
+    fn host_draft_validates_alert_thresholds() {
+        let mut draft = HostDraft::new();
+        assert!(draft.alert_thresholds().is_ok(), "los valores por defecto son válidos");
+
+        draft.alert_cpu = "101".into();
+        assert!(draft.alert_thresholds().is_err());
+        draft.alert_cpu = "70".into();
+        draft.alert_load = "0".into();
+        assert!(draft.alert_thresholds().is_err());
+        draft.alert_load = "2.0".into();
+        let thresholds = draft.alert_thresholds().unwrap();
+        assert_eq!(thresholds.cpu_percent(), 70);
+        assert!((thresholds.load_multiplier() - 2.0).abs() < f32::EPSILON);
     }
 }

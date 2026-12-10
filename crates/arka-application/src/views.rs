@@ -1,4 +1,6 @@
-use arka_domain::{AuthMethod, Host, Profile, Session, SessionStatus, SessionTarget, Snippet};
+use arka_domain::{
+    AlertThresholds, AuthMethod, Host, Profile, Session, SessionStatus, SessionTarget, Snippet,
+};
 use serde::{Deserialize, Serialize};
 
 /// Read model for the host list and the connection form.
@@ -19,6 +21,8 @@ pub struct HostView {
     pub favorite: bool,
     /// Whether an interactive shell may be opened (ARK-313).
     pub shell_enabled: bool,
+    /// Per-host alert thresholds (ARK-310).
+    pub alert_thresholds: AlertThresholds,
     pub updated_at: String,
 }
 
@@ -44,6 +48,7 @@ impl HostView {
             has_password,
             favorite: host.is_favorite(),
             shell_enabled: host.shell_enabled(),
+            alert_thresholds: host.alert_thresholds(),
             updated_at: host.updated_at().to_rfc3339(),
         }
     }

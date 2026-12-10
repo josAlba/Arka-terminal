@@ -14,8 +14,9 @@ pub mod snippet;
 pub mod workspace;
 
 pub use host::{
-    AuthMethod, DisplayName, GroupName, Host, HostError, HostId, HostUpdate, Hostname, NewHost,
-    Port, Tag, Username, DEFAULT_SSH_PORT,
+    AlertThresholds, AuthMethod, DisplayName, GroupName, Host, HostError, HostId, HostUpdate,
+    Hostname, NewHost, Port, Tag, Username, DEFAULT_SSH_PORT, MAX_LOAD_MULTIPLIER,
+    MIN_LOAD_MULTIPLIER,
 };
 pub use metrics::{MetricsError, ServerMetrics, TopProcess};
 pub use profile::{

@@ -711,6 +711,7 @@ fn create_host_command(hostname: &str) -> CreateHost {
         group: Some("AWS".into()),
         jump_host_id: None,
         shell_enabled: true,
+        alert_thresholds: arka_domain::AlertThresholds::default(),
         password: Some("s3cret".into()),
     }
 }
@@ -938,6 +939,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             group: None,
             jump_host_id: None,
             shell_enabled: true,
+            alert_thresholds: arka_domain::AlertThresholds::default(),
             password: Some("new-secret".into()),
         })
         .unwrap();
@@ -956,6 +958,7 @@ fn update_host_rotates_secret_and_removes_it_when_switching_to_agent() {
             group: None,
             jump_host_id: None,
             shell_enabled: true,
+            alert_thresholds: arka_domain::AlertThresholds::default(),
             password: None,
         })
         .unwrap();
