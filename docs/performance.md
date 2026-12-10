@@ -46,15 +46,27 @@ existe `size` en el sistema (binutils), `size target/release/arka` desglosa
 secciones; `cargo bloat` es una alternativa opcional que **no** es dependencia
 del repo.
 
-Cifras de referencia medidas en Linux x86_64 con la toolchain estable del repo:
+Cifras de referencia medidas en Linux x86_64 con la toolchain estable del repo
+el 2026-12-10, compilando **el mismo árbol de fuentes** con cada perfil:
 
-| Fecha | Perfil | Tamaño |
-| --- | --- | --- |
-| 2026-12-10 | antes (`lto=thin`, `codegen-units=1`, `strip=true`) | 31.882.504 bytes (~30,4 MiB) |
-| 2026-12-10 | después (+ `panic="abort"`, `strip="symbols"`) | _(ver nota al final)_ |
+| Perfil | Tamaño |
+| --- | --- |
+| Antes: `lto="thin"`, `codegen-units=1`, `strip=true` | 37.946.864 bytes (~36,2 MiB) |
+| Después: + `strip="symbols"`, `panic="abort"` | 34.847.344 bytes (~33,2 MiB) |
+| Diferencia | −3.099.520 bytes (−8,17 %) |
 
-El tamaño depende de la toolchain, del linker y de las features activas; compara
-siempre en la misma máquina y con la misma toolchain.
+`strip = "symbols"` es equivalente a `strip = true`, así que la mejora viene de
+`panic = "abort"`. Aun así el binario **sigue por encima del objetivo de 30 MB**:
+el grueso son `eframe`/`wgpu` y las fuentes/imágenes embebidas. Bajar de ahí
+exigiría recortar features del renderer o dependencias, lo que cambiaría
+comportamiento y queda fuera de este ajuste de perfil.
+
+Cuidado al comparar con artefactos antiguos: un `target/release/arka` de una
+fecha anterior puede ser más pequeño simplemente porque no incluía features
+posteriores (jump host, worktrees de git, paneles de forwarding…). Compara
+siempre en la misma máquina, con la misma toolchain y el mismo código.
+
+El tamaño depende de la toolchain, del linker y de las features activas.
 
 ## Medir el arranque
 
@@ -69,19 +81,20 @@ ARKA_STARTUP_TRACE=1 ./target/release/arka 2> /tmp/arka-startup.log
 Cada línea se escribe en **stderr** con el tiempo desde la marca anterior y el
 total desde el origen del proceso:
 
+Salida real de un arranque en Linux x86_64 sin servidor gráfico (por eso no
+llega a `ui-app` ni `first-frame`; con ventana se añaden esas dos líneas):
+
 ```
-arka-startup: config              +    0.3 ms  total     0.3 ms
-arka-startup: data-dir+lock       +    0.2 ms  total     0.5 ms
-arka-startup: passphrase          +    0.0 ms  total     0.5 ms
-arka-startup: database            +    2.1 ms  total     2.6 ms
-arka-startup: secrets             +    0.1 ms  total     2.7 ms
-arka-startup: keyring             +   35.4 ms  total    38.1 ms
-arka-startup: retention           +    0.4 ms  total    38.5 ms
-arka-startup: adapters            +    0.2 ms  total    38.7 ms
-arka-startup: application         +    0.0 ms  total    38.7 ms
-arka-startup: runtime             +    0.1 ms  total    38.8 ms
-arka-startup: ui-app              +  180.0 ms  total   218.8 ms
-arka-startup: first-frame         +   12.0 ms  total   230.8 ms
+arka-startup: config         +    0.0 ms  total     0.0 ms
+arka-startup: data-dir+lock  +    0.1 ms  total     0.1 ms
+arka-startup: passphrase     +    0.0 ms  total     0.1 ms
+arka-startup: database       +    4.7 ms  total     4.8 ms
+arka-startup: secrets        +    0.1 ms  total     4.9 ms
+arka-startup: keyring        +   20.8 ms  total    25.7 ms
+arka-startup: retention      +    0.1 ms  total    25.8 ms
+arka-startup: adapters       +    0.2 ms  total    26.1 ms
+arka-startup: application    +    0.0 ms  total    26.1 ms
+arka-startup: runtime        +   26.1 ms  total    26.1 ms
 ```
 
 Fases y qué incluyen:
@@ -116,6 +129,17 @@ Cómo interpretar los números:
   ser más rápidos.
 - La caché de disco y el driver gráfico influyen en `ui-app` y `first-frame`.
 - Para comparar, ejecuta varias veces y quédate con la mediana.
+
+### ¿Merece la pena diferir el sondeo del keyring?
+
+Se midió antes de moverlo. En el arranque de referencia el sondeo tarda ~8-21 ms
+(la variación depende de DBus/Secret Service) y el resto de `bootstrap` suma
+~5 ms; `adapters` y `application` son < 1 ms. Diferirlo ahorraría como mucho
+esas decenas de milisegundos, pero retrasaría el aviso de "contraseñas en texto
+plano" y complicaría el orden de arranque. Por eso se mantiene como un único
+sondeo síncrono al inicio: el coste real está en la creación de la ventana y el
+primer frame, no en el keyring. Los adaptadores tampoco hacen trabajo pesado
+antes del primer frame, así que no se reordena nada más.
 
 ## Benchmarks
 
