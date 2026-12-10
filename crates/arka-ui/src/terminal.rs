@@ -176,6 +176,70 @@ pub struct SearchMatch {
     pub end: usize,
 }
 
+/// Inputs that decide the result of scanning the transcript for a query.
+///
+/// The renderer used to rescan every message on each frame. Keeping this key
+/// next to the last result makes the steady-state frame one cheap comparison.
+/// `chat_revision` is bumped on every append, eviction or clear; the size
+/// fields are a safety net for direct mutations. The query is compared exactly
+/// (not hashed) so a hash collision can never reuse stale matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatScanKey {
+    chat_revision: u64,
+    chat_len: usize,
+    chat_bytes: usize,
+    query: String,
+    case_sensitive: bool,
+}
+
+impl ChatScanKey {
+    fn new(
+        chat_revision: u64,
+        chat_len: usize,
+        chat_bytes: usize,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Self {
+        Self { chat_revision, chat_len, chat_bytes, query: query.to_owned(), case_sensitive }
+    }
+}
+
+/// Per-message match counts for the visible window, reused between frames.
+///
+/// Keyed by the transcript scan and the number of expanded history pages, so a
+/// new message, an eviction, a query change or «Cargar anteriores» recomputes
+/// it. Stepping through matches does not change the key: the counts are the
+/// same, only the active highlight moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowCache {
+    scan: ChatScanKey,
+    expanded_pages: usize,
+    /// Number of matches per message in the visible range, in order.
+    counts: Vec<usize>,
+}
+
+/// Counts the matches that fall inside `range` for each visible message.
+///
+/// Matches outside the window are ignored; `visible_len` must be the length of
+/// `range`. Pure so the cache can be tested without an egui context.
+#[must_use]
+fn window_match_counts(
+    matches: &[SearchMatch],
+    range: &Range<usize>,
+    visible_len: usize,
+) -> Vec<usize> {
+    let mut counts = vec![0usize; visible_len];
+    for found in matches {
+        let Some(offset) = found.message.checked_sub(range.start) else {
+            continue;
+        };
+        if let Some(slot) = counts.get_mut(offset) {
+            *slot += 1;
+        }
+    }
+    counts
+}
+
 /// Slice of the chat that the windowed renderer must lay out.
 ///
 /// `window` is the newest page size and `expanded_pages` counts the extra pages
@@ -1119,6 +1183,9 @@ pub struct SessionTab {
     chat_expanded_pages: usize,
     /// Message of the page just loaded that the next chat frame should reveal.
     chat_load_anchor: Option<usize>,
+    /// Monotonic revision bumped on every chat mutation, used by the search and
+    /// window caches to avoid rescanning the transcript on every frame.
+    chat_revision: u64,
     pub input: String,
     /// Composition preview of the platform IME in raw mode. It is rendered but
     /// never sent; `Event::Ime(ImeEvent::Commit)` clears it and sends the text.
@@ -1128,6 +1195,8 @@ pub struct SessionTab {
     /// the default view; raw mode always draws the untouched VT grid and simply
     /// ignores the flag.
     pub rich_render: bool,
+    /// Shell dialect selected for the «Integración de shell» snippet.
+    shell_integration_shell: ShellKind,
     pub search: String,
     pub search_open: bool,
     /// Whether the scrollback search distinguishes upper and lower case.
@@ -1135,6 +1204,10 @@ pub struct SessionTab {
     /// Matches of the current query, recomputed whenever the chat or the query
     /// changes and capped at [`MAX_SEARCH_MATCHES`].
     search_matches: Vec<SearchMatch>,
+    /// Key of the last transcript scan; `None` forces the next scan.
+    search_scan: Option<ChatScanKey>,
+    /// Per-message match counts for the visible window, reused across frames.
+    window_cache: Option<WindowCache>,
     /// Index into `search_matches` of the match the user is navigating.
     search_current: Option<usize>,
     /// Ask the next chat render to scroll the active match into view.
@@ -1226,14 +1299,18 @@ impl SessionTab {
             chat_chars,
             chat_expanded_pages: 0,
             chat_load_anchor: None,
+            chat_revision: 0,
             input: String::new(),
             ime_preedit: String::new(),
             raw_mode: false,
             rich_render: true,
+            shell_integration_shell: ShellKind::Bash,
             search: String::new(),
             search_open: false,
             search_case_sensitive: false,
             search_matches: Vec::new(),
+            search_scan: None,
+            window_cache: None,
             search_current: None,
             search_scroll: false,
             search_focus: false,
@@ -1381,6 +1458,12 @@ impl SessionTab {
             }
         }
         self.trim_chat();
+        self.touch_chat();
+    }
+
+    /// Marks the transcript as changed so the search/window caches rescan.
+    fn touch_chat(&mut self) {
+        self.chat_revision = self.chat_revision.saturating_add(1);
     }
 
     /// Applies an OSC 133 marker to the current Terminal block.
@@ -1531,6 +1614,19 @@ impl SessionTab {
         self.push_system("Conversación exportada en Markdown y copiada al portapapeles.");
     }
 
+    /// Copies the OSC 7 / OSC 133 snippet for the selected shell.
+    ///
+    /// Arka never installs it: the user decides where to paste it, so the chat
+    /// explains that the shell is not modified automatically.
+    fn copy_shell_integration(&mut self, ctx: &egui::Context) {
+        let script = shell_integration_script(self.shell_integration_shell);
+        ctx.copy_text(script);
+        self.push_system(format!(
+            "Integración de {} copiada al portapapeles. Arka no modifica tu shell automáticamente: revisa el fragmento y pégalo en tu ~/.bashrc o ~/.zshrc.",
+            self.shell_integration_shell.label()
+        ));
+    }
+
     /// Evicts the oldest blocks until the transcript fits the byte budget.
     ///
     /// `chat_chars` is a running total, so an append under the budget costs one
@@ -1569,6 +1665,7 @@ impl SessionTab {
         }
         self.chat_chars += text.len();
         self.chat.push(ChatMessage::system(text));
+        self.touch_chat();
     }
 
     fn submit(&mut self, app: &Application) -> Result<(), String> {
@@ -1582,6 +1679,7 @@ impl SessionTab {
             self.chat_chars = 0;
             self.chat_expanded_pages = 0;
             self.chat_load_anchor = None;
+            self.touch_chat();
         }
         self.send_command(app, &line)
     }
@@ -1593,6 +1691,7 @@ impl SessionTab {
         self.filter.on_submit(line);
         self.chat_chars += line.len();
         self.chat.push(ChatMessage::user(line));
+        self.touch_chat();
         let result = app
             .dispatch(WriteToSession {
                 session_id: self.id,
@@ -1793,6 +1892,24 @@ impl SessionTab {
                         self.open_search();
                     }
                 }
+                let mut shell = self.shell_integration_shell;
+                egui::ComboBox::from_id_salt(("shell_integration", self.id))
+                    .selected_text(shell.label())
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut shell, ShellKind::Bash, ShellKind::Bash.label());
+                        ui.selectable_value(&mut shell, ShellKind::Zsh, ShellKind::Zsh.label());
+                    });
+                self.shell_integration_shell = shell;
+                if ui
+                    .small_button("Integración de shell")
+                    .on_hover_text(
+                        "Copia un fragmento para bash/zsh con OSC 7 y OSC 133. Arka no modifica tu shell automáticamente.",
+                    )
+                    .clicked()
+                {
+                    self.copy_shell_integration(ui.ctx());
+                }
             });
             // Ctrl+F opens the search only in chat mode: in raw mode the same
             // chord is forwarded to the remote shell as ^F (see `key_bytes`).
@@ -1811,22 +1928,38 @@ impl SessionTab {
     fn close_search(&mut self) {
         self.search_open = false;
         self.search.clear();
-        self.search_matches.clear();
-        self.search_current = None;
+        self.clear_search_results();
         self.search_scroll = false;
     }
 
-    /// Recomputes the matches of the current query.
+    /// Drops the cached transcript scan so the next frame recomputes it.
+    fn clear_search_results(&mut self) {
+        self.search_matches.clear();
+        self.search_current = None;
+        self.search_scan = None;
+    }
+
+    /// Recomputes the matches of the current query when its key changed.
     ///
-    /// It runs once per chat frame and stops at [`MAX_SEARCH_MATCHES`], so the
-    /// cost is bounded even with a very large transcript. `search_current` is
-    /// preserved by value (not by index) so incoming output does not move the
-    /// selection under the user; if the active match disappears the first one
-    /// becomes active.
+    /// The transcript is only rescanned when the chat revision, its size, the
+    /// query or the case sensitivity changed; the steady-state frame is one
+    /// comparison instead of walking every message. Scanning stops at
+    /// [`MAX_SEARCH_MATCHES`]. `search_current` is preserved by value (not by
+    /// index) so incoming output does not move the selection under the user; if
+    /// the active match disappears the first one becomes active.
     fn refresh_search(&mut self) {
         if !self.search_open || self.search.trim().is_empty() {
-            self.search_matches.clear();
-            self.search_current = None;
+            self.clear_search_results();
+            return;
+        }
+        let key = ChatScanKey::new(
+            self.chat_revision,
+            self.chat.len(),
+            self.chat_chars,
+            &self.search,
+            self.search_case_sensitive,
+        );
+        if self.search_scan.as_ref() == Some(&key) {
             return;
         }
         let previous =
@@ -1844,6 +1977,7 @@ impl SessionTab {
         }
         self.search_matches = matches;
         self.search_current = current;
+        self.search_scan = Some(key);
     }
 
     fn current_match(&self) -> Option<SearchMatch> {
@@ -1917,17 +2051,28 @@ impl SessionTab {
         let height = (ui.available_height() - 52.0).max(140.0);
         let range = visible_range(self.chat.len(), CHAT_WINDOW_MESSAGES, self.chat_expanded_pages);
         let visible = &self.chat[range.clone()];
-        // One pass over the (bounded) matches avoids rescanning them per
-        // visible message while keeping search over the full transcript.
-        let mut match_counts = vec![0usize; visible.len()];
-        for found in &self.search_matches {
-            let Some(offset) = found.message.checked_sub(range.start) else {
-                continue;
-            };
-            if let Some(slot) = match_counts.get_mut(offset) {
-                *slot += 1;
-            }
+        // Reuse the per-message counts while the transcript, the window and the
+        // query are unchanged; only «Cargar anteriores», new output or a query
+        // edit recompute them.
+        let scan = ChatScanKey::new(
+            self.chat_revision,
+            self.chat.len(),
+            self.chat_chars,
+            &self.search,
+            self.search_case_sensitive,
+        );
+        let cache_current = self.window_cache.as_ref().is_some_and(|cache| {
+            cache.scan == scan
+                && cache.expanded_pages == self.chat_expanded_pages
+                && cache.counts.len() == visible.len()
+        });
+        if !cache_current {
+            let counts = window_match_counts(&self.search_matches, &range, visible.len());
+            self.window_cache =
+                Some(WindowCache { scan, expanded_pages: self.chat_expanded_pages, counts });
         }
+        let match_counts =
+            self.window_cache.as_ref().map_or(&[][..], |cache| cache.counts.as_slice());
         let load_anchor = self.chat_load_anchor;
         let mut load_older = false;
         let mut anchor_revealed = false;
@@ -3396,6 +3541,77 @@ fn slugify(text: &str) -> String {
         slug.to_owned()
     }
 }
+
+/// Shell dialects offered by the copyable OSC 7 / OSC 133 integration snippet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Bash,
+    Zsh,
+}
+
+impl ShellKind {
+    /// Stable label used by the toolbar selector.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+        }
+    }
+}
+
+/// Copyable snippet that makes a bash/zsh session report its cwd (OSC 7) and
+/// the prompt/command boundaries with exit codes (OSC 133 A/B/C/D).
+///
+/// Pure: it only builds text. Arka never writes to the user's dotfiles; the
+/// snippet is copied to the clipboard and the user decides where to paste it.
+/// Values are quoted (`"$PWD"`, `${HOSTNAME:-localhost}`) and no shell input is
+/// interpolated into code, so pasting a transcript into a shell cannot execute
+/// session data. The tmux note is only a comment for the user.
+#[must_use]
+pub fn shell_integration_script(shell: ShellKind) -> String {
+    match shell {
+        ShellKind::Bash => BASH_SHELL_INTEGRATION.to_owned(),
+        ShellKind::Zsh => ZSH_SHELL_INTEGRATION.to_owned(),
+    }
+}
+
+const BASH_SHELL_INTEGRATION: &str = r#"# Arka Terminal · integración para bash
+# Emite OSC 7 (directorio actual) y OSC 133 (inicio/fin de prompt y comando).
+# Pega este bloque al final de ~/.bashrc y abre una shell nueva.
+__arka_prompt() {
+  local status=$?
+  printf '\033]133;D;exit=%s\033\\' "$status"
+  printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+}
+case "${PROMPT_COMMAND:-}" in
+  *__arka_prompt*) ;;
+  *) PROMPT_COMMAND="__arka_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+esac
+PS0='\033]133;C\033\\'
+# tmux: permite que las secuencias OSC lleguen a Arka.
+#   set -g allow-passthrough on   (tmux >= 3.3)
+"#;
+
+const ZSH_SHELL_INTEGRATION: &str = r#"# Arka Terminal · integración para zsh
+# Emite OSC 7 (directorio actual) y OSC 133 (inicio/fin de prompt y comando).
+# Pega este bloque al final de ~/.zshrc y abre una shell nueva.
+__arka_precmd() {
+  local status=$?
+  printf '\033]133;D;exit=%s\033\\' "$status"
+  printf '\033]7;file://%s%s\033\\' "${HOST:-localhost}" "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+}
+__arka_preexec() {
+  printf '\033]133;C\033\\'
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __arka_precmd
+add-zsh-hook preexec __arka_preexec
+# tmux: permite que las secuencias OSC lleguen a Arka.
+#   set -g allow-passthrough on   (tmux >= 3.3)
+"#;
 
 /// A deferred chat interaction. Rendering never mutates the tab, so clicks are
 /// collected and applied once the scroll area has finished borrowing the chat.
@@ -5188,5 +5404,70 @@ mod tests {
         tab.append_terminal_text(&"á".repeat(10));
         assert_eq!(tab.chat_chars, chat_chars_of(&tab));
         assert_eq!(tab.chat.last().map(|message| message.text.len()), Some("á".repeat(10).len()));
+    }
+
+    #[test]
+    fn shell_integration_script_emits_osc7_and_osc133_for_bash_and_zsh() {
+        for shell in [ShellKind::Bash, ShellKind::Zsh] {
+            let script = shell_integration_script(shell);
+
+            for marker in ["133;A", "133;B", "133;C", "133;D;exit="] {
+                assert!(script.contains(marker), "{} sin {marker}", shell.label());
+            }
+            assert!(script.contains("7;file://"), "{} sin OSC 7", shell.label());
+            assert!(script.contains("allow-passthrough"), "{} sin nota de tmux", shell.label());
+            assert!(!script.contains("eval"), "{} no debe usar eval", shell.label());
+            assert!(script.contains("\"$PWD\""), "{} debe entrecomillar el cwd", shell.label());
+        }
+
+        assert!(shell_integration_script(ShellKind::Bash).contains("PROMPT_COMMAND"));
+        assert!(shell_integration_script(ShellKind::Zsh).contains("add-zsh-hook"));
+    }
+
+    #[test]
+    fn window_match_counts_align_with_the_visible_range() {
+        let matches = [
+            SearchMatch { message: 5, start: 0, end: 1 },
+            SearchMatch { message: 5, start: 2, end: 3 },
+            SearchMatch { message: 7, start: 0, end: 1 },
+            SearchMatch { message: 12, start: 0, end: 1 },
+        ];
+
+        assert_eq!(window_match_counts(&matches, &(5..9), 4), vec![2, 0, 1, 0]);
+        assert_eq!(window_match_counts(&matches, &(0..3), 3), vec![0, 0, 0]);
+        assert_eq!(window_match_counts(&[], &(0..2), 2), vec![0, 0]);
+    }
+
+    #[test]
+    fn scan_key_invalidates_on_chat_or_query_changes() {
+        let base = ChatScanKey::new(1, 3, 10, "ls", false);
+
+        assert_eq!(base, ChatScanKey::new(1, 3, 10, "ls", false));
+        assert_ne!(base, ChatScanKey::new(2, 3, 10, "ls", false), "revisión");
+        assert_ne!(base, ChatScanKey::new(1, 4, 10, "ls", false), "mensajes");
+        assert_ne!(base, ChatScanKey::new(1, 3, 11, "ls", false), "bytes");
+        assert_ne!(base, ChatScanKey::new(1, 3, 10, "Ls", false), "query");
+        assert_ne!(base, ChatScanKey::new(1, 3, 10, "ls", true), "mayúsculas");
+    }
+
+    #[test]
+    fn search_scan_refreshes_when_output_arrives() {
+        let mut tab = test_tab();
+        tab.search_open = true;
+        tab.search = "hola".to_owned();
+
+        tab.append_terminal_text("hola");
+        tab.refresh_search();
+        assert_eq!(tab.search_matches.len(), 1);
+
+        tab.append_terminal_text(" hola");
+        tab.refresh_search();
+        assert_eq!(tab.search_matches.len(), 2, "el nuevo texto invalida la caché");
+
+        // A cache hit keeps the matches without moving the selection.
+        let current = tab.search_current;
+        tab.refresh_search();
+        assert_eq!(tab.search_current, current);
+        assert_eq!(tab.search_matches.len(), 2);
     }
 }

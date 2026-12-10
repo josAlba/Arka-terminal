@@ -37,11 +37,11 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 ///   `ARKA_DISK_USED`/`ARKA_DISK_TOTAL` in bytes. Two `/proc/net/dev` reads
 ///   around the same 0.25 s sleep produce cumulative `ARKA_NET_RX`/`ARKA_NET_TX`
 ///   plus `ARKA_NET_RX_RATE`/`ARKA_NET_TX_RATE` (delta × 4, clamped at zero when
-///   an interface resets). `ps -eo pid,pcpu,comm --sort=-pcpu | head -6` adds
+///   an interface resets). Two `/proc/diskstats` reads around the same sleep add
+///   `ARKA_DISK_READ_RATE`/`ARKA_DISK_WRITE_RATE` from the sectors read/written
+///   deltas (512 bytes per sector × 4 to get bytes/s), skipping `loop*`/`ram*`
+///   devices. `ps -eo pid,pcpu,comm --sort=-pcpu | head -6` adds
 ///   one `ARKA_TOP=<pid>\t<cpu>\t<comm>` line per process (header skipped).
-///   Disk throughput rates are **not** emitted remotely: `/proc/diskstats`
-///   deltas would need root-device detection and are not worth one more parse,
-///   so the sample simply omits them.
 /// - `Darwin`: `top -l 1 -n 0` for CPU (`user + sys`, stripped of `%`, clamped
 ///   to `0..=100`), `hw.memsize` for total RAM, `vm_stat` for used RAM,
 ///   `vm.loadavg` for load and `kern.boottime` + `date +%s` for uptime. Darwin
@@ -71,11 +71,13 @@ read _ u n s i w irq sirq st _ < /proc/stat
 t1=$((u+n+s+i+w+irq+sirq+st)); d1=$((i+w))
 cores1=$(awk '/^cpu[0-9]/' /proc/stat)
 net1=$(awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "%d %d", rx, tx }' /proc/net/dev 2>/dev/null)
+disk1=$(awk 'NF >= 10 { name = $3; if (name ~ /^(loop|ram)/) next; rd += $6; wr += $10; seen = 1 } END { if (seen) printf "%d %d", rd, wr }' /proc/diskstats 2>/dev/null)
 sleep 0.25
 read _ u n s i w irq sirq st _ < /proc/stat
 t2=$((u+n+s+i+w+irq+sirq+st)); d2=$((i+w))
 cores2=$(awk '/^cpu[0-9]/' /proc/stat)
 net2=$(awk 'NR > 2 { iface = $1; sub(/:$/, "", iface); if (iface == "lo") next; rx += $2; tx += $10; seen = 1 } END { if (seen) printf "%d %d", rx, tx }' /proc/net/dev 2>/dev/null)
+disk2=$(awk 'NF >= 10 { name = $3; if (name ~ /^(loop|ram)/) next; rd += $6; wr += $10; seen = 1 } END { if (seen) printf "%d %d", rd, wr }' /proc/diskstats 2>/dev/null)
 cpu=$(awk -v t1="$t1" -v d1="$d1" -v t2="$t2" -v d2="$d2" 'BEGIN { dt=t2-t1; dd=d2-d1; if (dt<=0) { print "0" } else if (dd>dt) { print "100" } else { printf "%.2f", (dt-dd)*100/dt } }')
 awk -v cpu="$cpu" '/^MemTotal:/ {total=$2} /^MemAvailable:/ {avail=$2} END { if (total=="") total=0; if (avail=="") avail=0; printf "ARKA_CPU=%s\nARKA_MEM_TOTAL=%d\nARKA_MEM_USED=%d\n", cpu, total*1024, (total-avail)*1024 }' /proc/meminfo
 awk -v s1="$cores1" -v s2="$cores2" 'BEGIN {
@@ -115,6 +117,15 @@ if [ -r /proc/net/dev ]; then
   if [ -n "$net2" ]; then
     set -- $net2
     printf 'ARKA_NET_RX=%d\nARKA_NET_TX=%d\n' "$1" "$2"
+  fi
+fi
+if [ -r /proc/diskstats ]; then
+  if [ -n "$disk1" ] && [ -n "$disk2" ]; then
+    set -- $disk1; rd1=$1; wr1=$2
+    set -- $disk2; rd2=$1; wr2=$2
+    drd=$((rd2 - rd1)); if [ "$drd" -lt 0 ]; then drd=0; fi
+    dwr=$((wr2 - wr1)); if [ "$dwr" -lt 0 ]; then dwr=0; fi
+    printf 'ARKA_DISK_READ_RATE=%d\nARKA_DISK_WRITE_RATE=%d\n' "$((drd * 512 * 4))" "$((dwr * 512 * 4))"
   fi
 fi
 if top=$(ps -eo pid,pcpu,comm --sort=-pcpu 2>/dev/null | head -6); then
@@ -414,7 +425,8 @@ fn probe_local(state: &mut LocalProbeState) -> Result<ServerMetrics, ProbeError>
 
     let now = Instant::now();
     let network = state.network_sample(now);
-    let disk = state.disk_sample(now);
+    let disk = state.disk_sample();
+    let disk_io = state.disk_io_rates(now);
 
     let metrics =
         ServerMetrics::new(cpu_percent, memory_used, memory_total, load, uptime, 0.0, Utc::now())
@@ -424,7 +436,7 @@ fn probe_local(state: &mut LocalProbeState) -> Result<ServerMetrics, ProbeError>
             .with_top_processes(top_processes)
             .map_err(|error| ProbeError::new(error.to_string()))?;
 
-    let (mut rx_rate, mut tx_rate, mut read_rate, mut write_rate) = (None, None, None, None);
+    let (mut rx_rate, mut tx_rate) = (None, None);
     let metrics = match network {
         Some((rx, tx, rx_bytes_per_second, tx_bytes_per_second)) => {
             rx_rate = rx_bytes_per_second;
@@ -434,15 +446,16 @@ fn probe_local(state: &mut LocalProbeState) -> Result<ServerMetrics, ProbeError>
         None => metrics,
     };
     let metrics = match disk {
-        Some((used, total, read_bytes_per_second, write_bytes_per_second)) => {
-            read_rate = read_bytes_per_second;
-            write_rate = write_bytes_per_second;
-            metrics
-                .with_disk_usage(used, total)
-                .map_err(|error| ProbeError::new(error.to_string()))?
-        }
+        Some((used, total)) => metrics
+            .with_disk_usage(used, total)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
         None => metrics,
     };
+    let (mut read_rate, mut write_rate) = (None, None);
+    if let Some((read_bytes_per_second, write_bytes_per_second)) = disk_io {
+        read_rate = read_bytes_per_second;
+        write_rate = write_bytes_per_second;
+    }
     let metrics = match state.gpu_snapshot() {
         Some(gpu) => metrics
             .with_gpu(gpu.percent, gpu.memory_used_bytes, gpu.memory_total_bytes)
@@ -476,7 +489,8 @@ struct LocalProbeState {
     networks: Option<Networks>,
     disks: Option<Disks>,
     last_network: Option<(u64, u64, Instant)>,
-    last_disk: Option<(PathBuf, u64, u64, Instant)>,
+    /// Cumulative `/proc/diskstats` counters from the previous poll.
+    last_disk_io: Option<(DiskIoCounters, Instant)>,
     /// `nvidia-smi` resolved once; `None` on machines without NVIDIA tooling.
     gpu_command: Option<PathBuf>,
     /// Container runtime detected at startup, if any.
@@ -497,7 +511,7 @@ impl LocalProbeState {
             networks: Networks::new_with_refreshed_list().ok(),
             disks: Disks::new_with_refreshed_list().ok(),
             last_network: None,
-            last_disk: None,
+            last_disk_io: None,
             gpu_command: executable_in_path("nvidia-smi"),
             container,
             cgroup_memory,
@@ -529,45 +543,44 @@ impl LocalProbeState {
         Some((rx, tx, rx_rate, tx_rate))
     }
 
-    /// Refreshes the root disk and returns `(used, total, read_rate,
-    /// write_rate)`. Rates are `None` on the first sample or when the selected
-    /// disk changed between polls; the usage pair is `None` when no disk has a
-    /// usable total.
-    fn disk_sample(&mut self, now: Instant) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+    /// Reads the root filesystem usage, `(used, total)`. `None` when no disk
+    /// has a usable total, so the sample omits the disk card instead of failing.
+    fn disk_sample(&mut self) -> Option<(u64, u64)> {
         let disks = self.disks.as_mut()?;
         disks.refresh(true);
-        let sample = local_disk_sample(disks)?;
-        let (read_rate, write_rate) = match &self.last_disk {
-            Some((mount, previous_read, previous_write, previous_at)) if mount == &sample.mount => {
-                let elapsed = now.saturating_duration_since(*previous_at).as_secs_f64();
+        local_disk_usage(disks)
+    }
+
+    /// Reads `/proc/diskstats` and returns `(read_rate, write_rate)` in bytes
+    /// per second.
+    ///
+    /// The first poll has no previous counters, so both rates are `None`; later
+    /// polls reuse [`bytes_per_second`] on the cumulative sector counters. A
+    /// platform without `/proc/diskstats` (Darwin/BSD) returns `None`, and the
+    /// sample simply omits the disk rates.
+    fn disk_io_rates(&mut self, now: Instant) -> Option<(Option<u64>, Option<u64>)> {
+        let current = read_disk_io()?;
+        let rates = match self.last_disk_io {
+            Some((previous, previous_at)) => {
+                let elapsed = now.saturating_duration_since(previous_at).as_secs_f64();
                 (
-                    Some(bytes_per_second(sample.read_total, *previous_read, elapsed)),
-                    Some(bytes_per_second(sample.write_total, *previous_write, elapsed)),
+                    Some(bytes_per_second(current.read_bytes, previous.read_bytes, elapsed)),
+                    Some(bytes_per_second(current.written_bytes, previous.written_bytes, elapsed)),
                 )
             }
-            _ => (None, None),
+            None => (None, None),
         };
-        self.last_disk = Some((sample.mount, sample.read_total, sample.write_total, now));
-        Some((sample.used, sample.total, read_rate, write_rate))
+        self.last_disk_io = Some((current, now));
+        Some(rates)
     }
 }
 
-/// Root filesystem snapshot used to derive both usage and I/O rates.
-struct LocalDiskSample {
-    mount: PathBuf,
-    used: u64,
-    total: u64,
-    read_total: u64,
-    write_total: u64,
-}
-
-/// Root filesystem usage and cumulative counters from `sysinfo`'s disk list.
+/// Root filesystem usage from `sysinfo`'s disk list.
 ///
 /// Prefers the disk mounted at `/` and falls back to the first one, which is
 /// what a container or a non-standard layout exposes. Returns `None` when the
-/// list is unavailable or has no usable total, so the sample simply omits the
-/// disk card instead of failing.
-fn local_disk_sample(disks: &Disks) -> Option<LocalDiskSample> {
+/// list is unavailable or has no usable total.
+fn local_disk_usage(disks: &Disks) -> Option<(u64, u64)> {
     let disk = disks
         .iter()
         .find(|disk| disk.mount_point() == Path::new("/"))
@@ -576,14 +589,64 @@ fn local_disk_sample(disks: &Disks) -> Option<LocalDiskSample> {
     if total == 0 {
         return None;
     }
-    let usage = disk.usage();
-    Some(LocalDiskSample {
-        mount: disk.mount_point().to_path_buf(),
-        used: total.saturating_sub(disk.available_space()),
-        total,
-        read_total: usage.total_read_bytes,
-        write_total: usage.total_written_bytes,
-    })
+    Some((total.saturating_sub(disk.available_space()), total))
+}
+
+/// Cumulative disk I/O in bytes, summed across the devices in
+/// `/proc/diskstats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskIoCounters {
+    read_bytes: u64,
+    written_bytes: u64,
+}
+
+/// Bytes per sector reported by `/proc/diskstats`.
+const DISK_SECTOR_BYTES: u64 = 512;
+
+/// Parses `/proc/diskstats` into cumulative read/written bytes.
+///
+/// Each line is `major minor name … sectors_read … sectors_written …`; sectors
+/// are 512-byte units. `loop*` and `ram*` devices are skipped so virtual
+/// devices do not inflate the rate. Partition and whole-disk lines are both
+/// summed, which can double-count some traffic on hosts that expose both; the
+/// figure is still a stable delta between polls. Returns `None` when no line
+/// has the expected shape.
+fn parse_diskstats(raw: &str) -> Option<DiskIoCounters> {
+    let mut read_bytes = 0u64;
+    let mut written_bytes = 0u64;
+    let mut seen = false;
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let name = fields[2];
+        if name.starts_with("loop") || name.starts_with("ram") {
+            continue;
+        }
+        let (Ok(sectors_read), Ok(sectors_written)) =
+            (fields[5].parse::<u64>(), fields[9].parse::<u64>())
+        else {
+            continue;
+        };
+        read_bytes = read_bytes.saturating_add(sectors_read.saturating_mul(DISK_SECTOR_BYTES));
+        written_bytes =
+            written_bytes.saturating_add(sectors_written.saturating_mul(DISK_SECTOR_BYTES));
+        seen = true;
+    }
+    seen.then_some(DiskIoCounters { read_bytes, written_bytes })
+}
+
+/// Reads the local cumulative disk counters from `/proc/diskstats`.
+#[cfg(target_os = "linux")]
+fn read_disk_io() -> Option<DiskIoCounters> {
+    parse_diskstats(&fs::read_to_string("/proc/diskstats").ok()?)
+}
+
+/// Non-Linux platforms have no `/proc/diskstats`; disk rates stay absent.
+#[cfg(not(target_os = "linux"))]
+fn read_disk_io() -> Option<DiskIoCounters> {
+    None
 }
 
 /// Current cumulative network counters, summed across non-loopback interfaces.
@@ -1366,13 +1429,14 @@ mod tests {
 
     #[test]
     fn parses_linux_top_and_rates() {
-        let output = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\nARKA_NET_RX=123456\nARKA_NET_TX=654321\nARKA_NET_RX_RATE=4096\nARKA_NET_TX_RATE=8192\nARKA_TOP=1\t0.50\tsystemd\nARKA_TOP=42\t87.30\tcargo build\n";
+        let output = b"ARKA_CPU=37.50\nARKA_MEM_TOTAL=17179869184\nARKA_MEM_USED=4294967296\nARKA_LOAD=0.52,0.41,0.38\nARKA_UPTIME=90061\nARKA_NET_RX=123456\nARKA_NET_TX=654321\nARKA_NET_RX_RATE=4096\nARKA_NET_TX_RATE=8192\nARKA_DISK_READ_RATE=1048576\nARKA_DISK_WRITE_RATE=2097152\nARKA_TOP=1\t0.50\tsystemd\nARKA_TOP=42\t87.30\tcargo build\n";
         let metrics = parse_remote_metrics(output, 42.0).expect("payload con top y tasas");
 
         assert_eq!(metrics.network_rx_rate(), Some(4_096));
         assert_eq!(metrics.network_tx_rate(), Some(8_192));
-        assert_eq!(metrics.disk_read_rate(), None);
-        assert_eq!(metrics.disk_write_rate(), None);
+        assert_eq!(metrics.disk_read_rate(), Some(1_048_576));
+        assert_eq!(metrics.disk_write_rate(), Some(2_097_152));
+        assert_eq!(metrics.disk_read_rate_human().as_deref(), Some("1.0 MiB/s"));
         assert_eq!(metrics.top_processes().len(), 2);
         assert_eq!(metrics.top_processes()[0].pid(), 42, "ordenados por CPU descendente");
         assert_eq!(metrics.top_processes()[0].name(), "cargo build");
@@ -1469,7 +1533,7 @@ mod tests {
 
     #[test]
     fn rates_are_parsed_independently() {
-        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_NET_RX_RATE=n/a\nARKA_DISK_READ_RATE=1024\n";
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_NET_RX_RATE=n/a\nARKA_DISK_READ_RATE=1024\nARKA_DISK_WRITE_RATE=n/a\n";
         let metrics = parse_remote_metrics(output, 1.0).expect("tasas parciales");
 
         assert_eq!(metrics.network_rx_rate(), None);
@@ -1483,6 +1547,57 @@ mod tests {
         assert_eq!(bytes_per_second(2_048, 1_024, 2.0), 512);
         assert_eq!(bytes_per_second(1_024, 2_048, 2.0), 0, "un contador que baja no resta");
         assert_eq!(bytes_per_second(2_048, 1_024, 0.0), 0, "sin tiempo no hay tasa");
+    }
+
+    #[test]
+    fn parses_diskstats_and_skips_loop_and_ram_devices() {
+        // Fields: major minor name reads merged sectors_read ms writes merged
+        // sectors_written ... Only fields 6 and 10 matter.
+        let raw = "\
+   8       0 sda 100 0 2048 10 50 0 4096 20 0 0 0 0 0 0 0 0 0
+   8       1 sda1 90 0 1024 5 40 0 2048 10 0 0 0 0 0 0 0 0 0
+   7       0 loop0 10 0 999 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+   1       0 ram0 5 0 777 0 5 0 777 0 0 0 0 0 0 0 0 0 0
+";
+        let counters = parse_diskstats(raw).expect("dispositivos físicos presentes");
+
+        // (2048 + 1024) and (4096 + 2048) sectors, 512 bytes each.
+        assert_eq!(counters.read_bytes, (2048 + 1024) * DISK_SECTOR_BYTES);
+        assert_eq!(counters.written_bytes, (4096 + 2048) * DISK_SECTOR_BYTES);
+    }
+
+    #[test]
+    fn malformed_diskstats_lines_are_skipped() {
+        let raw = "\
+   8 0 sda 1 2 3
+   8 0 sdb 1 0 n/a 0 1 0 999 0
+   8 0 sdc 1 0 100 0 1 0 200 0
+";
+        let counters = parse_diskstats(raw).expect("queda una línea válida");
+        assert_eq!(counters.read_bytes, 100 * DISK_SECTOR_BYTES);
+        assert_eq!(counters.written_bytes, 200 * DISK_SECTOR_BYTES);
+    }
+
+    #[test]
+    fn diskstats_without_physical_devices_yields_none() {
+        assert_eq!(parse_diskstats(""), None);
+        assert_eq!(parse_diskstats("7 0 loop0 1 0 9 0 1 0 9 0\n1 0 ram0 1 0 9 0 1 0 9 0\n"), None);
+    }
+
+    #[test]
+    fn diskstats_delta_between_polls_becomes_bytes_per_second() {
+        let first = parse_diskstats("8 0 sda 0 0 100 0 0 0 200 0\n").expect("primera muestra");
+        let second = parse_diskstats("8 0 sda 0 0 500 0 0 0 1000 0\n").expect("segunda muestra");
+
+        // (500 - 100) sectors in two seconds.
+        assert_eq!(
+            bytes_per_second(second.read_bytes, first.read_bytes, 2.0),
+            400 * DISK_SECTOR_BYTES / 2
+        );
+        assert_eq!(
+            bytes_per_second(second.written_bytes, first.written_bytes, 2.0),
+            800 * DISK_SECTOR_BYTES / 2
+        );
     }
 
     #[test]
@@ -1699,6 +1814,7 @@ mod tests {
             assert!(stdout.contains("ARKA_CPU="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_CORE0="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_DISK_TOTAL="), "salida: {stdout}");
+            assert!(stdout.contains("ARKA_DISK_READ_RATE="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_NET_RX_RATE="), "salida: {stdout}");
             assert!(stdout.contains("ARKA_TOP="), "salida: {stdout}");
 
