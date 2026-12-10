@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     num::NonZeroU16,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
@@ -13,8 +14,8 @@ use arka_application::{
 };
 use arka_domain::{HostId, ServerMetrics, SessionId};
 use egui::{
-    Align, Align2, Color32, CornerRadius, Event, FontId, Key, Layout, Modifiers, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Key, Layout, Modifiers, Pos2,
+    Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
 };
 use vt100::{Color as VtColor, Parser};
 
@@ -316,6 +317,181 @@ fn needs_confirmation(pending: Option<&PendingRerun>, command: &str, now: Instan
     pending.is_none_or(|pending| pending.command != command || now > pending.expires)
 }
 
+/// Upper bound of commands kept per tab.
+///
+/// History lives in memory only: it is not persisted and does not read the
+/// remote shell history. Shell integration is tracked by ARK-505.
+pub const COMMAND_HISTORY_CAP: usize = 500;
+
+/// In-memory command history of one session tab.
+///
+/// It dedupes consecutive repeats, caps the oldest entries and keeps a cursor
+/// plus the draft the user was writing before browsing so Up/Down can restore
+/// it. Nothing here touches I/O.
+#[derive(Debug, Default, Clone)]
+pub struct CommandHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl CommandHistory {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_browsing(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    /// Records a submitted command.
+    pub fn push(&mut self, command: &str) {
+        if command.trim().is_empty() {
+            return;
+        }
+        self.stop_browsing();
+        if self.entries.last().is_some_and(|last| last == command) {
+            return;
+        }
+        self.entries.push(command.to_owned());
+        if self.entries.len() > COMMAND_HISTORY_CAP {
+            self.entries.remove(0);
+        }
+    }
+
+    /// Moves to the previous (older) command, saving the current draft the
+    /// first time. The oldest entry stays fixed.
+    pub fn previous(&mut self, current: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let next = match self.cursor {
+            Some(0) => 0,
+            Some(cursor) => cursor - 1,
+            None => {
+                self.draft = current.to_owned();
+                self.entries.len() - 1
+            }
+        };
+        self.cursor = Some(next);
+        self.entries.get(next).cloned()
+    }
+
+    /// Moves to the next (newer) command. Past the newest entry it restores the
+    /// saved draft and leaves browsing mode.
+    pub fn next(&mut self) -> Option<String> {
+        let cursor = self.cursor?;
+        if let Some(next) = cursor.checked_add(1).filter(|next| *next < self.entries.len()) {
+            self.cursor = Some(next);
+            self.entries.get(next).cloned()
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+
+    /// Cancels browsing and returns the saved draft, if there was one.
+    pub fn cancel(&mut self) -> Option<String> {
+        self.cursor.take()?;
+        Some(std::mem::take(&mut self.draft))
+    }
+
+    /// Leaves browsing mode without returning the draft.
+    pub fn stop_browsing(&mut self) {
+        self.cursor = None;
+        self.draft.clear();
+    }
+}
+
+/// Maximum number of suggestions shown above the composer.
+pub const MAX_SUGGESTIONS: usize = 8;
+
+/// Small built-in list of common commands used to seed autocomplete.
+pub const BUILTIN_COMMANDS: [&str; 16] = [
+    "ls",
+    "cd",
+    "pwd",
+    "git status",
+    "git pull",
+    "cargo test",
+    "cargo run",
+    "docker ps",
+    "systemctl status",
+    "journalctl -u",
+    "tail -f",
+    "ssh",
+    "htop",
+    "df -h",
+    "free -h",
+    "uname -a",
+];
+
+/// Candidates for the composer autocomplete: history entries, a small built-in
+/// list and the first token of every history entry.
+#[must_use]
+pub fn completion_candidates(history: &[String]) -> Vec<String> {
+    let mut candidates = history.to_vec();
+    candidates.extend(BUILTIN_COMMANDS.iter().map(|command| (*command).to_owned()));
+    for entry in history {
+        if let Some(first) = entry.split_whitespace().next() {
+            candidates.push(first.to_owned());
+        }
+    }
+    candidates
+}
+
+/// Case-insensitive prefix completion over `candidates`.
+///
+/// Matches are trimmed, sorted case-insensitively, deduplicated by their
+/// lowercase form and capped at `limit`. A blank prefix yields no suggestions.
+#[must_use]
+pub fn complete(prefix: &str, candidates: &[String], limit: usize) -> Vec<String> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = prefix.to_lowercase();
+    let mut matches: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.trim())
+        .filter(|candidate| !candidate.is_empty())
+        .filter(|candidate| candidate.to_lowercase().starts_with(&needle))
+        .map(str::to_owned)
+        .collect();
+    matches.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    let mut seen = HashSet::new();
+    matches.retain(|candidate| seen.insert(candidate.to_lowercase()));
+    matches.truncate(limit);
+    matches
+}
+
+/// Whether the composer should offer suggestions: at least two non-blank
+/// characters were typed.
+#[must_use]
+pub fn suggestions_visible(input: &str) -> bool {
+    input.trim().chars().count() >= 2
+}
+
 pub struct SessionTab {
     pub id: SessionId,
     pub host_id: Option<HostId>,
@@ -351,6 +527,11 @@ pub struct SessionTab {
     selection: Option<Selection>,
     /// Armed re-run confirmation for a destructive command, if any.
     rerun_confirm: Option<PendingRerun>,
+    /// In-memory command history of this tab. Not persisted; shell history
+    /// integration is tracked by ARK-505.
+    pub history: CommandHistory,
+    /// Whether the user closed the suggestion list; typing re-opens it.
+    completion_dismissed: bool,
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
     utf8: ansi::Utf8Sanitizer,
@@ -400,6 +581,8 @@ impl SessionTab {
             metrics: MetricsState::new(),
             selection: None,
             rerun_confirm: None,
+            history: CommandHistory::new(),
+            completion_dismissed: false,
             events,
             osc7: Osc7Parser::new(),
             utf8: ansi::Utf8Sanitizer::new(),
@@ -506,6 +689,7 @@ impl SessionTab {
     }
 
     fn submit(&mut self, app: &Application) -> Result<(), String> {
+        self.history.stop_browsing();
         let line = std::mem::take(&mut self.input);
         if line.trim().is_empty() {
             return Ok(());
@@ -517,12 +701,21 @@ impl SessionTab {
     }
 
     /// Shared send path for the composer and the re-run button: records the
-    /// command as a You block and writes it to the session.
+    /// command as a You block and writes it to the session. History only keeps
+    /// commands that reached the session.
     fn send_command(&mut self, app: &Application, line: &str) -> Result<(), String> {
         self.filter.on_submit(line);
         self.chat.push(ChatMessage::user(line));
-        app.dispatch(WriteToSession { session_id: self.id, data: format!("{line}\r").into_bytes() })
-            .map_err(|error| error.to_string())
+        let result = app
+            .dispatch(WriteToSession {
+                session_id: self.id,
+                data: format!("{line}\r").into_bytes(),
+            })
+            .map_err(|error| error.to_string());
+        if result.is_ok() {
+            self.history.push(line);
+        }
+        result
     }
 
     /// Re-runs a command taken from a previous You block.
@@ -811,6 +1004,7 @@ impl SessionTab {
         }
 
         ui.separator();
+        self.render_completions(ui);
         ui.horizontal(|ui| {
             let (url, initials) = match profile {
                 Some(profile) => (profile.avatar_url.as_deref(), profile.initials.as_str()),
@@ -821,8 +1015,50 @@ impl SessionTab {
             let response = ui.add_sized(
                 [width, 30.0],
                 egui::TextEdit::singleline(&mut self.input)
-                    .hint_text("Escribe un comando y pulsa Enter…"),
+                    .hint_text("Escribe un comando y pulsa Enter…")
+                    // Keep arrows, Tab and Escape for the composer while it has
+                    // focus: Up/Down browse history, Tab completes, Escape
+                    // closes suggestions or restores the draft.
+                    .event_filter(EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    }),
             );
+            if response.changed() {
+                self.completion_dismissed = false;
+            }
+            let focused = response.has_focus() && !self.raw_mode;
+            if focused {
+                let up = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+                let down = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+                if up {
+                    if let Some(entry) = self.history.previous(&self.input) {
+                        self.input = entry;
+                        self.completion_dismissed = true;
+                    }
+                } else if down {
+                    if let Some(entry) = self.history.next() {
+                        self.input = entry;
+                        self.completion_dismissed = true;
+                    }
+                }
+                if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                    if let Some(draft) = self.history.cancel() {
+                        self.input = draft;
+                    }
+                    self.completion_dismissed = true;
+                }
+                if !self.completion_dismissed
+                    && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab))
+                {
+                    if let Some(first) = self.composer_suggestions().first() {
+                        self.input = first.clone();
+                        self.completion_dismissed = true;
+                    }
+                }
+            }
             let submit = ui.add_sized([76.0, 30.0], egui::Button::new("Enviar")).clicked();
             let enter = response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             if submit || enter {
@@ -832,6 +1068,48 @@ impl SessionTab {
                 response.request_focus();
             }
         });
+    }
+
+    /// Suggestions for the current composer text, honoring the dismissal flag.
+    fn composer_suggestions(&self) -> Vec<String> {
+        if self.completion_dismissed || !suggestions_visible(&self.input) {
+            return Vec::new();
+        }
+        let candidates = completion_candidates(self.history.entries());
+        complete(&self.input, &candidates, MAX_SUGGESTIONS)
+    }
+
+    /// Compact suggestion strip shown above the composer. Clicking a chip
+    /// fills the composer; Tab does the same with the first suggestion.
+    fn render_completions(&mut self, ui: &mut Ui) {
+        let suggestions = self.composer_suggestions();
+        if suggestions.is_empty() {
+            return;
+        }
+        let mut picked = None;
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Sugerencias").small().color(theme::MUTED));
+                    for suggestion in &suggestions {
+                        if ui
+                            .small_button(RichText::new(suggestion).monospace())
+                            .on_hover_text("Tab para completar")
+                            .clicked()
+                        {
+                            picked = Some(suggestion.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(suggestion) = picked {
+            self.input = suggestion;
+            self.completion_dismissed = true;
+        }
+        ui.add_space(4.0);
     }
 
     fn render_search(&mut self, ui: &mut Ui) {
@@ -2740,5 +3018,125 @@ mod tests {
         assert!(!ChatMessage::terminal("hola").collapsed);
         assert!(ChatMessage::terminal("x".repeat(COLLAPSE_MAX_CHARS + 1)).collapsed);
         assert_eq!(ChatMessage::terminal("hola").command, None);
+    }
+
+    #[test]
+    fn history_pushes_and_dedupes_consecutive_commands() {
+        let mut history = CommandHistory::new();
+        history.push("ls");
+        history.push("git status");
+        history.push("git status");
+        assert_eq!(history.entries(), ["ls", "git status"]);
+
+        history.push("ls");
+        assert_eq!(history.entries(), ["ls", "git status", "ls"]);
+
+        history.push("   ");
+        assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn history_caps_the_oldest_entries() {
+        let mut history = CommandHistory::new();
+        for index in 0..COMMAND_HISTORY_CAP + 5 {
+            history.push(&format!("cmd {index}"));
+        }
+
+        assert_eq!(history.len(), COMMAND_HISTORY_CAP);
+        assert_eq!(history.entries().first().map(String::as_str), Some("cmd 5"));
+        assert_eq!(
+            history.entries().last().map(String::as_str),
+            Some(format!("cmd {}", COMMAND_HISTORY_CAP + 4).as_str())
+        );
+    }
+
+    #[test]
+    fn history_navigates_up_and_down_with_a_cursor() {
+        let mut history = CommandHistory::new();
+        history.push("uno");
+        history.push("dos");
+
+        assert_eq!(history.previous("borrador"), Some("dos".to_owned()));
+        assert_eq!(history.previous("dos"), Some("uno".to_owned()));
+        assert_eq!(history.previous("uno"), Some("uno".to_owned()), "el más antiguo se queda fijo");
+
+        assert_eq!(history.next(), Some("dos".to_owned()));
+        assert_eq!(history.next(), Some("borrador".to_owned()), "al final se restaura el borrador");
+        assert_eq!(history.next(), None);
+        assert!(!history.is_browsing());
+    }
+
+    #[test]
+    fn history_cancel_restores_the_draft() {
+        let mut history = CommandHistory::new();
+        history.push("uno");
+
+        assert_eq!(history.previous("mi borrador"), Some("uno".to_owned()));
+        assert!(history.is_browsing());
+        assert_eq!(history.cancel(), Some("mi borrador".to_owned()));
+        assert!(!history.is_browsing());
+        assert_eq!(history.cancel(), None);
+    }
+
+    #[test]
+    fn empty_history_has_nothing_to_browse() {
+        let mut history = CommandHistory::new();
+
+        assert!(history.is_empty());
+        assert!(!history.is_browsing());
+        assert_eq!(history.previous("x"), None);
+        assert_eq!(history.next(), None);
+        assert_eq!(history.cancel(), None);
+    }
+
+    fn candidates(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn complete_matches_prefix_ignoring_case() {
+        let list = candidates(&["Git status", "git pull", "ls"]);
+
+        assert_eq!(complete("GIT S", &list, 8), vec!["Git status".to_owned()]);
+        assert_eq!(complete("git", &list, 8), vec!["git pull".to_owned(), "Git status".to_owned()]);
+    }
+
+    #[test]
+    fn complete_dedupes_and_caps_the_matches() {
+        let list = candidates(&["git status", "git status", "git pull"]);
+        assert_eq!(complete("git", &list, 8), vec!["git pull".to_owned(), "git status".to_owned()]);
+
+        let many: Vec<String> = (0..10).map(|index| format!("cmd{index}")).collect();
+        let capped = complete("cmd", &many, 3);
+        assert_eq!(capped, candidates(&["cmd0", "cmd1", "cmd2"]));
+    }
+
+    #[test]
+    fn complete_needs_a_prefix_and_returns_nothing_without_matches() {
+        let list = candidates(&["git status", "ls"]);
+
+        assert!(complete("", &list, 8).is_empty());
+        assert!(complete("   ", &list, 8).is_empty());
+        assert!(complete("zzz", &list, 8).is_empty());
+    }
+
+    #[test]
+    fn completions_need_two_non_blank_characters() {
+        assert!(!suggestions_visible(""));
+        assert!(!suggestions_visible("  "));
+        assert!(!suggestions_visible(" l "));
+        assert!(suggestions_visible("ls"));
+        assert!(suggestions_visible(" git"));
+    }
+
+    #[test]
+    fn completion_candidates_combine_history_builtins_and_first_tokens() {
+        let history = vec!["kubectl get pods".to_owned()];
+        let candidates = completion_candidates(&history);
+
+        assert!(candidates.iter().any(|candidate| candidate == "kubectl get pods"));
+        assert!(candidates.iter().any(|candidate| candidate == "kubectl"));
+        assert!(candidates.iter().any(|candidate| candidate == "git status"));
+        assert!(candidates.iter().any(|candidate| candidate == "cargo test"));
     }
 }
