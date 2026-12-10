@@ -153,6 +153,10 @@ pub struct ChatMessage {
     /// Exit status of the command that produced a `ChatRole::Terminal` block,
     /// when the shell reported it through OSC 133.
     pub exit_code: Option<i32>,
+    /// Local wall-clock time when the block was created. The Markdown export
+    /// prints it when present; tests build messages with `None` for stable
+    /// expectations.
+    pub created_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 impl ChatMessage {
@@ -163,6 +167,7 @@ impl ChatMessage {
             command: None,
             collapsed: false,
             exit_code: None,
+            created_at: Some(chrono::Local::now()),
         }
     }
 
@@ -174,13 +179,21 @@ impl ChatMessage {
             text,
             collapsed: false,
             exit_code: None,
+            created_at: Some(chrono::Local::now()),
         }
     }
 
     fn terminal(text: impl Into<String>) -> Self {
         let text = text.into();
         let collapsed = is_long_output(&text);
-        Self { role: ChatRole::Terminal, text, command: None, collapsed, exit_code: None }
+        Self {
+            role: ChatRole::Terminal,
+            text,
+            command: None,
+            collapsed,
+            exit_code: None,
+            created_at: Some(chrono::Local::now()),
+        }
     }
 }
 
@@ -231,6 +244,116 @@ pub fn exit_chip_color(exit_code: Option<i32>) -> Color32 {
         Some(_) => theme::RED,
         None => theme::AMBER,
     }
+}
+
+/// Commands that take at least this long get a long-command notification.
+///
+/// The duration is measured from the OSC 133 `CommandStart` marker to
+/// `CommandEnd`, so it only works with shell integration enabled. A missing
+/// marker simply leaves the duration unknown.
+pub const LONG_COMMAND_THRESHOLD: Duration = Duration::from_secs(5);
+
+/// Identical notifications closer than this are suppressed, so a shell that
+/// repeats a marker (or two identical quick commands) cannot spam the user.
+pub const NOTIFICATION_DEDUPE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Why a finished command is worth a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    /// The command finished successfully while the user was looking elsewhere.
+    Finished,
+    /// The command finished with a non-zero exit status.
+    Failed,
+    /// The command took at least [`LONG_COMMAND_THRESHOLD`].
+    Long,
+}
+
+/// A finished-command notification ready to be shown by the caller.
+///
+/// `terminal.rs` never talks to the OS notification service: it only builds
+/// this value (non-blocking, no I/O) and `app.rs` decides how to display it,
+/// e.g. as a toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    /// Tab title, so the caller can tell which session finished.
+    pub title: String,
+    /// Human-readable summary, e.g. `make · ✗ 2 · 12.4 s`.
+    pub body: String,
+    pub kind: NotificationKind,
+}
+
+impl Notification {
+    /// Builds the notification for a finished command.
+    #[must_use]
+    pub fn for_command(
+        title: &str,
+        command: Option<&str>,
+        exit_code: Option<i32>,
+        duration: Option<Duration>,
+    ) -> Self {
+        let kind = match exit_code {
+            Some(0) | None if is_long_command(duration) => NotificationKind::Long,
+            Some(0) | None => NotificationKind::Finished,
+            Some(_) => NotificationKind::Failed,
+        };
+        Self {
+            title: title.to_owned(),
+            body: notification_body(command, exit_code, duration),
+            kind,
+        }
+    }
+}
+
+/// Whether a command lasted long enough to be treated as a long command.
+#[must_use]
+pub fn is_long_command(duration: Option<Duration>) -> bool {
+    duration.is_some_and(|duration| duration >= LONG_COMMAND_THRESHOLD)
+}
+
+/// Whether a finished command should raise a notification.
+///
+/// The only situation with no notification is the tab being active while the
+/// window has focus: the user is already looking at the result. A non-zero
+/// exit status does not change that rule; it only shapes the body through
+/// [`notification_body`].
+#[must_use]
+pub fn should_notify(active_tab: bool, window_focused: bool, _exit_code: Option<i32>) -> bool {
+    !(active_tab && window_focused)
+}
+
+/// Body of a finished-command notification: command, exit chip and duration,
+/// joined with ` · ` so the toast stays a single compact line.
+#[must_use]
+pub fn notification_body(
+    command: Option<&str>,
+    exit_code: Option<i32>,
+    duration: Option<Duration>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(command) = copyable_command(command) {
+        parts.push(command.to_owned());
+    }
+    if let Some(code) = exit_code {
+        parts.push(exit_chip(Some(code)));
+    }
+    if let Some(duration) = duration {
+        parts.push(format_latency(duration.as_secs_f64() * 1_000.0));
+    }
+    if parts.is_empty() {
+        return "El comando terminó.".to_owned();
+    }
+    parts.join(" · ")
+}
+
+/// Whether `candidate` repeats `last` within [`NOTIFICATION_DEDUPE_WINDOW`].
+fn is_duplicate_notification(
+    last: Option<(&Notification, Instant)>,
+    candidate: &Notification,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(last, at)| {
+        last == candidate && now.saturating_duration_since(at) < NOTIFICATION_DEDUPE_WINDOW
+    })
 }
 
 /// Originating command of a Terminal block, when it can be copied.
@@ -589,6 +712,27 @@ pub struct SessionTab {
     selection: Option<Selection>,
     /// Armed re-run confirmation for a destructive command, if any.
     rerun_confirm: Option<PendingRerun>,
+    /// Whether this tab is the one the user is looking at.
+    ///
+    /// `terminal.rs` cannot infer it (only visible tabs are rendered), so
+    /// `app.rs` is expected to call [`SessionTab::set_active`] every frame. The
+    /// default is `false`: a finished command queues a notification instead of
+    /// being dropped.
+    active: bool,
+    /// Window focus reported by egui on the last rendered frame.
+    window_focused: bool,
+    /// When the current command started, from the OSC 133 `CommandStart`
+    /// marker. `None` until shell integration reports one.
+    command_started: Option<Instant>,
+    /// A BEL rang after the last `CommandStart`, so the end-of-command toast
+    /// must not duplicate the bell.
+    bell_since_command_start: bool,
+    /// Finished-command notification waiting for the caller (`app.rs`).
+    pending_notification: Option<Notification>,
+    /// Last notification handed to the caller, used to drop duplicates.
+    last_notification: Option<(Notification, Instant)>,
+    /// Markdown export waiting for `app.rs` to write it to the data dir.
+    pending_export: Option<ChatExport>,
     /// In-memory command history of this tab. Not persisted; shell history
     /// integration is tracked by ARK-505.
     pub history: CommandHistory,
@@ -647,6 +791,13 @@ impl SessionTab {
             metrics: MetricsState::new(),
             selection: None,
             rerun_confirm: None,
+            active: false,
+            window_focused: true,
+            command_started: None,
+            bell_since_command_start: false,
+            pending_notification: None,
+            last_notification: None,
+            pending_export: None,
             history: CommandHistory::new(),
             completion_dismissed: false,
             events,
@@ -667,6 +818,7 @@ impl SessionTab {
                 Ok(TerminalEvent::Data(data)) => {
                     if contains_bell(&data) {
                         self.bell = true;
+                        self.bell_since_command_start = true;
                     }
                     let osc133 = self.osc133.feed(&String::from_utf8_lossy(&data));
                     self.parser.process(&data);
@@ -745,8 +897,105 @@ impl SessionTab {
     }
 
     /// Applies an OSC 133 marker to the current Terminal block.
+    ///
+    /// `CommandStart` starts the duration clock and clears the bell flag so a
+    /// BEL from the previous command cannot suppress this one.
     fn apply_osc133_event(&mut self, event: Osc133Event) {
+        match event {
+            Osc133Event::CommandStart => {
+                self.command_started = Some(Instant::now());
+                self.bell_since_command_start = false;
+            }
+            Osc133Event::CommandEnd { exit_code } => {
+                apply_block_metadata(&mut self.chat, event);
+                self.finish_command(exit_code);
+                return;
+            }
+            Osc133Event::PromptStart | Osc133Event::PromptEnd => {}
+        }
         apply_block_metadata(&mut self.chat, event);
+    }
+
+    /// Queues a notification for a command that just ended.
+    ///
+    /// Non-blocking and deduped: it never waits for the OS, a bell that already
+    /// asked for attention suppresses the toast and a repeated notification is
+    /// dropped. The decision itself is pure ([`should_notify`]); this method
+    /// only wires it to the tab state.
+    fn finish_command(&mut self, exit_code: Option<i32>) {
+        let now = Instant::now();
+        let duration =
+            self.command_started.take().map(|start| now.saturating_duration_since(start));
+        let bell = std::mem::take(&mut self.bell_since_command_start);
+        if bell || !should_notify(self.active, self.window_focused, exit_code) {
+            return;
+        }
+        let command = self
+            .chat
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::Terminal)
+            .and_then(|message| message.command.clone());
+        let notification =
+            Notification::for_command(&self.title, command.as_deref(), exit_code, duration);
+        let duplicate = is_duplicate_notification(
+            self.last_notification.as_ref().map(|(last, at)| (last, *at)),
+            &notification,
+            now,
+        );
+        if duplicate || self.pending_notification.as_ref() == Some(&notification) {
+            return;
+        }
+        self.pending_notification = Some(notification);
+    }
+
+    /// Records whether this tab is the one the user is looking at.
+    ///
+    /// `app.rs` owns the knowledge (only visible tabs are rendered), so it
+    /// should call this every frame. Without the call the tab behaves as a
+    /// background tab and notifies on command end.
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
+    /// Takes the pending finished-command notification, if any.
+    ///
+    /// The caller (`app.rs`) turns it into a toast; this method never blocks
+    /// and never touches the OS notification service.
+    pub fn take_notification(&mut self) -> Option<Notification> {
+        let notification = self.pending_notification.take()?;
+        self.last_notification = Some((notification.clone(), Instant::now()));
+        Some(notification)
+    }
+
+    /// Takes the pending Markdown export, if any.
+    ///
+    /// `app.rs` should write `content` to
+    /// `<data_dir>/arka-exports/<suggested_name>` (after creating the folder).
+    /// The toolbar also copies the Markdown to the clipboard so the action is
+    /// useful before that wiring lands.
+    pub fn take_export(&mut self) -> Option<ChatExport> {
+        self.pending_export.take()
+    }
+
+    /// Markdown export of the conversation, ready for
+    /// `<data_dir>/arka-exports/<suggested_name>`.
+    ///
+    /// The conversion is pure: it never touches the filesystem. See
+    /// [`markdown_transcript`] for the exact shape.
+    #[must_use]
+    pub fn export_markdown(&self) -> String {
+        markdown_transcript(&self.chat)
+    }
+
+    /// Copies the Markdown export and leaves it queued for the caller to save.
+    fn export_to_clipboard(&mut self, ctx: &egui::Context) {
+        let content = self.export_markdown();
+        ctx.copy_text(content.clone());
+        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        self.pending_export =
+            Some(ChatExport { suggested_name: export_file_name(&self.title, &timestamp), content });
+        self.push_system("Conversación exportada en Markdown y copiada al portapapeles.");
     }
 
     fn trim_chat(&mut self) {
@@ -903,6 +1152,7 @@ impl SessionTab {
     ) {
         self.render_toolbar(ui);
         ui.separator();
+        self.window_focused = ui.ctx().input(|input| input.focused);
         self.alternate_hint =
             alternate_hint_visible(self.parser.screen().alternate_screen(), self.raw_mode);
         if self.raw_mode {
@@ -931,6 +1181,14 @@ impl SessionTab {
                 }
                 if !self.raw_mode && ui.small_button("Copiar todo").clicked() {
                     ui.ctx().copy_text(transcript(&self.chat));
+                }
+                if !self.raw_mode
+                    && ui
+                        .small_button("Exportar")
+                        .on_hover_text("Copiar la conversación en Markdown")
+                        .clicked()
+                {
+                    self.export_to_clipboard(ui.ctx());
                 }
                 if ui
                     .selectable_label(self.search_open, "Buscar")
@@ -2170,6 +2428,140 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
     out
 }
 
+/// A Markdown export handed to the caller because `terminal.rs` does not know
+/// the data directory.
+///
+/// `app.rs` should create `<data_dir>/arka-exports/` and write `content` to
+/// `suggested_name` there (same `0600` policy as the rest of the data dir).
+/// Until that wiring lands the toolbar also copies the Markdown to the
+/// clipboard, so the button is useful on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatExport {
+    /// File name only, e.g. `conversation-dev-prod-20260101-120000.md`.
+    pub suggested_name: String,
+    pub content: String,
+}
+
+/// Markdown export of a conversation.
+///
+/// Shape:
+///
+///     # Conversación
+///
+///     ## Tú · 14:03:12
+///
+///     git status
+///
+///     ## Terminal · 14:03:13
+///
+///     ```console
+///     $ git status
+///     On branch main
+///     ```
+///
+///     Estado: ✓
+///
+/// - The heading carries a local time when the message has one.
+/// - Terminal blocks put the command line (`$ …`) first, then the output, all
+///   inside a fence that is longer than any backtick run in the content, so
+///   output containing triple backticks cannot break the export.
+/// - `Estado:` appears only when the shell reported an exit status.
+#[must_use]
+pub fn markdown_transcript(messages: &[ChatMessage]) -> String {
+    let mut out = String::from("# Conversación\n");
+    for message in messages {
+        out.push('\n');
+        push_markdown_message(&mut out, message);
+    }
+    out
+}
+
+fn push_markdown_message(out: &mut String, message: &ChatMessage) {
+    out.push_str("## ");
+    out.push_str(match message.role {
+        ChatRole::You => "Tú",
+        ChatRole::Terminal => "Terminal",
+        ChatRole::System => "Sistema",
+    });
+    if let Some(created_at) = message.created_at {
+        out.push_str(" · ");
+        out.push_str(&created_at.format("%H:%M:%S").to_string());
+    }
+    out.push_str("\n\n");
+    match message.role {
+        ChatRole::Terminal => {
+            let mut body = String::new();
+            if let Some(command) = copyable_command(message.command.as_deref()) {
+                body.push_str("$ ");
+                body.push_str(command);
+                body.push('\n');
+            }
+            body.push_str(&message.text);
+            let fence = code_fence(&body);
+            out.push_str(&fence);
+            out.push_str("console\n");
+            out.push_str(body.trim_end_matches('\n'));
+            out.push('\n');
+            out.push_str(&fence);
+            out.push('\n');
+            if let Some(exit_code) = message.exit_code {
+                out.push_str("\nEstado: ");
+                out.push_str(&exit_chip(Some(exit_code)));
+                out.push('\n');
+            }
+        }
+        ChatRole::You | ChatRole::System => {
+            out.push_str(message.text.trim_end());
+            out.push('\n');
+        }
+    }
+}
+
+/// Backtick fence long enough to contain `content` verbatim.
+///
+/// CommonMark requires a fence at least as long as any backtick run inside the
+/// block, so output with ``` inside gets a ```` fence.
+#[must_use]
+pub fn code_fence(content: &str) -> String {
+    let mut longest: usize = 0;
+    let mut current: usize = 0;
+    for character in content.chars() {
+        if character == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(longest.saturating_add(1).max(3))
+}
+
+/// Suggested export file name: `conversation-<tab>-<timestamp>.md`.
+///
+/// The tab title is slugified to keep the name portable; a blank title falls
+/// back to `sesion`.
+#[must_use]
+pub fn export_file_name(tab: &str, timestamp: &str) -> String {
+    format!("conversation-{}-{timestamp}.md", slugify(tab))
+}
+
+fn slugify(text: &str) -> String {
+    let mut slug = String::new();
+    for character in text.chars().flat_map(char::to_lowercase) {
+        if character.is_alphanumeric() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "sesion".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
 /// A deferred chat interaction. Rendering never mutates the tab, so clicks are
 /// collected and applied once the scroll area has finished borrowing the chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3293,5 +3685,71 @@ mod tests {
         assert!(candidates.iter().any(|candidate| candidate == "kubectl"));
         assert!(candidates.iter().any(|candidate| candidate == "git status"));
         assert!(candidates.iter().any(|candidate| candidate == "cargo test"));
+    }
+
+    #[test]
+    fn notifications_skip_only_the_focused_visible_tab() {
+        assert!(!should_notify(true, true, Some(0)));
+        assert!(!should_notify(true, true, Some(1)));
+        assert!(should_notify(false, true, Some(0)));
+        assert!(should_notify(true, false, Some(0)));
+        assert!(should_notify(false, false, None));
+    }
+
+    #[test]
+    fn long_commands_use_the_threshold() {
+        assert!(!is_long_command(None));
+        assert!(!is_long_command(Some(Duration::from_secs(1))));
+        assert!(is_long_command(Some(LONG_COMMAND_THRESHOLD)));
+        assert!(is_long_command(Some(LONG_COMMAND_THRESHOLD + Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn notification_body_includes_command_exit_and_duration() {
+        let body = notification_body(Some("make"), Some(2), Some(Duration::from_secs(12)));
+        assert!(body.contains("make"), "cuerpo: {body}");
+        assert!(body.contains('2'), "cuerpo: {body}");
+        assert!(body.contains("12"), "cuerpo: {body}");
+        assert_eq!(notification_body(None, None, None), "El comando terminó.");
+    }
+
+    #[test]
+    fn markdown_export_wraps_output_and_escapes_fences() {
+        let mut terminal = ChatMessage::terminal("antes ``` dentro");
+        terminal.command = Some("printf".into());
+        terminal.exit_code = Some(0);
+        terminal.created_at = None;
+        let mut you = ChatMessage::user("printf");
+        you.created_at = None;
+        let messages = vec![you, terminal];
+
+        let markdown = markdown_transcript(&messages);
+        assert!(markdown.starts_with("# Conversación"));
+        assert!(markdown.contains("## Tú"));
+        assert!(markdown.contains("## Terminal"));
+        assert!(markdown.contains("$ printf"));
+        assert!(markdown.contains("````console"), "markdown: {markdown}");
+        assert!(markdown.contains("Estado:"));
+    }
+
+    #[test]
+    fn empty_conversation_exports_only_the_heading() {
+        assert_eq!(markdown_transcript(&[]), "# Conversación\n");
+    }
+
+    #[test]
+    fn export_file_names_are_slugified() {
+        assert_eq!(
+            export_file_name("Prod · web", "20260101-120000"),
+            "conversation-prod-web-20260101-120000.md"
+        );
+        assert_eq!(export_file_name("", "x"), "conversation-sesion-x.md");
+    }
+
+    #[test]
+    fn code_fence_grows_past_inner_backticks() {
+        assert_eq!(code_fence("plain"), "```");
+        assert_eq!(code_fence("a ``` b"), "````");
+        assert_eq!(code_fence("````"), "`````");
     }
 }
