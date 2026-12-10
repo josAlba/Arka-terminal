@@ -18,7 +18,7 @@ use egui::{
 };
 use vt100::{Color as VtColor, Parser};
 
-use crate::{ansi, theme};
+use crate::{ansi, chat_filter::ChatFilter, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabStatus {
@@ -197,6 +197,7 @@ pub struct SessionTab {
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
     utf8: ansi::Utf8Sanitizer,
+    filter: ChatFilter,
     last_size: (u16, u16),
 }
 
@@ -238,6 +239,7 @@ impl SessionTab {
             events,
             osc7: Osc7Parser::new(),
             utf8: ansi::Utf8Sanitizer::new(),
+            filter: ChatFilter::new(),
             last_size: (rows, cols),
         }
     }
@@ -262,6 +264,10 @@ impl SessionTab {
                 Ok(event) => {
                     if let Some((status, message)) = apply_lifecycle(self.status, &event) {
                         self.status = status;
+                        if matches!(status, TabStatus::Closed | TabStatus::Failed) {
+                            let tail = self.filter.finish();
+                            self.append_terminal_text(&tail);
+                        }
                         self.push_system(message);
                     }
                 }
@@ -270,6 +276,8 @@ impl SessionTab {
                     if self.status.is_active() {
                         self.status = TabStatus::Closed;
                     }
+                    let tail = self.filter.finish();
+                    self.append_terminal_text(&tail);
                     break;
                 }
             }
@@ -278,13 +286,23 @@ impl SessionTab {
     }
 
     fn append_output(&mut self, bytes: &[u8]) {
-        let text = self.utf8.push(bytes);
+        let sanitized = self.utf8.push(bytes);
+        if sanitized.is_empty() {
+            return;
+        }
+        let text = self.filter.push(&sanitized);
+        self.append_terminal_text(&text);
+    }
+
+    /// Appends already-filtered chat text, merging it with the last terminal
+    /// block so each submitted command keeps a single block.
+    fn append_terminal_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         if let Some(last) = self.chat.last_mut() {
             if last.role == ChatRole::Terminal {
-                last.text.push_str(&text);
+                last.text.push_str(text);
             } else {
                 self.chat.push(ChatMessage::terminal(text));
             }
@@ -318,6 +336,7 @@ impl SessionTab {
         if line.trim().is_empty() {
             return Ok(());
         }
+        self.filter.on_submit(&line);
         self.chat.push(ChatMessage::user(line.clone()));
         if line.trim() == "clear" {
             self.chat.clear();

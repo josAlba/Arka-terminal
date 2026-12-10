@@ -1,5 +1,6 @@
 mod ansi;
 mod app;
+mod chat_filter;
 mod forms;
 mod terminal;
 mod theme;
