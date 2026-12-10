@@ -436,6 +436,7 @@ impl CommandHandler<SaveProfile> for SaveProfileHandler {
 /// A freshly opened terminal.
 pub struct TerminalOpened {
     pub session_id: SessionId,
+    pub host_id: Option<HostId>,
     pub events: Receiver<TerminalEvent>,
 }
 
@@ -516,7 +517,106 @@ impl CommandHandler<ConnectHost> for ConnectHostHandler {
         };
 
         match self.terminal.open(session_id, spec) {
-            Ok(events) => Ok(TerminalOpened { session_id, events }),
+            Ok(events) => Ok(TerminalOpened { session_id, host_id: Some(command.host_id), events }),
+            Err(error) => {
+                session.mark_failed(self.clock.now());
+                let _ = self.sessions.save(&session);
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Opens an ephemeral SSH shell from `user@host:port` without saving a host.
+///
+/// The endpoint is validated through [`Host::create`] (so the same hostname,
+/// port and username rules apply) but the aggregate is **not** persisted. The
+/// resolved auth travels in the terminal spec and, through
+/// `open_channel_with_auth`, into the SSH connection manager.
+#[derive(Debug, Clone)]
+pub struct QuickConnect {
+    pub name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
+    pub password: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Command for QuickConnect {
+    type Output = TerminalOpened;
+}
+
+pub struct QuickConnectHandler {
+    sessions: Arc<dyn SessionRepository>,
+    terminal: Arc<dyn TerminalBackend>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+}
+
+impl QuickConnectHandler {
+    pub fn new(
+        sessions: Arc<dyn SessionRepository>,
+        terminal: Arc<dyn TerminalBackend>,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGenerator>,
+    ) -> Self {
+        Self { sessions, terminal, clock, ids }
+    }
+}
+
+impl CommandHandler<QuickConnect> for QuickConnectHandler {
+    fn handle(&self, command: QuickConnect) -> Result<TerminalOpened, ApplicationError> {
+        if command.auth.requires_password()
+            && command.password.as_deref().is_none_or(|password| password.is_empty())
+        {
+            return Err(ApplicationError::PasswordRequired);
+        }
+
+        let host_id = self.ids.host_id();
+        let fallback_name = format!("{}@{}", command.username.trim(), command.hostname.trim());
+        let name = if command.name.trim().is_empty() { fallback_name } else { command.name };
+        let host = Host::create(
+            host_id,
+            NewHost {
+                name,
+                hostname: command.hostname,
+                port: Some(command.port),
+                username: command.username,
+                auth: command.auth,
+                tags: vec!["quick-connect".to_owned()],
+                group: None,
+            },
+            self.clock.now(),
+        )?;
+
+        let auth = match host.auth() {
+            AuthMethod::Password => RemoteAuth::Password(
+                command.password.ok_or(ApplicationError::PasswordRequired)?.into(),
+            ),
+            AuthMethod::PrivateKey { path } => RemoteAuth::PrivateKey { path: PathBuf::from(path) },
+            AuthMethod::Agent => RemoteAuth::Agent,
+        };
+
+        let session_id = self.ids.session_id();
+        let mut session =
+            Session::open(session_id, SessionTarget::Remote { host_id }, self.clock.now());
+        self.sessions.save(&session)?;
+
+        let spec = TerminalSpec::Remote {
+            host_id,
+            hostname: host.hostname().to_owned(),
+            port: host.port(),
+            username: host.username().to_owned(),
+            auth,
+            cols: command.cols.max(1),
+            rows: command.rows.max(1),
+        };
+
+        match self.terminal.open(session_id, spec) {
+            Ok(events) => Ok(TerminalOpened { session_id, host_id: Some(host_id), events }),
             Err(error) => {
                 session.mark_failed(self.clock.now());
                 let _ = self.sessions.save(&session);
@@ -575,7 +675,7 @@ impl CommandHandler<OpenLocalTerminal> for OpenLocalTerminalHandler {
         };
 
         match self.terminal.open(session_id, spec) {
-            Ok(events) => Ok(TerminalOpened { session_id, events }),
+            Ok(events) => Ok(TerminalOpened { session_id, host_id: None, events }),
             Err(error) => {
                 session.mark_failed(self.clock.now());
                 let _ = self.sessions.save(&session);

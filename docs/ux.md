@@ -97,7 +97,8 @@ El perfil se puede editar desde la sidebar o la top bar.
 - Se escucha OSC 7 (`file://host/path`) para actualizar el cwd.
 - Chip verde si limpio, ámbar si `dirty`, con `↑ahead` y `↓behind`.
 - Botón ↻ para forzar la detección.
-- En sesiones remotas se indica «git remoto pendiente».
+- En sesiones remotas, el chip muestra el repo/rama del cwd remoto si el shell
+  reporta OSC 7; sin shell integration usa `.` (home del exec) o muestra error.
 
 ## Tono y copy
 
@@ -109,7 +110,8 @@ El perfil se puede editar desde la sidebar o la top bar.
 
 - Paneles divididos y pestañas arrastrables.
 - Búsqueda en scrollback y enlaces clicables.
-- Snippets, SFTP y reenvío de puertos.
+- SFTP, jump host y reenvío de puertos.
+- Shell integration OSC 7/133, temas y tipografías configurables.
 - Temas claros/oscuros y tipografías configurables.
 - Notificaciones de fin de comando y campana.
 - Sync opcional cifrado entre dispositivos.

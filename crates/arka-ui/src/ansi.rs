@@ -77,7 +77,12 @@ pub fn sanitize(bytes: &[u8]) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // Drop C1 control characters too (U+0080..=U+009F), which UTF-8 can encode
+    // but the chat must never render as invisible/garbled controls.
+    String::from_utf8_lossy(&out)
+        .chars()
+        .filter(|character| !('\u{80}'..='\u{9f}').contains(character))
+        .collect()
 }
 
 /// Stateful UTF-8 aware wrapper around [`sanitize`].
@@ -162,6 +167,12 @@ mod tests {
     #[test]
     fn applies_backspace() {
         assert_eq!(sanitize(b"abc\x08d"), "abd");
+    }
+
+    #[test]
+    fn strips_c1_control_characters() {
+        // U+0080 is a C1 control encoded as C2 80 in UTF-8.
+        assert_eq!(sanitize(b"a\xc2\x80b"), "ab");
     }
 
     #[test]

@@ -231,6 +231,10 @@ struct Transport {
     /// Serializes "ensure a handle" so concurrent channels never handshake
     /// twice for the same key.
     session: AsyncMutex<Option<Arc<ClientSession>>>,
+    /// Explicit auth material for ephemeral (quick-connect) endpoints. When
+    /// present it wins over [`RepositoryAuthResolver`], so a session that was
+    /// never saved in the host repository can still authenticate and reconnect.
+    auth: AsyncMutex<Option<RemoteAuth>>,
     /// Guarantees a single keepalive owner per transport.
     keepalive_started: AtomicBool,
     /// Set when the last channel closes so the keepalive owner stops.
@@ -245,6 +249,7 @@ impl Transport {
         Self {
             key,
             session: AsyncMutex::new(None),
+            auth: AsyncMutex::new(None),
             keepalive_started: AtomicBool::new(false),
             keepalive_stop: AtomicBool::new(false),
             session_epoch: AtomicU64::new(0),
@@ -427,7 +432,12 @@ impl ManagerInner {
         *slot = None;
 
         let key = &transport.key;
-        let auth = self.resolver.resolve(key)?;
+        // Explicit quick-connect auth wins; saved hosts still resolve through
+        // the repository. Cloning drops the guard before the handshake awaits.
+        let auth = match transport.auth.lock().await.clone() {
+            Some(auth) => auth,
+            None => self.resolver.resolve(key)?,
+        };
         let session = map_connect_result(
             tokio::time::timeout(
                 ssh::CONNECT_TIMEOUT,
@@ -497,7 +507,7 @@ impl ManagerInner {
             return;
         }
         self.publish(&transport.key, SshTransportState::Disconnected);
-        self.start_reconnect(transport.key.clone());
+        self.start_reconnect(transport.key.clone(), Some(Arc::clone(transport)));
     }
 
     /// Removes `transport` from the registry, returning whether it was still the
@@ -530,7 +540,7 @@ impl ManagerInner {
             return;
         }
         self.publish(&transport.key, keepalive_failure_state(error));
-        self.start_reconnect(transport.key.clone());
+        self.start_reconnect(transport.key.clone(), Some(Arc::clone(transport)));
     }
 
     /// A channel task ended: only a dead handle invalidates the transport.
@@ -570,15 +580,21 @@ impl ManagerInner {
     ///
     /// The supervisor runs on the manager's tokio runtime, never on the UI
     /// thread. Duplicate failures for the same key are folded into the running
-    /// supervisor.
-    fn start_reconnect(self: &Arc<Self>, key: SshConnectionKey) {
+    /// supervisor. `retired` is the dead transport, kept alive just long enough
+    /// to clone its explicit quick-connect auth before the replacement is
+    /// created.
+    fn start_reconnect(self: &Arc<Self>, key: SshConnectionKey, retired: Option<Arc<Transport>>) {
         if !self.claim_reconnect(&key) {
             return;
         }
         let inner = Arc::clone(self);
         self.runtime.spawn(async move {
+            let auth = match retired {
+                Some(transport) => transport.auth.lock().await.clone(),
+                None => None,
+            };
             let lease = ReconnectLease { inner, key };
-            run_reconnect(&lease.inner, &lease.key).await;
+            run_reconnect(&lease.inner, &lease.key, auth).await;
         });
     }
 
@@ -608,7 +624,11 @@ impl Drop for ReconnectLease {
 ///
 /// It never replays shell/exec channels: restoring tabs and the per-tab
 /// `Reconnecting` status is the next backend/UI task.
-async fn run_reconnect(inner: &Arc<ManagerInner>, key: &SshConnectionKey) {
+async fn run_reconnect(
+    inner: &Arc<ManagerInner>,
+    key: &SshConnectionKey,
+    auth: Option<RemoteAuth>,
+) {
     let policy = inner.reconnect;
     let seed = jitter_seed(key);
     let mut last_error = None;
@@ -631,6 +651,11 @@ async fn run_reconnect(inner: &Arc<ManagerInner>, key: &SshConnectionKey) {
         }
 
         let transport = inner.transport_entry(key);
+        if let Some(auth) = &auth {
+            // The replacement transport starts empty; restore the ephemeral
+            // quick-connect credentials so the retry never hits the resolver.
+            *transport.auth.lock().await = Some(auth.clone());
+        }
         match inner.establish_session(&transport).await {
             Ok((_session, _epoch, _created)) => {
                 // `establish_session` publishes nothing; this is the single
@@ -744,13 +769,18 @@ impl RusshConnectionManager {
             )),
         })
     }
-}
 
-impl SshConnectionManager for RusshConnectionManager {
-    fn open_channel(
+    /// Registers a channel and spawns its task, optionally seeding explicit auth
+    /// on the transport first.
+    ///
+    /// `blocking_lock` is safe here: this runs on the caller's thread (the UI
+    /// thread for `SshTerminalBackend`), never from inside the manager runtime,
+    /// and the mutex only guards an `Option<RemoteAuth>`.
+    fn open_channel_internal(
         &self,
         key: &SshConnectionKey,
         request: SshChannelRequest,
+        auth: Option<RemoteAuth>,
     ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError> {
         let id = SshChannelId::new(
             self.inner.next_channel.fetch_add(1, Ordering::Relaxed).saturating_add(1),
@@ -761,6 +791,9 @@ impl SshConnectionManager for RusshConnectionManager {
         let (input_tx, input_rx) = unbounded_channel();
 
         let transport = self.inner.transport_entry(key);
+        if let Some(auth) = auth {
+            *transport.auth.blocking_lock() = Some(auth);
+        }
         lock(&self.inner.channels)
             .insert(id, ChannelHandle { key: key.clone(), input: input_tx, is_shell });
 
@@ -770,6 +803,25 @@ impl SshConnectionManager for RusshConnectionManager {
         });
 
         Ok((id, events_rx))
+    }
+}
+
+impl SshConnectionManager for RusshConnectionManager {
+    fn open_channel(
+        &self,
+        key: &SshConnectionKey,
+        request: SshChannelRequest,
+    ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError> {
+        self.open_channel_internal(key, request, None)
+    }
+
+    fn open_channel_with_auth(
+        &self,
+        key: &SshConnectionKey,
+        auth: &RemoteAuth,
+        request: SshChannelRequest,
+    ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError> {
+        self.open_channel_internal(key, request, Some(auth.clone()))
     }
 
     fn write(&self, channel: SshChannelId, data: &[u8]) -> Result<(), SshManagerError> {
@@ -1248,6 +1300,44 @@ mod tests {
         assert_ne!(first, second);
         // The handshake runs on the manager runtime; opening must not wait.
         assert!(elapsed < Duration::from_millis(500), "open_channel bloqueó {elapsed:?}");
+    }
+
+    #[test]
+    fn open_channel_with_auth_uses_explicit_credentials_for_an_unsaved_host() {
+        // No host exists in the repository: the resolver alone would fail with
+        // `Unavailable`. The explicit auth must be used instead.
+        let resolver = Arc::new(RepositoryAuthResolver::new(
+            Arc::new(MemoryHosts(Mutex::new(HashMap::new()))),
+            Arc::new(MemorySecrets::empty()),
+        ));
+        let manager = RusshConnectionManager::new(resolver).expect("runtime");
+        let key = SshConnectionKey {
+            host_id: HostId::new(),
+            hostname: "127.0.0.1".to_string(),
+            port: 1,
+            username: "nadie".to_string(),
+            auth_kind: SshAuthKind::Password,
+        };
+
+        let (_id, events) = manager
+            .open_channel_with_auth(
+                &key,
+                &RemoteAuth::Password("secreto".to_string().into()),
+                SshChannelRequest::Shell { cols: 80, rows: 24 },
+            )
+            .expect("abrir shell");
+
+        // 127.0.0.1:1 refuses immediately, so the channel task reports a real
+        // transport failure rather than the resolver's `Unavailable`.
+        match events.recv_timeout(Duration::from_secs(10)).expect("evento del canal") {
+            SshChannelEvent::Error(message) => {
+                assert!(
+                    !message.contains("no está disponible"),
+                    "el auth explícito no debe pasar por el resolver: {message}"
+                );
+            }
+            other => panic!("se esperaba un error de conexión, llegó {other:?}"),
+        }
     }
 
     #[test]

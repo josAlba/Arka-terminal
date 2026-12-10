@@ -23,6 +23,8 @@ use std::{fmt, sync::mpsc::Receiver};
 use arka_domain::HostId;
 use thiserror::Error;
 
+use crate::ports::RemoteAuth;
+
 /// How the adapter authenticates a transport. Carries no secret material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SshAuthKind {
@@ -130,6 +132,29 @@ pub trait SshConnectionManager: Send + Sync {
         key: &SshConnectionKey,
         request: SshChannelRequest,
     ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError>;
+
+    /// Opens a channel using explicitly supplied auth material instead of the
+    /// repository resolver.
+    ///
+    /// Quick-connect endpoints are not persisted, so the adapter cannot load
+    /// them from the `HostRepository`; the caller passes the already resolved
+    /// [`RemoteAuth`] and the manager keeps it for reconnects. The default
+    /// implementation reports [`SshManagerError::Unavailable`] so lightweight
+    /// fakes and adapters that only need the resolver stay compilable.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open_channel`]; additionally
+    /// [`SshManagerError::AuthRejected`] when the supplied credentials are
+    /// rejected.
+    fn open_channel_with_auth(
+        &self,
+        _key: &SshConnectionKey,
+        _auth: &RemoteAuth,
+        _request: SshChannelRequest,
+    ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError> {
+        Err(SshManagerError::Unavailable)
+    }
 
     /// Sends raw bytes to the channel's stdin.
     fn write(&self, channel: SshChannelId, data: &[u8]) -> Result<(), SshManagerError>;

@@ -1,6 +1,6 @@
 use arka_application::{
-    CreateHost, CreateSnippet, HostView, KnownHostKeyView, ProfileView, SaveProfile, SnippetView,
-    UpdateHost, UpdateSnippet,
+    CreateHost, CreateSnippet, HostView, KnownHostKeyView, ProfileView, QuickConnect, SaveProfile,
+    SnippetView, UpdateHost, UpdateSnippet,
 };
 use arka_domain::{gravatar_hash, AccentColor, AuthMethod, Email, HostId, SnippetId};
 
@@ -384,6 +384,114 @@ impl SnippetDraft {
     }
 }
 
+/// Editable state of the "Conexión rápida" modal.
+///
+/// Nothing here is persisted: the draft builds a [`QuickConnect`] command that
+/// creates an ephemeral host in the application layer.
+#[derive(Debug, Clone)]
+pub struct QuickConnectDraft {
+    pub name: String,
+    pub hostname: String,
+    pub port: String,
+    pub username: String,
+    pub auth: AuthKind,
+    pub key_path: String,
+    pub password: String,
+    pub error: Option<String>,
+}
+
+impl Default for QuickConnectDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            hostname: String::new(),
+            port: "22".into(),
+            username: String::new(),
+            auth: AuthKind::Agent,
+            key_path: String::new(),
+            password: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl QuickConnectDraft {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.error = None;
+        if self.hostname.trim().is_empty() {
+            return Err("El hostname o IP es obligatorio.".into());
+        }
+        if self.username.trim().is_empty() {
+            return Err("El usuario SSH es obligatorio.".into());
+        }
+        let port = self.port_u16()?;
+        if port == 0 {
+            return Err("El puerto debe estar entre 1 y 65535.".into());
+        }
+        if self.auth == AuthKind::PrivateKey && self.key_path.trim().is_empty() {
+            return Err("Indica la ruta de la clave privada.".into());
+        }
+        if self.auth == AuthKind::Password && self.password.is_empty() {
+            return Err("Escribe la contraseña SSH.".into());
+        }
+        Ok(())
+    }
+
+    pub fn port_u16(&self) -> Result<u16, String> {
+        self.port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "El puerto debe ser un número entre 1 y 65535.".to_owned())
+    }
+
+    #[must_use]
+    pub fn auth_method(&self) -> AuthMethod {
+        match self.auth {
+            AuthKind::Agent => AuthMethod::Agent,
+            AuthKind::Password => AuthMethod::Password,
+            AuthKind::PrivateKey => {
+                AuthMethod::PrivateKey { path: self.key_path.trim().to_owned() }
+            }
+        }
+    }
+
+    /// Tab title: the optional name, or `user@host` when it is empty.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            format!("{}@{}", self.username.trim(), self.hostname.trim())
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Secondary label for the tab: `user@host:port`.
+    #[must_use]
+    pub fn endpoint(&self) -> String {
+        format!("{}@{}:{}", self.username.trim(), self.hostname.trim(), self.port.trim())
+    }
+
+    pub fn command(&mut self, cols: u16, rows: u16) -> Result<QuickConnect, String> {
+        self.validate()?;
+        Ok(QuickConnect {
+            name: self.title(),
+            hostname: self.hostname.trim().to_owned(),
+            port: self.port_u16()?,
+            username: self.username.trim().to_owned(),
+            auth: self.auth_method(),
+            password: Some(self.password.clone()).filter(|password| !password.is_empty()),
+            cols,
+            rows,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +637,79 @@ mod tests {
         assert!(lines[0].contains("ssh-ed25519"), "línea inesperada: {}", lines[0]);
         assert!(lines[0].contains("SHA256:abc"), "línea inesperada: {}", lines[0]);
         assert!(lines[1].contains("SHA256:def"), "línea inesperada: {}", lines[1]);
+    }
+
+    #[test]
+    fn quick_connect_draft_requires_host_and_user() {
+        let mut draft = QuickConnectDraft::new();
+        assert!(draft.command(80, 24).is_err(), "sin host no es válido");
+
+        draft.hostname = "quick.example.com".into();
+        assert!(draft.command(80, 24).is_err(), "sin usuario no es válido");
+
+        draft.username = "deploy".into();
+        assert!(draft.command(80, 24).is_ok(), "el agente no necesita secreto");
+    }
+
+    #[test]
+    fn quick_connect_draft_defaults_the_title_to_user_at_host() {
+        let mut draft = QuickConnectDraft::new();
+        draft.hostname = "quick.example.com".into();
+        draft.username = "deploy".into();
+        draft.port = "2222".into();
+
+        assert_eq!(draft.title(), "deploy@quick.example.com");
+        assert_eq!(draft.endpoint(), "deploy@quick.example.com:2222");
+
+        let command = draft.command(120, 40).unwrap();
+        assert_eq!(command.name, "deploy@quick.example.com");
+        assert_eq!(command.hostname, "quick.example.com");
+        assert_eq!(command.port, 2222);
+        assert_eq!(command.username, "deploy");
+        assert_eq!(command.auth, AuthMethod::Agent);
+        assert_eq!(command.password, None);
+        assert_eq!((command.cols, command.rows), (120, 40));
+    }
+
+    #[test]
+    fn quick_connect_draft_keeps_an_explicit_name_and_password() {
+        let mut draft = QuickConnectDraft::new();
+        draft.name = "  Servidor de pruebas ".into();
+        draft.hostname = "quick.example.com".into();
+        draft.username = "deploy".into();
+        draft.auth = AuthKind::Password;
+        draft.password = "s3cret".into();
+
+        let command = draft.command(80, 24).unwrap();
+        assert_eq!(command.name, "Servidor de pruebas");
+        assert_eq!(command.auth, AuthMethod::Password);
+        assert_eq!(command.password.as_deref(), Some("s3cret"));
+        assert_eq!(draft.title(), "Servidor de pruebas");
+    }
+
+    #[test]
+    fn quick_connect_draft_requires_password_or_key_path() {
+        let mut draft = QuickConnectDraft::new();
+        draft.hostname = "quick.example.com".into();
+        draft.username = "deploy".into();
+        draft.auth = AuthKind::Password;
+        assert!(draft.command(80, 24).unwrap_err().contains("contraseña"));
+
+        draft.auth = AuthKind::PrivateKey;
+        assert!(draft.command(80, 24).unwrap_err().contains("clave"));
+
+        draft.key_path = "~/.ssh/id_ed25519".into();
+        let command = draft.command(80, 24).unwrap();
+        assert_eq!(command.auth, AuthMethod::PrivateKey { path: "~/.ssh/id_ed25519".into() });
+    }
+
+    #[test]
+    fn quick_connect_draft_rejects_a_bad_port() {
+        let mut draft = QuickConnectDraft::new();
+        draft.hostname = "quick.example.com".into();
+        draft.username = "deploy".into();
+        draft.port = "99999".into();
+
+        assert!(draft.command(80, 24).is_err());
     }
 }

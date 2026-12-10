@@ -18,7 +18,7 @@ use eframe::CreationContext;
 use egui::{Align, Align2, Color32, Frame, Layout, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::{
-    forms::{AuthKind, HostDraft, ProfileDraft, SnippetDraft},
+    forms::{AuthKind, HostDraft, ProfileDraft, QuickConnectDraft, SnippetDraft},
     terminal::{
         format_latency, key_info_summary, key_info_tooltip, latency_color, SessionTab, TabStatus,
     },
@@ -39,6 +39,7 @@ pub struct ArkaApp {
     host_search: String,
     draft: Option<HostDraft>,
     pending_delete: Option<HostView>,
+    quick: Option<QuickConnectDraft>,
     snippets: Vec<SnippetView>,
     snippet_draft: Option<SnippetDraft>,
     pending_snippet_delete: Option<SnippetView>,
@@ -206,6 +207,7 @@ impl ArkaApp {
             host_search: String::new(),
             draft: None,
             pending_delete: None,
+            quick: None,
             snippets,
             snippet_draft: None,
             pending_snippet_delete: None,
@@ -441,6 +443,9 @@ impl ArkaApp {
             }
             if ui.button("+ Host").clicked() {
                 self.draft = Some(HostDraft::new());
+            }
+            if ui.button("Conexión rápida").clicked() {
+                self.quick = Some(QuickConnectDraft::new());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let profile = self.profile.clone();
@@ -1057,7 +1062,100 @@ impl ArkaApp {
         self.render_host_key_prompt(ctx);
         self.render_snippet_editor(ctx);
         self.render_snippet_delete_confirm(ctx);
+        self.render_quick_connect(ctx);
         self.render_snippet_prompt(ctx);
+    }
+
+    fn render_quick_connect(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.quick.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+
+        egui::Window::new("Conexión rápida")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                ui.label(
+                    RichText::new("Conecta sin guardar el host en el vault.")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                field(ui, "Nombre (opcional)", &mut draft.name, "Producción");
+                field(ui, "Host o IP", &mut draft.hostname, "ssh.example.com");
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| field(ui, "Puerto", &mut draft.port, "22"));
+                    ui.vertical(|ui| field(ui, "Usuario", &mut draft.username, "deploy"));
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Autenticación").small().color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, "Agente SSH");
+                    ui.selectable_value(&mut draft.auth, AuthKind::Password, "Contraseña");
+                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, "Clave privada");
+                });
+                match draft.auth {
+                    AuthKind::Agent => {
+                        ui.label(RichText::new("Usa SSH_AUTH_SOCK.").small().color(theme::MUTED));
+                    }
+                    AuthKind::Password => {
+                        field(ui, "Contraseña", &mut draft.password, "••••••••");
+                    }
+                    AuthKind::PrivateKey => {
+                        field(ui, "Ruta de la clave", &mut draft.key_path, "~/.ssh/id_ed25519");
+                    }
+                }
+                if let Some(error) = &draft.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).small().color(theme::RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Conectar").clicked() {
+                            save = true;
+                        }
+                    });
+                });
+            });
+
+        if save {
+            match draft.command(120, 32) {
+                Ok(command) => match self.application.dispatch(command) {
+                    Ok(opened) => {
+                        let tab = SessionTab::new(
+                            opened.session_id,
+                            opened.host_id,
+                            draft.title(),
+                            draft.endpoint(),
+                            opened.events,
+                            32,
+                            120,
+                        );
+                        self.tabs.push(tab);
+                        self.active = Some(self.tabs.len() - 1);
+                        self.info("Conexión rápida abierta.");
+                    }
+                    Err(error) => {
+                        draft.error = Some(error.to_string());
+                        self.quick = Some(draft);
+                    }
+                },
+                Err(error) => {
+                    draft.error = Some(error);
+                    self.quick = Some(draft);
+                }
+            }
+        } else if !cancel {
+            self.quick = Some(draft);
+        }
     }
 
     fn render_snippet_prompt(&mut self, ctx: &egui::Context) {

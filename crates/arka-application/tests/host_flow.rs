@@ -14,10 +14,10 @@ use arka_application::{
     HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportedHost,
     InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts,
     ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository,
-    RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
-    SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError, SshConfigImporter,
-    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet,
-    WorkspaceError, WorkspaceInspector,
+    QuickConnect, RemoteAuth, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError,
+    SecretStore, SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError,
+    SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost,
+    UpdateSnippet, WorkspaceError, WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -446,6 +446,100 @@ fn connect_host_resolves_password_and_tracks_session() {
     let session = fixture.app.query(GetSession { id: opened.session_id }).unwrap().unwrap();
     assert_eq!(session.status, "connecting");
     assert!(!session.is_local);
+}
+
+#[test]
+fn quick_connect_opens_an_ephemeral_remote_without_saving_a_host() {
+    let fixture = fixture();
+
+    let opened = fixture
+        .app
+        .dispatch(QuickConnect {
+            name: String::new(),
+            hostname: "quick.example.com".into(),
+            port: 2222,
+            username: "deploy".into(),
+            auth: AuthMethod::Password,
+            password: Some("s3cret".into()),
+            cols: 100,
+            rows: 30,
+        })
+        .unwrap();
+
+    let opened_specs = fixture.terminal.opened.lock().unwrap();
+    let (session_id, spec) = &opened_specs[0];
+    assert_eq!(*session_id, opened.session_id);
+    match spec {
+        TerminalSpec::Remote { host_id, hostname, port, username, auth, cols, rows } => {
+            assert_eq!(hostname, "quick.example.com");
+            assert_eq!(*port, 2222);
+            assert_eq!(username, "deploy");
+            assert_eq!(auth, &RemoteAuth::Password("s3cret".to_string().into()));
+            assert_eq!((*cols, *rows), (100, 30));
+            assert!(
+                fixture.hosts.find_by_id(*host_id).unwrap().is_none(),
+                "la conexión rápida no debe guardar el host efímero"
+            );
+            assert!(
+                fixture.secrets.get_password(*host_id).unwrap().is_none(),
+                "la contraseña no debe persistirse"
+            );
+        }
+        other => panic!("expected remote spec, got {other:?}"),
+    }
+    assert!(fixture.hosts.list().unwrap().is_empty(), "el repositorio de hosts sigue intacto");
+
+    let session = fixture.app.query(GetSession { id: opened.session_id }).unwrap().unwrap();
+    assert_eq!(session.status, "connecting");
+    assert!(!session.is_local);
+}
+
+#[test]
+fn quick_connect_without_password_fails_before_opening_anything() {
+    let fixture = fixture();
+
+    let error = fixture
+        .app
+        .dispatch(QuickConnect {
+            name: "Rápido".into(),
+            hostname: "quick.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            auth: AuthMethod::Password,
+            password: None,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap_err();
+
+    assert!(matches!(error, arka_application::ApplicationError::PasswordRequired));
+    assert!(fixture.hosts.list().unwrap().is_empty());
+    assert!(fixture.terminal.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quick_connect_with_agent_auth_does_not_need_a_password() {
+    let fixture = fixture();
+
+    fixture
+        .app
+        .dispatch(QuickConnect {
+            name: String::new(),
+            hostname: "quick.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            auth: AuthMethod::Agent,
+            password: None,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+
+    let opened_specs = fixture.terminal.opened.lock().unwrap();
+    match &opened_specs[0].1 {
+        TerminalSpec::Remote { auth, .. } => assert_eq!(auth, &RemoteAuth::Agent),
+        other => panic!("expected remote spec, got {other:?}"),
+    }
 }
 
 #[test]

@@ -6,21 +6,23 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 - **Cliente SSH** con gestor de hosts al estilo Termius: búsqueda, tags,
   grupos, favoritos, duplicado, detección de endpoints repetidos e importación
   de `~/.ssh/config`. El editor muestra las huellas `SHA256:…` de `known_hosts`.
-- **Snippets** de comandos reutilizables con tags, inserción en el composer y
-  edición/borrado desde la sidebar.
+- **Snippets** de comandos reutilizables con tags, placeholders `{{var}}`,
+  inserción en el composer y edición/borrado desde la sidebar.
+- **Conexión rápida** sin guardar el host (sin métricas/git remoto efímeros).
 - **Un solo transporte SSH por host**: shell y métricas comparten canales, con
   keepalive y reconexión automática que reabre las pestañas.
 - **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
 - **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
   local como en el host remoto.
 - **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
-- **Secretos en el keyring del sistema** con fallback local seguro.
+- **Secretos en el keyring del sistema** con fallback a `secrets.json` (`0600`,
+  sin cifrar) y aviso de arranque si el keyring no está disponible.
 
 > Estado: **MVP funcional**. Incluye terminal local y SSH, chat/terminal real,
 > métricas en vivo, git local y remoto, perfil con Gravatar, keyring con fallback,
-> reconexión con replay y empaquetado Linux. Quedan features de producto (SFTP,
-> snippets, paneles divididos, diff/commit) en el
-> backlog local `ISSUES.local.md`.
+> reconexión con replay, snippets, conexión rápida y empaquetado Linux. Quedan
+> features de producto (SFTP, paneles divididos, diff/commit, shell integration)
+> en el backlog de GitHub.
 
 ## Arranque rápido
 
@@ -40,6 +42,11 @@ resumen). Los datos viven en:
 - Override para pruebas: `ARKA_DATA_DIR=/tmp/arka-dev`
 
 ## Instalación
+
+Binarios precompilados para Linux, macOS y Windows en
+[**Releases**](https://github.com/josAlba/Arka-terminal/releases). Cada release
+incluye checksums SHA-256; el proceso de publicación y las limitaciones
+(macOS/Windows sin firmar) están en [`docs/releases.md`](docs/releases.md).
 
 Para instalar Arka Terminal en el sistema (binario, entrada de escritorio e
 icono):
@@ -162,6 +169,10 @@ dibujan iniciales con el color de acento elegido.
 - [`docs/architecture.md`](docs/architecture.md)
 - [`docs/installation.md`](docs/installation.md) — compilar, instalar y
   desinstalar en Linux.
+- [`docs/user-guide.md`](docs/user-guide.md) — guía práctica: primer arranque,
+  terminal, hosts SSH, auth, métricas, git y snippets.
+- [`docs/releases.md`](docs/releases.md) — publicar releases, builds
+  reproducibles, checksums y rollback.
 - [`docs/ux.md`](docs/ux.md) — inspiración iTerm2/Termius y decisiones de chat.
 - [`docs/testing.md`](docs/testing.md) — TDD y test doubles.
 - [`docs/adr/`](docs/adr/) — decisiones de arquitectura.

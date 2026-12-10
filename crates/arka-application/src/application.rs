@@ -7,10 +7,10 @@ use crate::{
         DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
         DuplicateHostHandler, ImportSshConfig, ImportSshConfigHandler, InspectRemoteWorkspace,
         InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
-        OpenLocalTerminal, OpenLocalTerminalHandler, ResizeSession, ResizeSessionHandler,
-        SaveProfile, SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost,
-        UpdateHostHandler, UpdateSnippet, UpdateSnippetHandler, WriteToSession,
-        WriteToSessionHandler,
+        OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect, QuickConnectHandler,
+        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
+        SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, UpdateSnippet, UpdateSnippetHandler,
+        WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -101,6 +101,12 @@ impl Application {
             Arc::clone(&deps.ids),
         ));
         commands.register::<OpenLocalTerminal, _>(OpenLocalTerminalHandler::new(
+            Arc::clone(&deps.sessions),
+            Arc::clone(&deps.terminal),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
+        commands.register::<QuickConnect, _>(QuickConnectHandler::new(
             Arc::clone(&deps.sessions),
             Arc::clone(&deps.terminal),
             Arc::clone(&deps.clock),

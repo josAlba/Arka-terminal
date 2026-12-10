@@ -1,0 +1,188 @@
+name: Release
+
+# Publica binarios de Arka Terminal en la release del tag `v*`.
+#
+# - Push de un tag `v*`: construye y sube los artefactos a esa release.
+# - `workflow_dispatch`: reconstruye un tag existente (se indica en `tag`).
+#
+# No publica en crates.io ni usa secretos. Los artefactos quedan firmados solo
+# por el checksum SHA-256 (ver docs/releases.md).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existente con formato vX.Y.Z al que subir los artefactos"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_os: linux-x86_64
+          - os: macos-latest
+            artifact_os: macos-aarch64
+          - os: windows-latest
+            artifact_os: windows-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # En workflow_dispatch se construye el tag indicado, no la rama actual.
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve version and SOURCE_DATE_EPOCH
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9] ]]; then
+            echo "::error::Se esperaba un tag v* (recibido: '$TAG')."
+            exit 1
+          fi
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "VERSION=$TAG" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$EPOCH" >> "$GITHUB_ENV"
+          echo "ASSET=arka-terminal-${TAG}-${{ matrix.artifact_os }}" >> "$GITHUB_ENV"
+          echo "VERSION=$TAG (SOURCE_DATE_EPOCH=$EPOCH)"
+
+      - name: System dependencies (egui/wgpu, Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            pkg-config
+
+      # El repo fija la toolchain en rust-toolchain.toml (canal `stable`);
+      # instalamos ese mismo canal de forma explícita.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --release --locked -p arka-ui
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/arka-terminal-${VERSION}"
+          mkdir -p "$STAGE"
+          cp target/release/arka README.md LICENSE "$STAGE"/
+          tar -czf "dist/${ASSET}.tar.gz" -C dist "arka-terminal-${VERSION}"
+          rm -rf "$STAGE"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/arka-terminal-${VERSION}"
+          mkdir -p "$STAGE"
+          cp target/release/arka README.md LICENSE "$STAGE"/
+          (cd dist && zip -r "${ASSET}.zip" "arka-terminal-${VERSION}")
+          rm -rf "$STAGE"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/arka-terminal-$env:VERSION"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/arka.exe, README.md, LICENSE -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$env:ASSET.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Checksums (SHA-256)
+        shell: bash
+        env:
+          OS_LABEL: ${{ matrix.artifact_os }}
+        run: |
+          set -euo pipefail
+          cd dist
+          FILE=""
+          for candidate in "${ASSET}.tar.gz" "${ASSET}.zip"; do
+            if [ -f "$candidate" ]; then
+              FILE="$candidate"
+              break
+            fi
+          done
+          if [ -z "$FILE" ]; then
+            echo "::error::No se encontró el artefacto de ${ASSET}."
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$FILE" > "SHA256SUMS-${OS_LABEL}.txt"
+          else
+            shasum -a 256 "$FILE" > "SHA256SUMS-${OS_LABEL}.txt"
+          fi
+          cat "SHA256SUMS-${OS_LABEL}.txt"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arka-terminal-${{ matrix.artifact_os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS-*.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: arka-terminal-*
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -l dist
+
+      - name: Publish to tag release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Arka Terminal ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS-*.txt

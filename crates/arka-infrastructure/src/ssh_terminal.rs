@@ -78,7 +78,7 @@ impl TerminalBackend for SshTerminalBackend {
             return Err(TerminalError::new("SshTerminalBackend solo acepta TerminalSpec::Remote"));
         };
 
-        let auth_kind = match auth {
+        let auth_kind = match &auth {
             RemoteAuth::Password(_) => SshAuthKind::Password,
             RemoteAuth::PrivateKey { .. } => SshAuthKind::PrivateKey,
             RemoteAuth::Agent => SshAuthKind::Agent,
@@ -88,7 +88,7 @@ impl TerminalBackend for SshTerminalBackend {
 
         let (channel, channel_rx) = self
             .manager
-            .open_channel(&key, request.clone())
+            .open_channel_with_auth(&key, &auth, request.clone())
             .map_err(|error| TerminalError::new(error.to_string()))?;
 
         let (events_tx, events_rx) = mpsc::channel();
@@ -415,6 +415,7 @@ mod tests {
     struct FakeState {
         next: u64,
         requests: Vec<(SshConnectionKey, SshChannelRequest)>,
+        auths: Vec<(SshConnectionKey, RemoteAuth)>,
         channels: HashMap<SshChannelId, Sender<SshChannelEvent>>,
         writes: Vec<(SshChannelId, Vec<u8>)>,
         resizes: Vec<(SshChannelId, u16, u16)>,
@@ -453,6 +454,10 @@ mod tests {
             self.state.lock().unwrap().writes.clone()
         }
 
+        fn auths(&self) -> Vec<(SshConnectionKey, RemoteAuth)> {
+            self.state.lock().unwrap().auths.clone()
+        }
+
         fn resizes(&self) -> Vec<(SshChannelId, u16, u16)> {
             self.state.lock().unwrap().resizes.clone()
         }
@@ -475,6 +480,16 @@ mod tests {
             state.requests.push((key.clone(), request));
             state.channels.insert(id, tx);
             Ok((id, rx))
+        }
+
+        fn open_channel_with_auth(
+            &self,
+            key: &SshConnectionKey,
+            auth: &RemoteAuth,
+            request: SshChannelRequest,
+        ) -> Result<(SshChannelId, Receiver<SshChannelEvent>), SshManagerError> {
+            self.state.lock().unwrap().auths.push((key.clone(), auth.clone()));
+            self.open_channel(key, request)
         }
 
         fn write(&self, channel: SshChannelId, data: &[u8]) -> Result<(), SshManagerError> {
@@ -586,6 +601,23 @@ mod tests {
         assert_eq!(
             events.recv_timeout(Duration::from_secs(1)).unwrap(),
             TerminalEvent::Data(b"hola\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn open_passes_the_spec_auth_to_the_manager() {
+        let (fake, backend) = backend();
+        let session = SessionId::new();
+        let spec = remote_spec(HostId::new());
+
+        backend.open(session, spec.clone()).expect("abrir sesión");
+
+        let auths = fake.auths();
+        assert_eq!(auths.len(), 1, "el backend no debe depender del resolver del gestor");
+        assert_eq!(
+            auths[0].1,
+            RemoteAuth::Password("secreto".to_string().into()),
+            "el auth del spec debe llegar al gestor"
         );
     }
 

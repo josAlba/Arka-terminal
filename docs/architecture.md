@@ -252,6 +252,6 @@ y un `FakeTerminal`, lo que permite probar CQRS sin red ni disco.
 ## 9. Limitaciones conocidas
 
 Ver `ISSUES.local.md` (no versionado). Resumen: el fallback de secretos a archivo
-sigue sin cifrar si el keyring no está disponible; falta keyboard-interactive; el
-chat usa heurísticas de prompt; y quedan
-features grandes de producto (SFTP, snippets, splits, diff/commit).
+sigue sin cifrar si el keyring no está disponible; falta keyboard-interactive y
+shell integration; el chat usa heurísticas de prompt; y quedan features grandes
+de producto (SFTP, splits, diff/commit).

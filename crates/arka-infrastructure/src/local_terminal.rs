@@ -37,6 +37,16 @@ impl LocalPtyBackend {
     ) -> Result<std::sync::MutexGuard<'_, HashMap<SessionId, LocalSession>>, TerminalError> {
         self.sessions.lock().map_err(|_| TerminalError::new("registro de PTYs bloqueado"))
     }
+
+    /// Number of live PTY sessions.
+    ///
+    /// Hidden from the docs and intended for leak/soak tests (ARK-907); it is
+    /// not part of the terminal API the rest of the app consumes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().map_or(0, |sessions| sessions.len())
+    }
 }
 
 impl TerminalBackend for LocalPtyBackend {

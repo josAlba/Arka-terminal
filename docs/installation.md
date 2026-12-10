@@ -4,6 +4,19 @@ Guía para compilar, instalar y desinstalar Arka Terminal en Linux. La app es
 100 % Rust y usa `eframe`/`egui`, así que necesita un entorno gráfico (X11 o
 Wayland) y las bibliotecas de sistema habituales de una app de escritorio.
 
+## Binarios precompilados
+
+Si no quieres compilar, las releases publican binarios para Linux x86_64, macOS
+arm64 y Windows x86_64 con sus checksums SHA-256:
+
+- Descargas: <https://github.com/josAlba/Arka-terminal/releases>
+- Procedimiento de publicación, nombres de artefacto, verificación de checksums
+  y limitaciones (macOS/Windows sin firmar): [`docs/releases.md`](releases.md).
+
+En Linux, el `.tar.gz` contiene solo el binario `arka`, `README.md` y `LICENSE`;
+las bibliotecas del sistema siguen siendo necesarias (ver abajo) y la
+instalación en el escritorio se hace con `packaging/install-linux.sh`.
+
 ## Requisitos
 
 - **Linux x86_64** (probado en distribuciones con X11 y Wayland).
