@@ -129,6 +129,12 @@ La búsqueda cubre el chat; el grid del terminal real no se indexa.
   habituales); **Tab** o un clic rellenan el composer.
 - El historial vive en memoria y no se comparte con el shell remoto.
 
+### Historial del terminal
+
+El selector **Historial** de la barra del terminal permite 1k/5k/10k/50k líneas
+de scrollback. Cambiarlo reconstruye el parser y descarta el historial actual
+del grid (el chat no se toca).
+
 ### Paneles y pestañas
 
 - **Dividir →** / **Dividir ↓** abren un segundo panel con otra pestaña; el
@@ -460,17 +466,16 @@ Revisa, por este orden:
 ## 12. Limitaciones actuales
 
 - SFTP disponible desde el menú del host; sin subida recursiva ni selector nativo.
-- Port forwarding local `-L` en el núcleo, sin UI todavía; `-R` y SOCKS no
-  soportados.
-- Sin jump host.
+- Reenvío local `-L` desde el panel «Reenvíos»; `-R` y SOCKS no soportados.
+- Sin jump host (en desarrollo).
 - La búsqueda cubre el chat, no el grid del terminal real.
 - La shell integration solo consume OSC 133 si tu shell/tmux lo emite; Arka no
   lo inyecta automáticamente.
+- La UI de worktrees/submodules está en desarrollo; el núcleo git ya existe.
 - Sin instalación automática de shell integration (OSC 7); el cwd puede quedar
   desactualizado o caer al home remoto.
 - El replay de SSH abre una shell nueva: no se conserva el estado del proceso
   remoto.
-- Sin `keyboard-interactive` ni 2FA interactivo.
 - Las claves privadas con passphrase necesitan el agente SSH; no hay prompt de
   passphrase.
 - El fallback `secrets.json` solo se cifra si configuras una passphrase.
