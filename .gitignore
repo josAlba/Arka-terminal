@@ -26,3 +26,7 @@ Thumbs.db
 fuzz/target/
 fuzz/corpus/
 fuzz/artifacts/
+
+# accidental crash reports from local runs
+crash-*.log
+crashes/

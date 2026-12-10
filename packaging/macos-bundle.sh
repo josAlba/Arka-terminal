@@ -35,11 +35,15 @@ die() {
 
 usage() {
   cat <<EOF
-Uso: $(basename "$0") [BINARIO] [APP]
+Uso: $(basename "$0") [--version VERSIÓN] [BINARIO] [APP]
 
   BINARIO  Binario de arka (por defecto target/release/arka, o ARKA_BINARY).
   APP      Ruta del .app a crear (por defecto dist/Arka Terminal.app, o
            ARKA_APP_DIR). Se reemplaza si ya existe.
+
+Opciones:
+  --version VERSIÓN  Versión para Info.plist (forma 0.2.0 o 0.2.0-rc.1).
+                     Gana a ARKA_VERSION y al último tag git.
 
 Variables:
   ARKA_VERSION   Versión para Info.plist (por defecto el último tag git).
@@ -50,15 +54,39 @@ Compila antes con: cargo build --release -p arka-ui
 EOF
 }
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-  exit 0
-fi
+binary_arg=""
+app_arg=""
+version_arg=""
+while (($# > 0)); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --version)
+      (($# >= 2)) || die "--version necesita un valor (por ejemplo 0.2.0)"
+      version_arg="$2"
+      shift 2
+      ;;
+    --version=*)
+      version_arg="${1#*=}"
+      shift
+      ;;
+    -*) die "opción desconocida: $1 (usa --help)" ;;
+    *)
+      if [[ -z "${binary_arg}" ]]; then
+        binary_arg="$1"
+      elif [[ -z "${app_arg}" ]]; then
+        app_arg="$1"
+      else
+        die "argumento inesperado: $1"
+      fi
+      shift
+      ;;
+  esac
+done
 
-binary="${1:-${ARKA_BINARY:-target/release/arka}}"
+binary="${binary_arg:-${ARKA_BINARY:-target/release/arka}}"
 [[ "${binary}" = /* ]] || binary="${repo_root}/${binary}"
 
-app="${2:-${ARKA_APP_DIR:-${repo_root}/dist/${APP_NAME}.app}}"
+app="${app_arg:-${ARKA_APP_DIR:-${repo_root}/dist/${APP_NAME}.app}}"
 [[ "${app}" = /* ]] || app="${repo_root}/${app}"
 
 [[ -f "${binary}" ]] || die "no existe el binario '${binary}'; compílalo con: cargo build --release -p arka-ui"
@@ -76,14 +104,19 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   warn "no estás en macOS: se genera el bundle igualmente, pero codesign/iconutil/plutil no estarán disponibles"
 fi
 
-# Versión: ARKA_VERSION, último tag git o 0.0.0 como último recurso.
-version="${ARKA_VERSION:-}"
+# Versión: --version, ARKA_VERSION, último tag git o 0.0.0 como último recurso.
+# Se valida antes de tocar nada: una versión inválida aborta en vez de colarse
+# en Info.plist con caracteres raros.
+version="${version_arg:-${ARKA_VERSION:-}}"
 if [[ -z "${version}" ]]; then
   version="$(git -C "${repo_root}" describe --tags --abbrev=0 2>/dev/null || true)"
 fi
 version="${version#v}"
-[[ -n "${version}" ]] || version="0.0.0"
-version="${version//[^0-9A-Za-z._-]/-}"
+if [[ -z "${version}" ]]; then
+  version="0.0.0"
+elif [[ ! "${version}" =~ ^[0-9]+(\.[0-9]+){0,3}([-.][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+  die "versión inválida '${version}': usa algo como 0.2.0 o 0.2.0-rc.1 (sin espacios ni '/' )"
+fi
 
 template="${script_dir}/arka-terminal.Info.plist"
 [[ -f "${template}" ]] || die "falta la plantilla ${template}"

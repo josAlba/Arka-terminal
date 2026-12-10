@@ -54,10 +54,17 @@ cargo build --release -p arka-ui
 El paquete se llama `arka-ui` y el binario resultante es `arka`; al instalarlo
 se renombra a `arka-terminal` para que coincida con la entrada de escritorio.
 
+### Diagnóstico y datos
+
+Si activas `crash_reports`/`telemetry` en `config.json`, los informes y
+contadores se guardan **solo** en el directorio de datos (`crashes/`,
+`telemetry.json`); no se suben a ningún servidor. Consulta
+`docs/configuration.md`.
+
 ### Tamaño y arranque
 
 El perfil `release` usa LTO thin, una sola codegen unit, `strip = "symbols"` y
-`panic = "abort"` para reducir el binario (objetivo < 30 MB, ARK-1007); el build
+`panic = "abort"` para reducir el binario (~8 % medido, ARK-1007); el build
 de release tarda más que el de desarrollo. Para medir:
 
 ```bash

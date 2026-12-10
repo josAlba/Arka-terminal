@@ -18,6 +18,7 @@ use crate::{
     auth_prompt::{prompt_channel as auth_prompt_channel, AuthPromptHandle, AuthPromptRequest},
     clock::{SystemClock, UuidIds},
     config::ResolvedConfig,
+    diagnostics,
     git_ops::CliGitOperations,
     host_key_prompt::{prompt_channel, HostKeyPromptRequest},
     instance_lock::{InstanceLock, InstanceLockError},
@@ -269,6 +270,13 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     // Refuse a second writer before opening the database.
     let instance_lock = InstanceLock::try_acquire_in(&data_dir)?;
     trace.mark("data-dir+lock");
+    // Opt-in local diagnostics (ARK-807/ARK-808). With both options off this is
+    // a no-op; with them on it installs the panic hook and records the launch
+    // counter. Nothing is collected or sent: both features stay in the data
+    // directory.
+    let diagnostics_warnings =
+        diagnostics::activate(&data_dir, config.crash_reports, config.telemetry);
+    trace.mark("diagnostics");
     // The database and the `secrets.json` fallback share one passphrase. It is
     // resolved once here; parsing only happens when some encryption is on, so a
     // stale passphrase variable never breaks a plaintext setup.
@@ -309,6 +317,7 @@ pub fn bootstrap() -> Result<ArkaRuntime, BootstrapError> {
     trace.mark("keyring");
     let mut warnings = startup_warnings(store.recovered_from(), keyring_health);
     warnings.extend(config.warnings.iter().cloned());
+    warnings.extend(diagnostics_warnings);
     // Retention is best effort: a failure warns but never blocks startup.
     match store.apply_retention(config.history_retention_days) {
         Ok(removed) if removed > 0 => warnings.push(format!(

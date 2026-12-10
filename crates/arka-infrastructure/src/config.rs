@@ -68,6 +68,12 @@ pub struct ArkaConfig {
     /// It shares the passphrase with `secrets_encryption`, which is never
     /// stored here.
     pub database_encryption: Option<String>,
+    /// `"local"` writes local crash reports under `<data_dir>/crashes/`.
+    /// Anything else leaves crash reports disabled.
+    pub crash_reports: Option<String>,
+    /// Opt-in local counters in `<data_dir>/telemetry.json`. There is no
+    /// network transport: enabling it never sends anything anywhere.
+    pub telemetry: Option<bool>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -102,6 +108,11 @@ pub struct ResolvedConfig {
     /// `"sqlcipher"` enables it; it shares the passphrase with
     /// `secrets_encryption`.
     pub database_encryption: bool,
+    /// Whether crashes are written to `<data_dir>/crashes/`. Local only.
+    pub crash_reports: bool,
+    /// Whether local counters are updated in `<data_dir>/telemetry.json`.
+    /// Always local: no endpoint, no network.
+    pub telemetry: bool,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -171,6 +182,8 @@ pub fn resolve_with(
         normalize_secrets_encryption(config.secrets_encryption.as_deref(), &mut warnings);
     let database_encryption =
         normalize_database_encryption(config.database_encryption.as_deref(), &mut warnings);
+    let crash_reports = normalize_crash_reports(config.crash_reports.as_deref(), &mut warnings);
+    let telemetry = config.telemetry.unwrap_or(false);
 
     let raw_metrics = config.metrics_interval_seconds.unwrap_or(DEFAULT_METRICS_INTERVAL_SECONDS);
     let metrics_interval_seconds =
@@ -191,8 +204,27 @@ pub fn resolve_with(
         data_dir,
         secrets_encryption,
         database_encryption,
+        crash_reports,
+        telemetry,
         source,
         warnings,
+    }
+}
+
+/// Only `"local"` is supported: it writes crash reports under the data
+/// directory. Anything else warns and leaves the reporter disabled, so an
+/// unknown value never turns on an upload path that does not exist.
+fn normalize_crash_reports(raw: Option<&str>, warnings: &mut Vec<String>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("local") => true,
+        Some(other) => {
+            warnings.push(format!(
+                "valor inválido para crash_reports en {CONFIG_FILE_NAME}: '{other}' (use \
+                 \"local\"); se desactivan los informes de fallo."
+            ));
+            false
+        }
     }
 }
 
@@ -543,6 +575,56 @@ mod tests {
         for value in ["", "0", "false", "no", "off"] {
             assert!(!portable_truthy(value), "{value} no debería activar el modo portable");
         }
+    }
+
+    #[test]
+    fn crash_reports_and_telemetry_are_off_by_default() {
+        let base = temp_root("diagnostics-default");
+        let cwd = temp_root("diagnostics-default-cwd");
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(!config.crash_reports, "los informes de fallo deben estar apagados por defecto");
+        assert!(!config.telemetry, "la telemetría debe estar apagada por defecto");
+        assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn crash_reports_accepts_local_case_insensitive() {
+        for value in ["local", "LOCAL", " Local "] {
+            let (base, cwd) =
+                with_config("crash-reports-local", &format!(r#"{{"crash_reports": "{value}"}}"#));
+
+            let config = resolve_with(default_overrides(), &base, &cwd);
+
+            assert!(config.crash_reports, "'{value}' debe activar los informes locales");
+            assert!(
+                config.warnings.is_empty(),
+                "un valor válido no debe avisar: {:?}",
+                config.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_crash_reports_warns_and_stays_disabled() {
+        let (base, cwd) = with_config("crash-reports-bad", r#"{"crash_reports": "remote"}"#);
+
+        let config = resolve_with(default_overrides(), &base, &cwd);
+
+        assert!(!config.crash_reports, "solo 'local' activa los informes");
+        assert_eq!(config.warnings.len(), 1);
+        assert!(config.warnings[0].contains("crash_reports"));
+        assert!(config.warnings[0].contains("local"), "el aviso debe nombrar el valor válido");
+    }
+
+    #[test]
+    fn telemetry_accepts_true_and_defaults_to_false() {
+        let (base, cwd) = with_config("telemetry-on", r#"{"telemetry": true}"#);
+        assert!(resolve_with(default_overrides(), &base, &cwd).telemetry);
+
+        let (base, cwd) = with_config("telemetry-off", r#"{"telemetry": false}"#);
+        assert!(!resolve_with(default_overrides(), &base, &cwd).telemetry);
     }
 
     #[test]

@@ -233,3 +233,10 @@ Si una versión sale mal:
 Las descargas ya realizadas no se pueden revocar. Si el problema es de
 seguridad, publica un aviso en la release y en el README además de retirar los
 binarios.
+
+## Diagnóstico y privacidad
+
+Los artefactos publicados no incluyen telemetría activa: `crash_reports` y
+`telemetry` están apagados por defecto y, si se activan, solo escriben en el
+directorio de datos del usuario. Los binarios de macOS/Windows siguen sin firma
+de distribución; el CI los compila, pero no los notariza.

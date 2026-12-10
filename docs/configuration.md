@@ -33,6 +33,8 @@ defecto.
 | `ssh_host_key_policy` | `"tofu"`, `"strict"`, `"insecure"` | Verificación de host key. Se puentea a `ARKA_SSH_HOST_KEY_POLICY` al arrancar. |
 | `metrics_interval_seconds` | entero | Intervalo de sondeo de métricas, acotado a `1..=300`. |
 | `history_retention_days` | entero | Días de sesiones cerradas que se conservan; `0` = siempre. |
+| `crash_reports` | `"local"` | Guarda informes de fallo en `<datos>/crashes/` (máx. 20). Apagado por defecto. |
+| `telemetry` | booleano | Contadores locales en `<datos>/telemetry.json`. Sin red y apagado por defecto. |
 | `portable` | booleano | Guarda los datos en `./arka-data`. |
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
 | `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
@@ -184,3 +186,16 @@ anterior al límite. Las sesiones activas y las recientes se conservan.
 El tema (`Oscuro`, `Claro`, `Alto contraste`) y el tamaño de fuente
 (`12`–`24` px) se guardan en `ui-settings.conf` dentro del directorio de datos.
 Se cambian desde **Tu perfil → Apariencia** y se aplican al instante.
+
+## Diagnóstico local (opt-in)
+
+Ambas opciones están apagadas por defecto y **no envían nada por la red**:
+
+- `crash_reports: "local"`: instala un hook de pánico que escribe
+  `<datos>/crashes/crash-<fecha>.log` con mensaje, ubicación, hilo y una
+  backtrace corta si `RUST_BACKTRACE` está definida. Se conservan los últimos 20
+  informes y nunca se incluyen contraseñas ni secretos. En builds `release` con
+  `panic = "abort"` el hook se ejecuta antes de abortar.
+- `telemetry: true`: incrementa contadores locales (`launches`, `crashes`) en
+  `<datos>/telemetry.json`. No hay endpoint ni peticiones de red; borrar el
+  archivo reinicia los contadores.

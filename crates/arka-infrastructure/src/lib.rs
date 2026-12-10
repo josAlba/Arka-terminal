@@ -19,6 +19,7 @@ pub mod auth_prompt;
 pub mod builder;
 pub mod clock;
 pub mod config;
+pub mod diagnostics;
 pub mod git_ops;
 pub mod host_key_prompt;
 pub mod instance_lock;

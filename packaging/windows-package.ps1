@@ -24,7 +24,8 @@
 
 .PARAMETER Version
     Version label used in the zip name. Defaults to ARKA_VERSION, then the
-    latest git tag, then 0.0.0. A leading "v" is stripped.
+    latest git tag, then 0.0.0. A leading "v" is stripped. The value must look
+    like 0.2.0 or 0.2.0-rc.1; anything else aborts the script.
 
 .EXAMPLE
     pwsh -File .\packaging\windows-package.ps1
@@ -86,7 +87,11 @@ $Version = $Version.Trim().TrimStart([char[]]@('v', 'V'))
 if (-not $Version) {
     $Version = '0.0.0'
 }
-$Version = $Version -replace '[^0-9A-Za-z._-]', '-'
+# Validate before staging anything: an invalid label must fail loudly instead
+# of silently producing a differently named zip.
+if ($Version -notmatch '^[0-9]+(\.[0-9]+){0,3}([-.][0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+    throw "Invalid -Version '$Version': use something like 0.2.0 or 0.2.0-rc.1"
+}
 
 $zipName = "arka-terminal-$Version-$zipLabel.zip"
 $zipPath = Join-Path $OutDir $zipName
