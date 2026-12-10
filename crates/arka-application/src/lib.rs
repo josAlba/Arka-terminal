@@ -11,6 +11,7 @@ pub mod application;
 pub mod commands;
 pub mod cqrs;
 pub mod error;
+pub mod osc133;
 pub mod osc7;
 pub mod ports;
 pub mod queries;
@@ -21,15 +22,17 @@ pub use application::{Application, Dependencies};
 pub use commands::*;
 pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
 pub use error::ApplicationError;
+pub use osc133::{Osc133Event, Osc133Parser};
 pub use osc7::{CwdUpdate, Osc7Parser};
 pub use ports::{
-    Clock, GitBranch, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
-    ImportedHost, KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe,
-    MetricsTarget, ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
+    clamp_read_limit, validate_remote_path, Clock, FileTransfer, FileTransferError, GitBranch,
+    GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, ImportedHost,
+    KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe, MetricsTarget,
+    ProbeError, ProfileRepository, RemoteAuth, RemoteEntry, RemoteWorkspaceInspector,
     RepositoryError, SecretError, SecretStore, SessionRepository, SnippetRepository,
     SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
     VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
-    WorkspaceInspector, VAULT_VERSION,
+    WorkspaceInspector, DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT, VAULT_VERSION,
 };
 pub use queries::*;
 pub use ssh_manager::{

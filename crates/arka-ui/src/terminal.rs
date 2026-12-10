@@ -9,8 +9,8 @@ use std::{
 };
 
 use arka_application::{
-    Application, CollectMetrics, KnownHostKeyView, Osc7Parser, ProfileView, ResizeSession,
-    TerminalEvent, WriteToSession,
+    Application, CollectMetrics, KnownHostKeyView, Osc133Event, Osc133Parser, Osc7Parser,
+    ProfileView, ResizeSession, TerminalEvent, WriteToSession,
 };
 use arka_domain::{HostId, ServerMetrics, SessionId};
 use egui::{
@@ -143,27 +143,44 @@ pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
     /// Exact line sent to the session, kept for `ChatRole::You` blocks so the
-    /// re-run button replays what was typed and not a re-rendered copy.
+    /// re-run button replays what was typed and not a re-rendered copy. On a
+    /// `ChatRole::Terminal` block it is the command that produced the output,
+    /// taken from the composer when the command was sent.
     pub command: Option<String>,
     /// Whether a long `ChatRole::Terminal` block hides its output behind
     /// “Ver más”. Short blocks ignore the flag.
     pub collapsed: bool,
+    /// Exit status of the command that produced a `ChatRole::Terminal` block,
+    /// when the shell reported it through OSC 133.
+    pub exit_code: Option<i32>,
 }
 
 impl ChatMessage {
     fn system(text: impl Into<String>) -> Self {
-        Self { role: ChatRole::System, text: text.into(), command: None, collapsed: false }
+        Self {
+            role: ChatRole::System,
+            text: text.into(),
+            command: None,
+            collapsed: false,
+            exit_code: None,
+        }
     }
 
     fn user(text: impl Into<String>) -> Self {
         let text = text.into();
-        Self { role: ChatRole::You, command: Some(text.clone()), text, collapsed: false }
+        Self {
+            role: ChatRole::You,
+            command: Some(text.clone()),
+            text,
+            collapsed: false,
+            exit_code: None,
+        }
     }
 
     fn terminal(text: impl Into<String>) -> Self {
         let text = text.into();
         let collapsed = is_long_output(&text);
-        Self { role: ChatRole::Terminal, text, command: None, collapsed }
+        Self { role: ChatRole::Terminal, text, command: None, collapsed, exit_code: None }
     }
 }
 
@@ -178,6 +195,51 @@ pub fn is_long_output(text: &str) -> bool {
         return true;
     }
     text.len() > COLLAPSE_MAX_CHARS && text.chars().count() > COLLAPSE_MAX_CHARS
+}
+
+/// Applies an OSC 133 event to the metadata of the most recent Terminal block.
+///
+/// Only the terminal block is touched, so system messages and You blocks keep
+/// their own state. Prompt and command-start markers do not change metadata;
+/// the block starts with `exit_code: None` and a command end fills it in.
+fn apply_block_metadata(chat: &mut [ChatMessage], event: Osc133Event) {
+    let Osc133Event::CommandEnd { exit_code } = event else {
+        return;
+    };
+    if let Some(message) = chat.iter_mut().rev().find(|message| message.role == ChatRole::Terminal)
+    {
+        message.exit_code = exit_code;
+    }
+}
+
+/// Compact exit-status label for a Terminal block: `✓`, `✗ N` or `…`.
+#[must_use]
+pub fn exit_chip(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(0) => "✓".to_owned(),
+        Some(code) => format!("✗ {code}"),
+        None => "…".to_owned(),
+    }
+}
+
+/// Colour of the exit-status chip: green on success, red on failure, amber
+/// while the command is still running (or the shell did not report a status).
+#[must_use]
+pub fn exit_chip_color(exit_code: Option<i32>) -> Color32 {
+    match exit_code {
+        Some(0) => theme::GREEN,
+        Some(_) => theme::RED,
+        None => theme::AMBER,
+    }
+}
+
+/// Originating command of a Terminal block, when it can be copied.
+///
+/// The «Copiar comando» action is only offered when a command is known and not
+/// blank; «Copiar salida» is always available.
+#[must_use]
+pub fn copyable_command(command: Option<&str>) -> Option<&str> {
+    command.filter(|command| !command.trim().is_empty())
 }
 
 /// First [`COLLAPSE_MAX_LINES`] lines (and at most [`COLLAPSE_MAX_CHARS`]
@@ -534,6 +596,10 @@ pub struct SessionTab {
     completion_dismissed: bool,
     events: Receiver<TerminalEvent>,
     osc7: Osc7Parser,
+    osc133: Osc133Parser,
+    /// Command sent most recently, attached to the next Terminal block so its
+    /// status chip can name the command.
+    pending_command: Option<String>,
     utf8: ansi::Utf8Sanitizer,
     filter: ChatFilter,
     last_size: (u16, u16),
@@ -585,6 +651,8 @@ impl SessionTab {
             completion_dismissed: false,
             events,
             osc7: Osc7Parser::new(),
+            osc133: Osc133Parser::new(),
+            pending_command: None,
             utf8: ansi::Utf8Sanitizer::new(),
             filter: ChatFilter::new(),
             last_size: (rows, cols),
@@ -600,8 +668,12 @@ impl SessionTab {
                     if contains_bell(&data) {
                         self.bell = true;
                     }
+                    let osc133 = self.osc133.feed(&String::from_utf8_lossy(&data));
                     self.parser.process(&data);
                     self.append_output(&data);
+                    for event in osc133 {
+                        self.apply_osc133_event(event);
+                    }
                     self.alternate_hint = alternate_hint_visible(
                         self.parser.screen().alternate_screen(),
                         self.raw_mode,
@@ -650,23 +722,31 @@ impl SessionTab {
         if text.is_empty() {
             return;
         }
-        if let Some(last) = self.chat.last_mut() {
-            if last.role == ChatRole::Terminal {
-                // Collapse only when the block crosses the limit for the first
-                // time, so a block the user expanded stays expanded while more
-                // output streams in.
-                let was_long = is_long_output(&last.text);
-                last.text.push_str(text);
-                if !was_long && is_long_output(&last.text) {
-                    last.collapsed = true;
-                }
-            } else {
-                self.chat.push(ChatMessage::terminal(text));
+        let starts_new_block = self.chat.last().is_none_or(|last| last.role != ChatRole::Terminal);
+        if starts_new_block {
+            let mut message = ChatMessage::terminal(text);
+            // The first output after a send belongs to that command, so the
+            // block can show it in the status chip and copy it later.
+            if let Some(command) = self.pending_command.take() {
+                message.command = Some(command);
             }
-        } else {
-            self.chat.push(ChatMessage::terminal(text));
+            self.chat.push(message);
+        } else if let Some(last) = self.chat.last_mut() {
+            // Collapse only when the block crosses the limit for the first
+            // time, so a block the user expanded stays expanded while more
+            // output streams in.
+            let was_long = is_long_output(&last.text);
+            last.text.push_str(text);
+            if !was_long && is_long_output(&last.text) {
+                last.collapsed = true;
+            }
         }
         self.trim_chat();
+    }
+
+    /// Applies an OSC 133 marker to the current Terminal block.
+    fn apply_osc133_event(&mut self, event: Osc133Event) {
+        apply_block_metadata(&mut self.chat, event);
     }
 
     fn trim_chat(&mut self) {
@@ -714,6 +794,7 @@ impl SessionTab {
             .map_err(|error| error.to_string());
         if result.is_ok() {
             self.history.push(line);
+            self.pending_command = Some(line.to_owned());
         }
         result
     }
@@ -2195,6 +2276,26 @@ fn render_message(
                 frame.show(ui, |ui| {
                     ui.set_max_width((ui.available_width() * 0.82).max(200.0));
                     ui.vertical(|ui| {
+                        if message.command.is_some() || message.exit_code.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                theme::chip(
+                                    ui,
+                                    &exit_chip(message.exit_code),
+                                    exit_chip_color(message.exit_code),
+                                );
+                                if let Some(command) = copyable_command(message.command.as_deref())
+                                {
+                                    ui.label(
+                                        RichText::new(command)
+                                            .monospace()
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
                         if long && message.collapsed {
                             render_linked_text(
                                 ui,
@@ -2207,8 +2308,14 @@ fn render_message(
                         }
                         ui.horizontal(|ui| {
                             // Copy always takes the full block, never the
-                            // collapsed preview.
-                            if ui.small_button("Copiar").clicked() {
+                            // collapsed preview. The command button only shows
+                            // up when the originating line is known.
+                            if let Some(command) = copyable_command(message.command.as_deref()) {
+                                if ui.small_button("Copiar comando").clicked() {
+                                    ui.ctx().copy_text(command.to_owned());
+                                }
+                            }
+                            if ui.small_button("Copiar salida").clicked() {
                                 ui.ctx().copy_text(message.text.clone());
                             }
                             if long {
@@ -3018,6 +3125,54 @@ mod tests {
         assert!(!ChatMessage::terminal("hola").collapsed);
         assert!(ChatMessage::terminal("x".repeat(COLLAPSE_MAX_CHARS + 1)).collapsed);
         assert_eq!(ChatMessage::terminal("hola").command, None);
+        assert_eq!(ChatMessage::terminal("hola").exit_code, None);
+    }
+
+    #[test]
+    fn exit_chip_formats_success_failure_and_pending() {
+        assert_eq!(exit_chip(Some(0)), "✓");
+        assert_eq!(exit_chip(Some(1)), "✗ 1");
+        assert_eq!(exit_chip(None), "…");
+
+        assert_eq!(exit_chip_color(Some(0)), theme::GREEN);
+        assert_eq!(exit_chip_color(Some(2)), theme::RED);
+        assert_eq!(exit_chip_color(None), theme::AMBER);
+    }
+
+    #[test]
+    fn copy_command_is_only_offered_when_known() {
+        assert_eq!(copyable_command(None), None);
+        assert_eq!(copyable_command(Some("   ")), None);
+        assert_eq!(copyable_command(Some("git status")), Some("git status"));
+    }
+
+    #[test]
+    fn command_end_annotates_the_last_terminal_block() {
+        let mut chat = vec![
+            ChatMessage::user("false"),
+            ChatMessage::terminal("salida anterior"),
+            ChatMessage::system("aviso"),
+            ChatMessage::terminal("salida actual"),
+        ];
+
+        apply_block_metadata(&mut chat, Osc133Event::CommandEnd { exit_code: Some(1) });
+
+        assert_eq!(chat[1].exit_code, None, "un bloque antiguo no se toca");
+        assert_eq!(chat[3].exit_code, Some(1));
+
+        // Prompt markers never erase the reported status.
+        apply_block_metadata(&mut chat, Osc133Event::PromptEnd);
+        apply_block_metadata(&mut chat, Osc133Event::CommandStart);
+        assert_eq!(chat[3].exit_code, Some(1));
+    }
+
+    #[test]
+    fn command_end_without_an_exit_code_keeps_the_block_unknown() {
+        let mut chat = vec![ChatMessage::terminal("salida")];
+
+        apply_block_metadata(&mut chat, Osc133Event::CommandEnd { exit_code: None });
+
+        assert_eq!(chat[0].exit_code, None);
     }
 
     #[test]
