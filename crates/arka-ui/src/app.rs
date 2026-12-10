@@ -170,6 +170,7 @@ struct ForwardsPanel {
     host_id: HostId,
     host_name: String,
     rules: Vec<ActiveForward>,
+    remote: bool,
     bind_port: String,
     target_host: String,
     target_port: String,
@@ -1325,6 +1326,7 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
 /// the network by accident; ports must fit in `u16` and the target host cannot
 /// be empty or contain NUL bytes.
 fn parse_forward_form(
+    remote: bool,
     bind_port: &str,
     target_host: &str,
     target_port: &str,
@@ -1350,12 +1352,21 @@ fn parse_forward_form(
     if target_host.contains('\0') {
         return Err("El host de destino no puede contener bytes nulos.".to_owned());
     }
-    Ok(ForwardRule::Local {
-        bind: "127.0.0.1".to_owned(),
-        bind_port,
-        target_host: target_host.to_owned(),
-        target_port,
-    })
+    if remote {
+        Ok(ForwardRule::Remote {
+            bind: "127.0.0.1".to_owned(),
+            bind_port,
+            target_host: target_host.to_owned(),
+            target_port,
+        })
+    } else {
+        Ok(ForwardRule::Local {
+            bind: "127.0.0.1".to_owned(),
+            bind_port,
+            target_host: target_host.to_owned(),
+            target_port,
+        })
+    }
 }
 
 /// Message shown for a remote (`-R`) rule, which this build does not support.
@@ -1384,12 +1395,9 @@ impl ArkaApp {
         let metrics_interval_seconds = runtime.config.metrics_interval_seconds;
         let application = runtime.application;
         let profiles = application.query(ListProfiles).unwrap_or_default();
-        let requested = active_from_settings
-            .as_deref()
-            .and_then(|id| id.parse::<ProfileId>().ok());
-        let mut active_profile = requested.filter(|id| {
-            profiles.iter().any(|profile| profile.id == id.to_string())
-        });
+        let requested = active_from_settings.as_deref().and_then(|id| id.parse::<ProfileId>().ok());
+        let mut active_profile =
+            requested.filter(|id| profiles.iter().any(|profile| profile.id == id.to_string()));
         if active_profile.is_none() {
             active_profile = profiles.first().and_then(|profile| profile.id.parse().ok());
         }
@@ -3973,6 +3981,7 @@ impl ArkaApp {
             host_id,
             host_name: host.name.clone(),
             rules: Vec::new(),
+            remote: false,
             bind_port: String::new(),
             target_host: String::new(),
             target_port: String::new(),
@@ -3995,14 +4004,18 @@ impl ArkaApp {
 
     /// Validates the form and starts one local rule on the shared transport.
     fn start_forward(&mut self, panel: &mut ForwardsPanel) {
-        let rule =
-            match parse_forward_form(&panel.bind_port, &panel.target_host, &panel.target_port) {
-                Ok(rule) => rule,
-                Err(message) => {
-                    panel.error = Some(message);
-                    return;
-                }
-            };
+        let rule = match parse_forward_form(
+            panel.remote,
+            &panel.bind_port,
+            &panel.target_host,
+            &panel.target_port,
+        ) {
+            Ok(rule) => rule,
+            Err(message) => {
+                panel.error = Some(message);
+                return;
+            }
+        };
         match self.application.dispatch(ForwardStart { host_id: panel.host_id, rule }) {
             Ok(_) => {
                 panel.error = None;
@@ -4087,10 +4100,10 @@ impl ArkaApp {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Nueva regla").small().color(self.theme.muted));
                 ui.horizontal(|ui| {
-                    let mut local = true;
-                    ui.selectable_value(&mut local, true, "Local");
-                    let remote = ui.add_enabled(false, egui::Button::new("Remoto"));
-                    remote.on_disabled_hover_text("no soportado todavía");
+                    let mut remote = panel.remote;
+                    ui.selectable_value(&mut remote, false, "Local (-L)");
+                    ui.selectable_value(&mut remote, true, "Remoto (-R)");
+                    panel.remote = remote;
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -4120,9 +4133,13 @@ impl ArkaApp {
                     });
                 });
                 ui.label(
-                    RichText::new("La escucha local se fija en 127.0.0.1.")
-                        .small()
-                        .color(self.theme.muted),
+                    RichText::new(if panel.remote {
+                        "El servidor escucha en 127.0.0.1 y conecta al destino local."
+                    } else {
+                        "La escucha local se fija en 127.0.0.1."
+                    })
+                    .small()
+                    .color(self.theme.muted),
                 );
                 if let Some(error) = &panel.error {
                     ui.add_space(4.0);
@@ -5472,7 +5489,8 @@ impl ArkaApp {
             theme::apply(ctx, &self.theme);
             match theme::UiSettings::from_theme(self.theme)
                 .with_active_profile(self.active_profile.map(|id| id.to_string()))
-                .save(&self.data_dir) {
+                .save(&self.data_dir)
+            {
                 Ok(()) => self.info("Apariencia actualizada."),
                 Err(error) => self.error(format!("No se pudo guardar la apariencia: {error}")),
             }
@@ -7215,7 +7233,7 @@ mod tests {
 
     #[test]
     fn local_forward_form_builds_a_loopback_rule() {
-        let rule = parse_forward_form("8080", "db.internal", "5432").expect("regla válida");
+        let rule = parse_forward_form(false, "8080", "db.internal", "5432").expect("regla válida");
         assert_eq!(
             rule,
             ForwardRule::Local {
@@ -7229,7 +7247,8 @@ mod tests {
 
     #[test]
     fn local_forward_form_trims_whitespace() {
-        let rule = parse_forward_form(" 8080 ", " db.internal ", " 5432 ").expect("regla válida");
+        let rule =
+            parse_forward_form(false, " 8080 ", " db.internal ", " 5432 ").expect("regla válida");
         assert_eq!(rule.bind_port(), 8080);
         assert_eq!(rule.target_host(), "db.internal");
         assert_eq!(rule.target_port(), 5432);
@@ -7237,25 +7256,36 @@ mod tests {
 
     #[test]
     fn local_forward_form_rejects_port_zero() {
-        assert!(parse_forward_form("0", "db.internal", "5432").is_err(), "puerto local 0");
-        assert!(parse_forward_form("8080", "db.internal", "0").is_err(), "puerto destino 0");
+        assert!(parse_forward_form(false, "0", "db.internal", "5432").is_err(), "puerto local 0");
+        assert!(parse_forward_form(false, "8080", "db.internal", "0").is_err(), "puerto destino 0");
     }
 
     #[test]
     fn local_forward_form_rejects_non_numeric_ports() {
-        assert!(parse_forward_form("http", "db.internal", "5432").is_err(), "local no numérico");
-        assert!(parse_forward_form("8080", "db.internal", "db").is_err(), "destino no numérico");
+        assert!(
+            parse_forward_form(false, "http", "db.internal", "5432").is_err(),
+            "local no numérico"
+        );
+        let remote = parse_forward_form(true, "9000", "127.0.0.1", "3000").expect("remoto válido");
+        assert!(matches!(remote, ForwardRule::Remote { .. }));
+        assert!(
+            parse_forward_form(false, "8080", "db.internal", "db").is_err(),
+            "destino no numérico"
+        );
     }
 
     #[test]
     fn local_forward_form_rejects_out_of_range_ports() {
-        assert!(parse_forward_form("65536", "db.internal", "5432").is_err(), "local fuera");
-        assert!(parse_forward_form("8080", "db.internal", "70000").is_err(), "destino fuera");
+        assert!(parse_forward_form(false, "65536", "db.internal", "5432").is_err(), "local fuera");
+        assert!(
+            parse_forward_form(false, "8080", "db.internal", "70000").is_err(),
+            "destino fuera"
+        );
     }
 
     #[test]
     fn local_forward_form_rejects_an_empty_target_host() {
-        assert!(parse_forward_form("8080", "   ", "5432").is_err(), "host vacío");
+        assert!(parse_forward_form(false, "8080", "   ", "5432").is_err(), "host vacío");
     }
 
     #[test]
