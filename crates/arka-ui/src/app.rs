@@ -17,7 +17,7 @@ use arka_application::{
     GitUnstage, GitWorktree, GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostView,
     ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace, ListHosts,
     ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile, SetFavoriteHost, SnippetView,
-    UpdateHost, UpdateProfileAvatar,
+    UpdateHost, UpdateProfileAvatar, WriteToSession,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{
@@ -105,6 +105,8 @@ pub struct ArkaApp {
     exec_only: Option<ExecOnlyPanel>,
     /// Multi-host dashboard modal (ARK-312).
     dashboard: bool,
+    /// Broadcast composer and tab selection (ARK-223).
+    broadcast: Option<BroadcastState>,
     palette: Option<PaletteState>,
     /// Last snapshot written to `tabs.json`, to avoid rewriting every frame.
     last_tabs_snapshot: String,
@@ -115,6 +117,14 @@ struct Toast {
     text: String,
     error: bool,
     born: Instant,
+}
+
+/// Ephemeral state of the broadcast modal (ARK-223). No tab starts selected:
+/// sending input to several shells must always be deliberate.
+#[derive(Debug, Default)]
+struct BroadcastState {
+    selected: BTreeSet<usize>,
+    command: String,
 }
 
 /// One keyboard-interactive challenge waiting for the user (ARK-225).
@@ -417,6 +427,7 @@ enum PaletteAction {
     RefreshGit,
     OpenChanges,
     Dashboard,
+    Broadcast,
 }
 
 impl PaletteAction {
@@ -437,6 +448,7 @@ impl PaletteAction {
             Self::RefreshGit => "Refrescar git".to_owned(),
             Self::OpenChanges => "Abrir cambios".to_owned(),
             Self::Dashboard => "Dashboard de hosts".to_owned(),
+            Self::Broadcast => "Broadcast a pestañas".to_owned(),
         }
     }
 }
@@ -449,6 +461,110 @@ fn filter_actions(query: &str, actions: &[PaletteAction]) -> Vec<PaletteAction> 
         .filter(|action| needle.is_empty() || action.label().to_lowercase().contains(&needle))
         .cloned()
         .collect()
+}
+
+/// Selected tabs that can receive a broadcast, plus one Spanish warning per
+/// selected tab that cannot because its channel is not connected.
+fn broadcast_targets(tabs: &[SessionTab], selected: &BTreeSet<usize>) -> (Vec<usize>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut warnings = Vec::new();
+    for index in selected {
+        let Some(tab) = tabs.get(*index) else {
+            continue;
+        };
+        if tab.status == TabStatus::Connected {
+            targets.push(*index);
+        } else {
+            warnings.push(format!(
+                "«{}» está {}; no recibirá el comando.",
+                tab.title,
+                tab.status.label()
+            ));
+        }
+    }
+    (targets, warnings)
+}
+
+/// Normalizes a broadcast command to exactly one trailing carriage return.
+/// Blank commands yield `None`; internal newlines are left untouched because
+/// the user may deliberately broadcast a multi-line command.
+fn broadcast_payload(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let command = trimmed.trim_end_matches(['\r', '\n']);
+    (!command.is_empty()).then(|| format!("{command}\r"))
+}
+
+/// Joins the dropped files that can be safely pasted into a shell composer.
+///
+/// Paths are shell-quoted with single quotes when needed, non-UTF8 or
+/// control-character paths are rejected, and the result is capped by count and
+/// byte length. This only inserts local paths: no upload happens.
+fn attachment_insertion(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter_map(|path| attachment_token(path))
+        .take(MAX_ATTACHMENTS)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn attachment_token(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.is_empty() || text.len() > MAX_ATTACHMENT_PATH_LEN {
+        return None;
+    }
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(shell_quote(text))
+}
+
+/// Quotes a path only when the shell would otherwise split or interpret it.
+fn shell_quote(text: &str) -> String {
+    if !text.chars().any(needs_shell_quoting) {
+        return text.to_owned();
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn needs_shell_quoting(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"'
+                | '\\'
+                | '$'
+                | '`'
+                | '!'
+                | '&'
+                | ';'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '~'
+        )
 }
 
 /// What the git panel should inspect: a local path or a remote working copy.
@@ -726,6 +842,12 @@ fn move_tab<T>(tabs: &mut Vec<T>, from: usize, to: usize) -> bool {
 const TABS_FILE: &str = "tabs.json";
 /// Opening more shells than this at startup would be hostile, so restore caps.
 const MAX_RESTORE_TABS: usize = 20;
+/// A drop of more files than this is truncated instead of flooding the composer.
+const MAX_ATTACHMENTS: usize = 20;
+/// Paths longer than this are rejected: they are almost always mistakes.
+const MAX_ATTACHMENT_PATH_LEN: usize = 4096;
+/// Inserted by «Adjuntar» so the user sees the expected shape of a dropped path.
+const ATTACHMENT_PLACEHOLDER: &str = "ruta/al/archivo";
 
 /// Minimal, secret-free description of a tab for `tabs.json`.
 ///
@@ -1303,6 +1425,7 @@ impl ArkaApp {
             forwards: None,
             exec_only: None,
             dashboard: false,
+            broadcast: None,
             palette: None,
             last_tabs_snapshot: String::new(),
             toast: None,
@@ -2072,6 +2195,112 @@ impl ArkaApp {
             Some(PaletteState { query: String::new(), selected: 0, focus_requested: false });
     }
 
+    /// Opens the broadcast composer with no tab selected (ARK-223).
+    fn open_broadcast(&mut self) {
+        if self.tabs.is_empty() {
+            self.info("Abre al menos una pestaña para usar broadcast.");
+            return;
+        }
+        self.broadcast = Some(BroadcastState::default());
+    }
+
+    /// Sends one command to every selected, writable tab and reports the
+    /// outcome in a toast. Tabs that are not connected are skipped instead of
+    /// being written to with a channel that cannot accept input.
+    fn send_broadcast(&mut self, broadcast: &BroadcastState) {
+        let Some(payload) = broadcast_payload(&broadcast.command) else {
+            self.error("Escribe un comando para enviar.");
+            return;
+        };
+        let (targets, warnings) = broadcast_targets(&self.tabs, &broadcast.selected);
+        if targets.is_empty() {
+            let detail = if warnings.is_empty() {
+                "Selecciona al menos una pestaña conectada.".to_owned()
+            } else {
+                warnings.join(" ")
+            };
+            self.error(format!("No se envió el comando. {detail}"));
+            return;
+        }
+        let ids: Vec<_> =
+            targets.iter().filter_map(|index| self.tabs.get(*index).map(|tab| tab.id)).collect();
+        let mut sent = 0usize;
+        let mut failed = 0usize;
+        for session_id in ids {
+            match self
+                .application
+                .dispatch(WriteToSession { session_id, data: payload.clone().into_bytes() })
+            {
+                Ok(()) => sent += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        let plurals = if sent == 1 { "" } else { "s" };
+        let mut text = format!("Comando enviado a {sent} pestaña{plurals}");
+        if failed > 0 {
+            text.push_str(&format!("; {failed} falló"));
+        }
+        if !warnings.is_empty() {
+            text.push_str(&format!(". {}", warnings.join(" ")));
+        } else {
+            text.push('.');
+        }
+        if failed > 0 || !warnings.is_empty() {
+            self.error(text);
+        } else {
+            self.info(text);
+        }
+    }
+
+    /// Appends text to the composer of the tab that owns input. Returns `None`
+    /// when no tab is open.
+    fn append_to_composer(&mut self, text: &str) -> Option<usize> {
+        let index = self.focused_tab()?;
+        if let Some(tab) = self.tabs.get_mut(index) {
+            append_snippet(&mut tab.input, text);
+        }
+        Some(index)
+    }
+
+    /// Inserts a placeholder path and explains how drag-and-drop works
+    /// (ARK-510). Nothing is uploaded: only a local path is written.
+    fn attach_placeholder(&mut self) {
+        let insertion = attachment_insertion(&[PathBuf::from(ATTACHMENT_PLACEHOLDER)]);
+        match self.append_to_composer(&insertion) {
+            Some(_) => self.info(
+                "Arrastra archivos a la ventana para insertar su ruta en el composer. No se suben.",
+            ),
+            None => self.info(
+                "Abre una pestaña para adjuntar. También puedes arrastrar archivos a la ventana.",
+            ),
+        }
+    }
+
+    /// Turns files dropped anywhere on the window into quoted paths in the
+    /// focused composer. Non-UTF8, empty and control-heavy paths are skipped.
+    fn insert_attachments(&mut self, paths: &[PathBuf]) {
+        let insertion = attachment_insertion(paths);
+        if insertion.is_empty() {
+            self.error(
+                "No se adjuntó ninguna ruta: están vacías, no son UTF-8 o son demasiado largas.",
+            );
+            return;
+        }
+        match self.append_to_composer(&insertion) {
+            Some(_) => self.info("Ruta insertada en el composer. Los archivos no se suben."),
+            None => self.info("Abre una pestaña para insertar la ruta adjunta."),
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = ctx.input(|input| {
+            input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect()
+        });
+        if !paths.is_empty() {
+            self.insert_attachments(&paths);
+        }
+    }
+
     /// Actions offered by the palette: static commands plus one per host.
     fn palette_actions(&self) -> Vec<PaletteAction> {
         let mut actions = vec![PaletteAction::NewLocal];
@@ -2101,6 +2330,7 @@ impl ArkaApp {
             PaletteAction::RefreshGit,
             PaletteAction::OpenChanges,
             PaletteAction::Dashboard,
+            PaletteAction::Broadcast,
         ]);
         actions
     }
@@ -2197,6 +2427,7 @@ impl ArkaApp {
                     None => self.info("No hay repositorio git para abrir cambios."),
                 }
             }
+            PaletteAction::Broadcast => self.open_broadcast(),
         }
     }
 
@@ -2235,6 +2466,79 @@ impl ArkaApp {
         }
         if save_tabs(&self.data_dir, &snapshots).is_ok() {
             self.last_tabs_snapshot = rendered;
+        }
+    }
+
+    /// Broadcast modal (ARK-223): pick tabs, type one command, send it.
+    fn render_broadcast(&mut self, ctx: &egui::Context) {
+        let Some(mut broadcast) = self.broadcast.take() else {
+            return;
+        };
+        let mut close = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let mut send = false;
+        egui::Window::new("Broadcast a pestañas")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(540.0)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Envía el mismo comando a las pestañas seleccionadas.")
+                        .small()
+                        .color(self.theme.muted),
+                );
+                if self.tabs.is_empty() {
+                    ui.label("No hay pestañas abiertas.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for (index, tab) in self.tabs.iter().enumerate() {
+                            let mut checked = broadcast.selected.contains(&index);
+                            let label = format!("{} · {}", tab.title, tab.status.label());
+                            if ui.checkbox(&mut checked, label).changed() {
+                                if checked {
+                                    broadcast.selected.insert(index);
+                                } else {
+                                    broadcast.selected.remove(&index);
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut broadcast.command)
+                        .hint_text("Comando a enviar…")
+                        .desired_width(f32::INFINITY),
+                );
+                let (targets, warnings) = broadcast_targets(&self.tabs, &broadcast.selected);
+                for warning in &warnings {
+                    ui.label(RichText::new(warning).small().color(self.theme.amber));
+                }
+                let ready = broadcast_payload(&broadcast.command).is_some();
+                let total = broadcast.selected.len();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !targets.is_empty() && ready,
+                            egui::Button::new(format!("Enviar a {total}")),
+                        )
+                        .clicked()
+                    {
+                        send = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if send {
+            close = true;
+            self.send_broadcast(&broadcast);
+        }
+        if close {
+            self.broadcast = None;
+        } else {
+            self.broadcast = Some(broadcast);
         }
     }
 
@@ -2394,6 +2698,22 @@ impl ArkaApp {
                 .clicked()
             {
                 self.open_palette();
+            }
+            if ui
+                .button("Broadcast")
+                .on_hover_text("Enviar un comando a varias pestañas")
+                .clicked()
+            {
+                self.open_broadcast();
+            }
+            if ui
+                .button("Adjuntar")
+                .on_hover_text(
+                    "Arrastra archivos a la ventana; se inserta su ruta en el composer. No se suben.",
+                )
+                .clicked()
+            {
+                self.attach_placeholder();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let profile = self.profile.clone();
@@ -3416,6 +3736,7 @@ impl ArkaApp {
         self.render_sftp(ctx);
         self.render_forwards(ctx);
         self.render_profile_import_confirm(ctx);
+        self.render_broadcast(ctx);
         self.render_palette(ctx);
         self.render_exec_only(ctx);
         self.render_dashboard(ctx);
@@ -5266,6 +5587,7 @@ impl eframe::App for ArkaApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_dropped_files(&ctx);
         self.poll_host_key_prompts();
         self.poll_auth_prompts();
         if self.profile.is_some() {
@@ -6780,5 +7102,84 @@ mod tests {
         assert_eq!(rows[0].0.name, "Beta");
         assert_eq!(rows[1].0.name, "Alpha");
         assert!(rows[2].1.is_none(), "sin datos al final");
+    }
+
+    #[test]
+    fn broadcast_payload_rejects_blank_commands() {
+        assert_eq!(broadcast_payload(""), None);
+        assert_eq!(broadcast_payload("   \r\n"), None);
+    }
+
+    #[test]
+    fn broadcast_payload_adds_exactly_one_trailing_carriage_return() {
+        assert_eq!(broadcast_payload("ls -la").as_deref(), Some("ls -la\r"));
+        assert_eq!(broadcast_payload("ls -la\r\n\n").as_deref(), Some("ls -la\r"));
+        assert_eq!(broadcast_payload("  uptime  ").as_deref(), Some("uptime\r"));
+    }
+
+    #[test]
+    fn broadcast_targets_include_only_connected_tabs_and_warn_on_the_rest() {
+        let mut connected = tab(None, None);
+        connected.title = "local".into();
+        connected.status = TabStatus::Connected;
+        let mut reconnecting = tab(None, None);
+        reconnecting.title = "remota".into();
+        reconnecting.status = TabStatus::Reconnecting;
+        let mut closed = tab(None, None);
+        closed.title = "vieja".into();
+        closed.status = TabStatus::Closed;
+        let tabs = vec![connected, reconnecting, closed];
+        let selected = BTreeSet::from([0, 1, 2, 9]);
+        let (targets, warnings) = broadcast_targets(&tabs, &selected);
+        assert_eq!(targets, vec![0]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("remota"));
+        assert!(warnings[0].contains("reconectando"));
+        assert!(warnings[1].contains("vieja"));
+        assert!(warnings[1].contains("cerrada"));
+    }
+
+    #[test]
+    fn attachment_insertion_leaves_plain_paths_unquoted() {
+        assert_eq!(attachment_insertion(&[PathBuf::from("/tmp/a.txt")]), "/tmp/a.txt");
+    }
+
+    #[test]
+    fn attachment_insertion_quotes_paths_with_spaces_and_quotes() {
+        assert_eq!(
+            attachment_insertion(&[PathBuf::from("/tmp/my file.txt")]),
+            "'/tmp/my file.txt'"
+        );
+        assert_eq!(attachment_insertion(&[PathBuf::from("/tmp/it's.txt")]), "'/tmp/it'\\''s.txt'");
+    }
+
+    #[test]
+    fn attachment_insertion_rejects_empty_nul_and_control_paths() {
+        assert_eq!(attachment_insertion(&[]), "");
+        assert_eq!(attachment_insertion(&[PathBuf::from("")]), "");
+        assert_eq!(attachment_insertion(&[PathBuf::from("line\nbreak")]), "");
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            let nul = PathBuf::from(OsString::from_vec(b"nul\0byte".to_vec()));
+            assert_eq!(attachment_insertion(&[nul]), "");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_insertion_rejects_non_utf8_paths() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let invalid = PathBuf::from(OsString::from_vec(vec![0xff, 0xfe]));
+        assert_eq!(attachment_insertion(&[invalid]), "");
+    }
+
+    #[test]
+    fn attachment_insertion_caps_count_and_path_length() {
+        let paths: Vec<PathBuf> =
+            (0..MAX_ATTACHMENTS + 5).map(|index| PathBuf::from(format!("/tmp/{index}"))).collect();
+        assert_eq!(attachment_insertion(&paths).split(' ').count(), MAX_ATTACHMENTS);
+        let long = PathBuf::from("a".repeat(MAX_ATTACHMENT_PATH_LEN + 1));
+        assert_eq!(attachment_insertion(&[long]), "");
     }
 }
