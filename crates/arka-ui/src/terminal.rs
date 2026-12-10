@@ -114,6 +114,26 @@ pub const COLLAPSE_MAX_LINES: usize = 20;
 /// A block of chat output longer than this many characters starts collapsed.
 pub const COLLAPSE_MAX_CHARS: usize = 4_000;
 
+/// Upper bound of scrollback matches kept for navigation.
+///
+/// The transcript is capped at 120 000 bytes, so a short query such as `a`
+/// could otherwise yield tens of thousands of ranges and make navigation and
+/// painting pathological. Scanning stops at this many matches; the search bar
+/// reports the truncation with a `(límite)` suffix.
+pub const MAX_SEARCH_MATCHES: usize = 500;
+
+/// One occurrence of the search query inside a chat message.
+///
+/// `start` and `end` are char offsets (not bytes), so the range can be applied
+/// to text with multibyte characters without splitting a glyph. The range is
+/// half-open: `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub message: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// How long the “¿Seguro?” guard stays armed for a destructive re-run.
 pub const RERUN_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
@@ -308,6 +328,17 @@ pub struct SessionTab {
     pub raw_mode: bool,
     pub search: String,
     pub search_open: bool,
+    /// Whether the scrollback search distinguishes upper and lower case.
+    search_case_sensitive: bool,
+    /// Matches of the current query, recomputed whenever the chat or the query
+    /// changes and capped at [`MAX_SEARCH_MATCHES`].
+    search_matches: Vec<SearchMatch>,
+    /// Index into `search_matches` of the match the user is navigating.
+    search_current: Option<usize>,
+    /// Ask the next chat render to scroll the active match into view.
+    search_scroll: bool,
+    /// Ask the next search render to focus the query field.
+    search_focus: bool,
     pub alternate_hint: bool,
     /// A BEL rang since the last time the UI acknowledged it.
     pub bell: bool,
@@ -356,6 +387,11 @@ impl SessionTab {
             raw_mode: false,
             search: String::new(),
             search_open: false,
+            search_case_sensitive: false,
+            search_matches: Vec::new(),
+            search_current: None,
+            search_scroll: false,
+            search_focus: false,
             alternate_hint: false,
             bell: false,
             cwd: None,
@@ -624,16 +660,70 @@ impl SessionTab {
                 }
                 if ui
                     .selectable_label(self.search_open, "Buscar")
-                    .on_hover_text("Filtrar los mensajes del chat")
+                    .on_hover_text("Buscar en la conversación (Ctrl+F)")
                     .clicked()
                 {
-                    self.search_open = !self.search_open;
                     if self.search_open {
-                        self.raw_mode = false;
+                        self.close_search();
+                    } else {
+                        self.open_search();
                     }
                 }
             });
+            // Ctrl+F opens the search only in chat mode: in raw mode the same
+            // chord is forwarded to the remote shell as ^F (see `key_bytes`).
+            if !self.raw_mode && ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
+                self.open_search();
+            }
         });
+    }
+
+    fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_focus = true;
+        self.raw_mode = false;
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search.clear();
+        self.search_matches.clear();
+        self.search_current = None;
+        self.search_scroll = false;
+    }
+
+    /// Recomputes the matches of the current query.
+    ///
+    /// It runs once per chat frame and stops at [`MAX_SEARCH_MATCHES`], so the
+    /// cost is bounded even with a very large transcript. `search_current` is
+    /// preserved by value (not by index) so incoming output does not move the
+    /// selection under the user; if the active match disappears the first one
+    /// becomes active.
+    fn refresh_search(&mut self) {
+        if !self.search_open || self.search.trim().is_empty() {
+            self.search_matches.clear();
+            self.search_current = None;
+            return;
+        }
+        let previous =
+            self.search_current.and_then(|index| self.search_matches.get(index)).copied();
+        let matches = find_matches(&self.chat, &self.search, self.search_case_sensitive);
+        let current = match previous {
+            Some(previous) => matches
+                .iter()
+                .position(|candidate| *candidate == previous)
+                .or_else(|| (!matches.is_empty()).then_some(0)),
+            None => (!matches.is_empty()).then_some(0),
+        };
+        if current != self.search_current {
+            self.search_scroll = true;
+        }
+        self.search_matches = matches;
+        self.search_current = current;
+    }
+
+    fn current_match(&self) -> Option<SearchMatch> {
+        self.search_current.and_then(|index| self.search_matches.get(index)).copied()
     }
 
     /// Subtle trust chip with the accepted host key, plus a tooltip that lists
@@ -665,7 +755,11 @@ impl SessionTab {
         accent: Color32,
     ) {
         self.render_alternate_hint(ui);
+        self.refresh_search();
         self.render_search(ui);
+        let active = self.current_match();
+        let active_message = active.map(|found| found.message);
+        let scroll_requested = std::mem::take(&mut self.search_scroll);
         let now = Instant::now();
         if self.rerun_confirm.as_ref().is_some_and(|pending| now > pending.expires) {
             self.rerun_confirm = None;
@@ -675,23 +769,39 @@ impl SessionTab {
             ui.ctx().request_repaint_after(pending.expires.saturating_duration_since(now));
         }
         let pending = self.rerun_confirm.as_ref().map(|pending| pending.command.as_str());
-        let query = if self.search_open { self.search.as_str() } else { "" };
         let height = (ui.available_height() - 52.0).max(140.0);
         let mut actions = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt(("chat", self.id.to_string()))
             .max_height(height)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            // Sticking to the bottom would fight scrolling to an older match.
+            .stick_to_bottom(active.is_none())
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 for (index, message) in self.chat.iter().enumerate() {
-                    if message_matches(&message.text, query) {
-                        if let Some(action) =
-                            render_message(ui, message, index, profile, accent, pending)
-                        {
-                            actions.push(action);
-                        }
+                    let message_matches =
+                        self.search_matches.iter().filter(|found| found.message == index).count();
+                    let highlighted = active
+                        .filter(|found| found.message == index)
+                        .map(|found| (found.start, found.end));
+                    let rendered = ui.scope(|ui| {
+                        render_message(
+                            ui,
+                            message,
+                            index,
+                            profile,
+                            accent,
+                            pending,
+                            highlighted,
+                            message_matches,
+                        )
+                    });
+                    if let Some(action) = rendered.inner {
+                        actions.push(action);
+                    }
+                    if scroll_requested && active_message == Some(index) {
+                        rendered.response.scroll_to_me(Some(Align::Center));
                     }
                 }
                 ui.add_space(6.0);
@@ -728,34 +838,60 @@ impl SessionTab {
         if !self.search_open {
             return;
         }
-        let matches = self.match_count();
+        let mut previous = false;
+        let mut next = false;
+        let mut clear = false;
+        let mut close = false;
         egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(6).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Buscar").small().color(theme::MUTED));
-                let width = (ui.available_width() - 210.0).max(110.0);
-                ui.add_sized(
+                let width = (ui.available_width() - 330.0).max(110.0);
+                let response = ui.add_sized(
                     [width, 24.0],
-                    egui::TextEdit::singleline(&mut self.search).hint_text("Filtrar mensajes…"),
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Buscar en la conversación…"),
                 );
-                ui.label(
-                    RichText::new(format!("{matches} coincidencias")).small().color(theme::MUTED),
-                );
-                if ui.small_button("Limpiar").clicked() {
-                    self.search.clear();
+                if std::mem::take(&mut self.search_focus) {
+                    response.request_focus();
                 }
-                if ui.small_button("Cerrar").clicked() {
-                    self.search_open = false;
+                ui.checkbox(&mut self.search_case_sensitive, "Mayúsculas")
+                    .on_hover_text("Distinguir mayúsculas y minúsculas");
+                let status = if self.search.trim().is_empty() {
+                    "escribe para buscar".to_owned()
+                } else {
+                    search_status(self.search_current.unwrap_or(0), self.search_matches.len())
+                };
+                ui.label(RichText::new(status).small().color(theme::MUTED));
+                previous = ui.small_button("Anterior").clicked();
+                next = ui.small_button("Siguiente").clicked();
+                clear = ui.small_button("Limpiar").clicked();
+                close = ui.small_button("Cerrar").clicked();
+                if response.has_focus()
+                    && ui.input(|input| input.key_pressed(Key::Enter))
+                    && ui.input(|input| input.modifiers.shift)
+                {
+                    previous = true;
+                } else if response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    next = true;
                 }
             });
         });
         ui.add_space(4.0);
-        if ui.input(|input| input.key_pressed(Key::Escape)) {
-            self.search_open = false;
+        if clear {
+            self.search.clear();
+            self.search_matches.clear();
+            self.search_current = None;
         }
-    }
-
-    fn match_count(&self) -> usize {
-        self.chat.iter().filter(|message| message_matches(&message.text, &self.search)).count()
+        if next || previous {
+            if let Some(index) = stepped_match(self.search_current, self.search_matches.len(), next)
+            {
+                self.search_current = Some(index);
+                self.search_scroll = true;
+            }
+        }
+        if close || ui.input(|input| input.key_pressed(Key::Escape)) {
+            self.close_search();
+        }
     }
 
     fn render_alternate_hint(&mut self, ui: &mut Ui) {
@@ -1373,14 +1509,131 @@ pub fn selected_text(screen: &vt100::Screen, start: (u16, u16), end: (u16, u16))
     out
 }
 
-/// Whether a chat message should stay visible for the given search query.
+/// All occurrences of `query` across the chat, in reading order.
 ///
-/// Matching is trimmed, case-insensitive substring matching; an empty query
-/// matches every message.
+/// Matching is a plain substring search, not a regex. The query is trimmed;
+/// an empty or blank query returns no matches so the search bar never lights
+/// up the whole transcript. With `case_sensitive` false every char is compared
+/// through its Unicode lowercase form, which covers accents (`SESIÓN` matches
+/// `sesión`) but does not apply locale-specific folding. Ranges are char based
+/// and scanning stops at [`MAX_SEARCH_MATCHES`].
 #[must_use]
-pub fn message_matches(text: &str, query: &str) -> bool {
+pub fn find_matches(
+    messages: &[ChatMessage],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<SearchMatch> {
     let query = query.trim();
-    query.is_empty() || text.to_lowercase().contains(&query.to_lowercase())
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle: Vec<char> = query.chars().collect();
+    let mut matches = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        let haystack: Vec<char> = message.text.chars().collect();
+        if haystack.len() < needle.len() {
+            continue;
+        }
+        let mut start = 0;
+        while start + needle.len() <= haystack.len() {
+            let window = &haystack[start..start + needle.len()];
+            if window_matches(window, &needle, case_sensitive) {
+                matches.push(SearchMatch {
+                    message: message_index,
+                    start,
+                    end: start + needle.len(),
+                });
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    return matches;
+                }
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn window_matches(window: &[char], needle: &[char], case_sensitive: bool) -> bool {
+    window.iter().zip(needle).all(|(haystack, needle)| {
+        if case_sensitive {
+            haystack == needle
+        } else {
+            haystack.to_lowercase().eq(needle.to_lowercase())
+        }
+    })
+}
+
+/// Text of the search bar status: `"N de M"`, `"sin resultados"` with no
+/// matches, and a `(límite)` suffix once the cap was reached.
+#[must_use]
+pub fn search_status(current: usize, total: usize) -> String {
+    if total == 0 {
+        return "sin resultados".to_owned();
+    }
+    let position = current.min(total - 1) + 1;
+    if total >= MAX_SEARCH_MATCHES {
+        format!("{position} de {total} (límite)")
+    } else {
+        format!("{position} de {total}")
+    }
+}
+
+/// Next match index when moving forward or backward, wrapping at both ends.
+///
+/// With no active match a forward step starts at the first match and a
+/// backward step at the last one; `None` means there is nothing to navigate.
+#[must_use]
+pub fn stepped_match(current: Option<usize>, total: usize, forward: bool) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    Some(match current {
+        None if forward => 0,
+        None => total - 1,
+        Some(index) => {
+            let index = index.min(total - 1);
+            if forward {
+                (index + 1) % total
+            } else {
+                (index + total - 1) % total
+            }
+        }
+    })
+}
+
+/// Splits `text` into the pieces before, inside and after the active match.
+///
+/// `base` is the char offset of `text` inside the whole message, so the active
+/// range can span several segments (plain text and links). Every piece keeps
+/// its original order, which lets the renderer paint a background only on the
+/// matched run without touching copy, collapse or link handling.
+#[must_use]
+fn highlight_pieces(text: &str, base: usize, active: Option<(usize, usize)>) -> Vec<(&str, bool)> {
+    let Some((active_start, active_end)) = active else {
+        return vec![(text, false)];
+    };
+    let length = text.chars().count();
+    let from = active_start.max(base).saturating_sub(base);
+    let to = active_end.min(base + length).saturating_sub(base);
+    if from >= to {
+        return vec![(text, false)];
+    }
+    let byte_at = |char_index: usize| {
+        text.char_indices().nth(char_index).map_or(text.len(), |(byte, _)| byte)
+    };
+    let from_byte = byte_at(from);
+    let to_byte = byte_at(to);
+    let mut pieces = Vec::with_capacity(3);
+    if from_byte > 0 {
+        pieces.push((&text[..from_byte], false));
+    }
+    pieces.push((&text[from_byte..to_byte], true));
+    if to_byte < text.len() {
+        pieces.push((&text[to_byte..], false));
+    }
+    pieces
 }
 
 /// One piece of chat text: either plain text or an `http(s)` URL.
@@ -1568,6 +1821,7 @@ enum ChatAction {
     ToggleCollapse { index: usize },
 }
 
+#[allow(clippy::too_many_arguments)] // one flat call keeps the chat renderer readable
 fn render_message(
     ui: &mut Ui,
     message: &ChatMessage,
@@ -1575,13 +1829,26 @@ fn render_message(
     profile: Option<&ProfileView>,
     accent: Color32,
     pending_confirm: Option<&str>,
+    active_match: Option<(usize, usize)>,
+    match_count: usize,
 ) -> Option<ChatAction> {
+    let matched = match_count > 0;
     let mut action = None;
     match message.role {
         ChatRole::System => {
             ui.add_space(2.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(&message.text).small().italics().color(theme::MUTED));
+                let color = if matched { theme::AMBER } else { theme::MUTED };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (piece, highlighted) in highlight_pieces(&message.text, 0, active_match) {
+                        let mut text = RichText::new(piece).small().italics().color(color);
+                        if highlighted {
+                            text = text.background_color(active_match_fill());
+                        }
+                        ui.label(text);
+                    }
+                });
                 if ui.small_button("Copiar").clicked() {
                     ui.ctx().copy_text(message.text.clone());
                 }
@@ -1599,75 +1866,86 @@ fn render_message(
                     None => (None, "Tú"),
                 };
                 theme::avatar(ui, url, initials, accent, 26.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38))
+                let fill = if matched {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                } else {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
+                };
+                let mut frame = egui::Frame::new()
+                    .fill(fill)
                     .corner_radius(12)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_max_width((ui.available_width() * 0.72).max(160.0));
-                        ui.vertical(|ui| {
-                            render_linked_text(ui, &message.text, theme::TEXT);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Copiar").clicked() {
-                                    ui.ctx().copy_text(message.text.clone());
-                                }
-                                let label = if confirming { "¿Seguro?" } else { "Reejecutar" };
-                                let button = ui.small_button(label);
-                                let button = if confirming {
-                                    button.on_hover_text(
-                                        "Pulsa otra vez para confirmar el comando destructivo",
-                                    )
-                                } else {
-                                    button.on_hover_text("Enviar este comando otra vez al terminal")
-                                };
-                                if button.clicked() {
-                                    action =
-                                        Some(ChatAction::Rerun { command: command.to_owned() });
-                                }
-                            });
+                    .inner_margin(egui::Margin::same(10));
+                if matched {
+                    frame = frame.stroke(Stroke::new(1.0, match_outline()));
+                }
+                frame.show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() * 0.72).max(160.0));
+                    ui.vertical(|ui| {
+                        render_linked_text(ui, &message.text, theme::TEXT, active_match);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Copiar").clicked() {
+                                ui.ctx().copy_text(message.text.clone());
+                            }
+                            let label = if confirming { "¿Seguro?" } else { "Reejecutar" };
+                            let button = ui.small_button(label);
+                            let button = if confirming {
+                                button.on_hover_text(
+                                    "Pulsa otra vez para confirmar el comando destructivo",
+                                )
+                            } else {
+                                button.on_hover_text("Enviar este comando otra vez al terminal")
+                            };
+                            if button.clicked() {
+                                action = Some(ChatAction::Rerun { command: command.to_owned() });
+                            }
                         });
                     });
+                });
             });
         }
         ChatRole::Terminal => {
             let long = is_long_output(&message.text);
             ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
                 theme::avatar(ui, None, ">_", Color32::from_rgb(43, 51, 64), 26.0);
-                egui::Frame::new()
+                let mut frame = egui::Frame::new()
                     .fill(theme::CARD)
                     .corner_radius(12)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_max_width((ui.available_width() * 0.82).max(200.0));
-                        ui.vertical(|ui| {
-                            if long && message.collapsed {
-                                render_linked_text(
-                                    ui,
-                                    &collapsed_preview(&message.text),
-                                    theme::TEXT,
-                                );
-                            } else {
-                                render_linked_text(ui, &message.text, theme::TEXT);
+                    .inner_margin(egui::Margin::same(10));
+                if matched {
+                    frame = frame.stroke(Stroke::new(1.0, match_outline()));
+                }
+                frame.show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() * 0.82).max(200.0));
+                    ui.vertical(|ui| {
+                        if long && message.collapsed {
+                            render_linked_text(
+                                ui,
+                                &collapsed_preview(&message.text),
+                                theme::TEXT,
+                                active_match,
+                            );
+                        } else {
+                            render_linked_text(ui, &message.text, theme::TEXT, active_match);
+                        }
+                        ui.horizontal(|ui| {
+                            // Copy always takes the full block, never the
+                            // collapsed preview.
+                            if ui.small_button("Copiar").clicked() {
+                                ui.ctx().copy_text(message.text.clone());
                             }
-                            ui.horizontal(|ui| {
-                                // Copy always takes the full block, never the
-                                // collapsed preview.
-                                if ui.small_button("Copiar").clicked() {
-                                    ui.ctx().copy_text(message.text.clone());
+                            if long {
+                                let label = if message.collapsed {
+                                    expand_label(message.text.lines().count())
+                                } else {
+                                    "Ver menos".to_owned()
+                                };
+                                if ui.small_button(label).clicked() {
+                                    action = Some(ChatAction::ToggleCollapse { index });
                                 }
-                                if long {
-                                    let label = if message.collapsed {
-                                        expand_label(message.text.lines().count())
-                                    } else {
-                                        "Ver menos".to_owned()
-                                    };
-                                    if ui.small_button(label).clicked() {
-                                        action = Some(ChatAction::ToggleCollapse { index });
-                                    }
-                                }
-                            });
+                            }
                         });
                     });
+                });
             });
         }
     }
@@ -1675,41 +1953,82 @@ fn render_message(
     action
 }
 
+/// Background of the active match, translucent so the glyphs stay readable.
+fn active_match_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(theme::AMBER.r(), theme::AMBER.g(), theme::AMBER.b(), 90)
+}
+
+/// Outline that marks a message holding at least one match.
+fn match_outline() -> Color32 {
+    Color32::from_rgba_unmultiplied(theme::AMBER.r(), theme::AMBER.g(), theme::AMBER.b(), 130)
+}
+
 /// Renders monospace chat text, turning `http(s)` URLs into Ctrl+click links.
 ///
 /// Line breaks are kept by laying out one wrapped row per line. Opening needs
-/// Ctrl so a plain click cannot launch the browser by accident.
-fn render_linked_text(ui: &mut Ui, text: &str, color: Color32) {
+/// Ctrl so a plain click cannot launch the browser by accident. When
+/// `active_match` falls inside the text, its run gets a background highlight;
+/// links keep their style and click behaviour because only the visual run is
+/// split, never the URL itself.
+fn render_linked_text(
+    ui: &mut Ui,
+    text: &str,
+    color: Color32,
+    active_match: Option<(usize, usize)>,
+) {
     const SIZE: f32 = 13.0;
+    let link_color = ui.visuals().hyperlink_color;
     ui.spacing_mut().item_spacing.y = 0.0;
+    let mut line_start = 0usize;
     for line in text.split('\n') {
+        let line_length = line.chars().count();
         if line.is_empty() {
             ui.label(RichText::new(" ").monospace().size(SIZE).color(color));
-            continue;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for segment in split_links(line) {
-                match segment {
-                    LinkSegment::Text(text) => {
-                        ui.label(RichText::new(text).monospace().size(SIZE).color(color));
-                    }
-                    LinkSegment::Link(url) => {
-                        let link = RichText::new(&url)
-                            .monospace()
-                            .size(SIZE)
-                            .color(ui.visuals().hyperlink_color)
-                            .underline();
-                        let response = ui
-                            .add(egui::Label::new(link).sense(Sense::click()))
-                            .on_hover_text("Ctrl+clic para abrir en el navegador");
-                        if response.clicked() && ui.input(|input| input.modifiers.ctrl) {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mut segment_start = line_start;
+                for segment in split_links(line) {
+                    match segment {
+                        LinkSegment::Text(segment_text) => {
+                            for (piece, highlighted) in
+                                highlight_pieces(&segment_text, segment_start, active_match)
+                            {
+                                let mut rich =
+                                    RichText::new(piece).monospace().size(SIZE).color(color);
+                                if highlighted {
+                                    rich = rich.background_color(active_match_fill());
+                                }
+                                ui.label(rich);
+                            }
+                            segment_start += segment_text.chars().count();
+                        }
+                        LinkSegment::Link(url) => {
+                            for (piece, highlighted) in
+                                highlight_pieces(&url, segment_start, active_match)
+                            {
+                                let mut link = RichText::new(piece)
+                                    .monospace()
+                                    .size(SIZE)
+                                    .color(link_color)
+                                    .underline();
+                                if highlighted {
+                                    link = link.background_color(active_match_fill());
+                                }
+                                let response = ui
+                                    .add(egui::Label::new(link).sense(Sense::click()))
+                                    .on_hover_text("Ctrl+clic para abrir en el navegador");
+                                if response.clicked() && ui.input(|input| input.modifiers.ctrl) {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                                }
+                            }
+                            segment_start += url.chars().count();
                         }
                     }
                 }
-            }
-        });
+            });
+        }
+        line_start += line_length + 1;
     }
 }
 
@@ -1999,16 +2318,55 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_matches_every_message() {
-        assert!(message_matches("git status", ""));
-        assert!(message_matches("git status", "   "));
+    fn blank_queries_have_no_matches() {
+        let messages = vec![ChatMessage::user("git status")];
+        assert!(find_matches(&messages, "", false).is_empty());
+        assert!(find_matches(&messages, "   ", false).is_empty());
     }
 
     #[test]
-    fn search_is_case_insensitive_substring() {
-        assert!(message_matches("Git STATUS --short", "status"));
-        assert!(message_matches("Git STATUS --short", "  SHORT "));
-        assert!(!message_matches("git status", "commit"));
+    fn search_is_case_insensitive_substring_with_accents() {
+        let messages = vec![ChatMessage::system("Sesión lista")];
+        assert_eq!(find_matches(&messages, "SESIÓN", false).len(), 1);
+        assert!(find_matches(&messages, "sesión", true).is_empty());
+        assert_eq!(find_matches(&messages, "sesión", false).len(), 1);
+    }
+
+    #[test]
+    fn search_finds_every_occurrence_in_order() {
+        let messages =
+            vec![ChatMessage::user("git status"), ChatMessage::terminal("git status --short")];
+        let found = find_matches(&messages, "status", false);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], SearchMatch { message: 0, start: 4, end: 10 });
+        assert_eq!(found[1], SearchMatch { message: 1, start: 4, end: 10 });
+    }
+
+    #[test]
+    fn search_stops_at_the_match_cap() {
+        let messages = vec![ChatMessage::user("x".repeat(MAX_SEARCH_MATCHES + 50))];
+        assert_eq!(find_matches(&messages, "x", true).len(), MAX_SEARCH_MATCHES);
+    }
+
+    #[test]
+    fn search_status_and_navigation_wrap() {
+        assert_eq!(search_status(0, 0), "sin resultados");
+        assert_eq!(search_status(0, 3), "1 de 3");
+        assert_eq!(stepped_match(None, 3, true), Some(0));
+        assert_eq!(stepped_match(None, 3, false), Some(2));
+        assert_eq!(stepped_match(Some(2), 3, true), Some(0));
+        assert_eq!(stepped_match(Some(0), 3, false), Some(2));
+        assert_eq!(stepped_match(Some(0), 0, true), None);
+    }
+
+    #[test]
+    fn highlight_pieces_isolate_the_active_run() {
+        assert_eq!(highlight_pieces("hello", 0, None), vec![("hello", false)]);
+        assert_eq!(
+            highlight_pieces("hello", 0, Some((1, 3))),
+            vec![("h", false), ("el", true), ("lo", false)]
+        );
+        assert_eq!(highlight_pieces("llo", 2, Some((1, 4))), vec![("ll", true), ("o", false)]);
     }
 
     #[test]
