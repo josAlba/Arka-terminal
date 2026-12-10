@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     num::NonZeroU16,
     ops::Range,
     sync::{
@@ -677,6 +677,159 @@ pub fn is_destructive(command: &str) -> bool {
     DESTRUCTIVE.iter().any(|needle| lower.contains(needle))
 }
 
+/// Maximum CPU samples kept per tab: five minutes at the 2 s poll rate, with
+/// headroom for the manual «Actualizar ahora».
+pub const METRICS_HISTORY_CAP: usize = 300;
+
+/// Minimum time between two alerts of the same kind.
+pub const ALERT_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Compact min/avg/max summary of the CPU history.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistorySummary {
+    pub min: f32,
+    pub max: f32,
+    pub avg: f32,
+}
+
+/// Summarizes the finite CPU values. Empty (or all-invalid) input yields
+/// `None` so the panel can hide the row instead of showing `NaN`.
+#[must_use]
+pub fn history_summary(values: &[f32]) -> Option<HistorySummary> {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min = f32::MAX;
+    let mut max = f32::MIN;
+    for value in values.iter().copied().filter(|value| value.is_finite()) {
+        count += 1;
+        sum += f64::from(value);
+        min = min.min(value);
+        max = max.max(value);
+    }
+    (count > 0).then(|| HistorySummary { min, max, avg: (sum / count as f64) as f32 })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    Cpu,
+    Memory,
+    Load,
+    Disk,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub message: String,
+}
+
+impl Alert {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            AlertKind::Cpu => "CPU",
+            AlertKind::Memory => "RAM",
+            AlertKind::Load => "CARGA",
+            AlertKind::Disk => "DISCO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlertThresholds {
+    pub cpu_percent: f32,
+    pub memory_percent: f32,
+    /// Multiplier over the number of cores; the default (1.0) means load over
+    /// cores.
+    pub load_per_core: f64,
+    pub disk_percent: f32,
+    pub cooldown: Duration,
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self {
+            cpu_percent: 90.0,
+            memory_percent: 90.0,
+            load_per_core: 1.0,
+            disk_percent: 90.0,
+            cooldown: ALERT_COOLDOWN,
+        }
+    }
+}
+
+/// Evaluates the thresholds and returns only the alerts that are due.
+///
+/// `last_fired` is updated in place so a sustained threshold fires at most
+/// once per `thresholds.cooldown` (dedupe by [`AlertKind`]).
+#[must_use]
+pub fn evaluate_alerts(
+    sample: &ServerMetrics,
+    thresholds: &AlertThresholds,
+    last_fired: &mut HashMap<AlertKind, Instant>,
+) -> Vec<Alert> {
+    let now = Instant::now();
+    let mut alerts = Vec::new();
+    let mut consider = |kind: AlertKind, exceeded: bool, message: String| {
+        if !exceeded {
+            return;
+        }
+        if last_fired
+            .get(&kind)
+            .is_some_and(|fired| now.saturating_duration_since(*fired) < thresholds.cooldown)
+        {
+            return;
+        }
+        last_fired.insert(kind, now);
+        alerts.push(Alert { kind, message });
+    };
+
+    let cpu = sample.cpu_percent();
+    consider(
+        AlertKind::Cpu,
+        cpu > thresholds.cpu_percent,
+        format!("CPU al {cpu:.0}% (umbral {:.0}%)", thresholds.cpu_percent),
+    );
+
+    let memory = sample.memory_percent();
+    consider(
+        AlertKind::Memory,
+        memory > thresholds.memory_percent,
+        format!("RAM al {memory:.0}% (umbral {:.0}%)", thresholds.memory_percent),
+    );
+
+    if let Some(load) = sample.load_average() {
+        let cores = sample.per_core_cpu().len();
+        if cores > 0 {
+            let limit = cores as f64 * thresholds.load_per_core;
+            consider(
+                AlertKind::Load,
+                load[0] > limit,
+                format!("Carga {:.2} por encima de {} núcleo(s)", load[0], cores),
+            );
+        }
+    }
+
+    if let Some(disk) = sample.disk_percent() {
+        consider(
+            AlertKind::Disk,
+            disk > thresholds.disk_percent,
+            format!("Disco al {disk:.0}% (umbral {:.0}%)", thresholds.disk_percent),
+        );
+    }
+
+    alerts
+}
+
+/// Whether the tab may poll now.
+///
+/// `active` means visible (active tab or secondary pane); hidden tabs and an
+/// unfocused window keep the last sample and resume when focus returns.
+#[must_use]
+pub const fn should_poll(active: bool, window_focused: bool, interval_elapsed: bool) -> bool {
+    active && window_focused && interval_elapsed
+}
+
 #[derive(Default)]
 pub struct MetricsState {
     pub latest: Option<ServerMetrics>,
@@ -686,6 +839,9 @@ pub struct MetricsState {
     /// sparkline tooltip can label the samples.
     pub history_times: Vec<chrono::DateTime<chrono::Utc>>,
     pub pending: bool,
+    /// Most recent alert, shown as a banner for [`ALERT_COOLDOWN`].
+    pub last_alert: Option<(Alert, Instant)>,
+    alert_cooldowns: HashMap<AlertKind, Instant>,
     rx: Option<Receiver<Result<ServerMetrics, String>>>,
     last_poll: Option<Instant>,
 }
@@ -707,9 +863,14 @@ impl MetricsState {
         let captured_at = metrics.captured_at();
         self.history.push(metrics.cpu_percent());
         self.history_times.push(captured_at);
-        if self.history.len() > 60 {
+        while self.history.len() > METRICS_HISTORY_CAP {
             self.history.remove(0);
             self.history_times.remove(0);
+        }
+        let alerts =
+            evaluate_alerts(&metrics, &AlertThresholds::default(), &mut self.alert_cooldowns);
+        if let Some(alert) = alerts.into_iter().last() {
+            self.last_alert = Some((alert, Instant::now()));
         }
         self.latest = Some(metrics);
         self.error = None;
@@ -1498,6 +1659,8 @@ impl SessionTab {
     }
 
     pub fn poll_metrics(&mut self, app: &Arc<Application>, ctx: &egui::Context) {
+        let window_focused = ctx.input(|input| input.focused);
+        self.window_focused = window_focused;
         if let Some(rx) = self.metrics.rx.take() {
             match rx.try_recv() {
                 Ok(Ok(metrics)) => {
@@ -1522,7 +1685,11 @@ impl SessionTab {
             ctx.request_repaint_after(Duration::from_millis(80));
             return;
         }
-        if !self.status.is_active() || !self.metrics.is_due() {
+        // `self.active` means visible (active tab or secondary pane). Hidden or
+        // unfocused tabs keep their last sample and resume on focus.
+        if !self.status.is_active()
+            || !should_poll(self.active, window_focused, self.metrics.is_due())
+        {
             return;
         }
 
@@ -2359,7 +2526,60 @@ impl SessionTab {
             ui.add_space(6.0);
         }
 
+        if let Some((alert, born)) = &self.metrics.last_alert {
+            if born.elapsed() < ALERT_COOLDOWN {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        theme::AMBER.r(),
+                        theme::AMBER.g(),
+                        theme::AMBER.b(),
+                        30,
+                    ))
+                    .corner_radius(8)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Alerta · {} · {}",
+                                alert.label(),
+                                alert.message
+                            ))
+                            .small()
+                            .color(theme::AMBER),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
+        }
+
         if let Some(metrics) = self.metrics.latest.as_ref() {
+            if let Some(container) = metrics.container() {
+                let detail = match (
+                    metrics.container_memory_used_bytes(),
+                    metrics.container_memory_total_bytes(),
+                ) {
+                    (Some(used), Some(total)) => {
+                        format!(
+                            "{} / {} de cgroup",
+                            human_bytes_short(used),
+                            human_bytes_short(total)
+                        )
+                    }
+                    _ => "límites del contenedor".to_string(),
+                };
+                egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(8).show(
+                    ui,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("CONTENEDOR").small().color(theme::MUTED));
+                            ui.label(RichText::new(container).strong().small());
+                        });
+                        ui.label(RichText::new(detail).small().color(theme::MUTED));
+                    },
+                );
+                ui.add_space(6.0);
+            }
+
             metric_card(
                 ui,
                 "CPU",
@@ -2376,6 +2596,27 @@ impl SessionTab {
 
             if !metrics.per_core_cpu().is_empty() {
                 core_grid(ui, metrics.per_core_cpu());
+                ui.add_space(6.0);
+            }
+
+            if let Some(percent) = metrics.gpu_percent() {
+                let detail =
+                    match (metrics.gpu_memory_used_human(), metrics.gpu_memory_total_human()) {
+                        (Some(used), Some(total)) => format!("{used} / {total}"),
+                        _ => "sin memoria reportada".to_string(),
+                    };
+                metric_card(
+                    ui,
+                    "GPU",
+                    &format!("{percent:.0}%"),
+                    &detail,
+                    theme::load_color(percent),
+                );
+                ui.add(
+                    egui::ProgressBar::new(percent / 100.0)
+                        .desired_width(ui.available_width())
+                        .text(format!("{percent:.0}%")),
+                );
                 ui.add_space(6.0);
             }
 
@@ -2528,6 +2769,19 @@ impl SessionTab {
             );
 
             ui.add_space(10.0);
+            if let Some(summary) = history_summary(&self.metrics.history) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Historial").small().color(theme::MUTED));
+                    ui.label(
+                        RichText::new(format!(
+                            "mín {:.0}% · med {:.0}% · máx {:.0}%",
+                            summary.min, summary.avg, summary.max
+                        ))
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                });
+            }
             ui.label(RichText::new("CPU (últimas muestras)").small().color(theme::MUTED));
             sparkline(ui, &self.metrics.history, &self.metrics.history_times, accent);
         } else if self.metrics.pending {
@@ -3401,6 +3655,22 @@ fn render_linked_text(
             });
         }
         line_start += line_length + 1;
+    }
+}
+
+/// Compact binary byte formatting for the container chip.
+fn human_bytes_short(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -4436,6 +4706,108 @@ mod tests {
         assert!(should_notify(false, true, Some(0)));
         assert!(should_notify(true, false, Some(0)));
         assert!(should_notify(false, false, None));
+    }
+
+    fn metrics_sample(
+        cpu: f32,
+        memory_used: u64,
+        memory_total: u64,
+        load: [f64; 3],
+        cores: usize,
+    ) -> ServerMetrics {
+        ServerMetrics::new(
+            cpu,
+            memory_used,
+            memory_total,
+            Some(load),
+            None,
+            5.0,
+            chrono::Utc::now(),
+        )
+        .expect("muestra de prueba válida")
+        .with_per_core_cpu(vec![cpu; cores])
+        .expect("núcleos de prueba válidos")
+    }
+
+    #[test]
+    fn history_summary_reports_min_average_and_max() {
+        let summary = history_summary(&[10.0, 20.0, 60.0]).expect("hay muestras");
+        assert!((summary.min - 10.0).abs() < f32::EPSILON);
+        assert!((summary.avg - 30.0).abs() < 0.01);
+        assert!((summary.max - 60.0).abs() < f32::EPSILON);
+
+        assert_eq!(history_summary(&[]), None);
+        assert_eq!(history_summary(&[f32::NAN, f32::INFINITY]), None);
+    }
+
+    #[test]
+    fn alerts_trigger_only_above_the_thresholds() {
+        let thresholds = AlertThresholds::default();
+        let hot = metrics_sample(95.0, 95, 100, [3.0, 2.0, 1.0], 2)
+            .with_disk_usage(95, 100)
+            .expect("disco válido");
+        let mut last_fired = HashMap::new();
+        let alerts = evaluate_alerts(&hot, &thresholds, &mut last_fired);
+
+        assert_eq!(alerts.len(), 4, "CPU, RAM, carga y disco");
+        let kinds: HashSet<AlertKind> = alerts.iter().map(|alert| alert.kind).collect();
+        assert!(kinds.contains(&AlertKind::Cpu));
+        assert!(kinds.contains(&AlertKind::Memory));
+        assert!(kinds.contains(&AlertKind::Load));
+        assert!(kinds.contains(&AlertKind::Disk));
+
+        let cool = metrics_sample(10.0, 20, 100, [0.2, 0.2, 0.2], 2)
+            .with_disk_usage(10, 100)
+            .expect("disco válido");
+        assert!(evaluate_alerts(&cool, &thresholds, &mut HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn alerts_are_deduped_during_the_cooldown() {
+        let thresholds = AlertThresholds::default();
+        let hot = metrics_sample(95.0, 95, 100, [3.0, 2.0, 1.0], 2)
+            .with_disk_usage(95, 100)
+            .expect("disco válido");
+        let mut last_fired = HashMap::new();
+
+        assert_eq!(evaluate_alerts(&hot, &thresholds, &mut last_fired).len(), 4);
+        assert!(evaluate_alerts(&hot, &thresholds, &mut last_fired).is_empty());
+    }
+
+    #[test]
+    fn alerts_fire_again_once_the_cooldown_elapsed() {
+        let thresholds = AlertThresholds::default();
+        let hot = metrics_sample(95.0, 50, 100, [0.1, 0.1, 0.1], 2);
+        let mut last_fired = HashMap::new();
+
+        assert_eq!(evaluate_alerts(&hot, &thresholds, &mut last_fired).len(), 1);
+        assert!(evaluate_alerts(&hot, &thresholds, &mut last_fired).is_empty());
+
+        last_fired
+            .insert(AlertKind::Cpu, Instant::now() - (ALERT_COOLDOWN + Duration::from_secs(1)));
+        let alerts = evaluate_alerts(&hot, &thresholds, &mut last_fired);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, AlertKind::Cpu);
+    }
+
+    #[test]
+    fn polling_requires_visibility_focus_and_due_time() {
+        assert!(should_poll(true, true, true));
+        assert!(!should_poll(false, true, true), "pestaña oculta");
+        assert!(!should_poll(true, false, true), "ventana sin foco");
+        assert!(!should_poll(true, true, false), "todavía no toca");
+        assert!(!should_poll(false, false, false));
+    }
+
+    #[test]
+    fn metrics_history_is_bounded_to_the_cap() {
+        let mut state = MetricsState::new();
+        for _ in 0..(METRICS_HISTORY_CAP + 5) {
+            state.record(metrics_sample(10.0, 1, 2, [0.1, 0.1, 0.1], 1));
+        }
+
+        assert_eq!(state.history.len(), METRICS_HISTORY_CAP);
+        assert_eq!(state.history_times.len(), METRICS_HISTORY_CAP);
     }
 
     #[test]

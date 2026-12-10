@@ -21,6 +21,12 @@ pub enum MetricsError {
     TooManyProcesses,
     #[error("el uso de CPU de un proceso debe estar entre 0 y 100")]
     InvalidProcessCpu,
+    #[error("el uso de GPU debe estar entre 0 y 100")]
+    InvalidGpu,
+    #[error("la memoria usada de la GPU no puede superar la memoria total")]
+    InvalidGpuMemory,
+    #[error("la memoria usada del contenedor no puede superar su límite")]
+    InvalidContainerMemory,
 }
 
 /// One entry of the remote/local "top processes" list.
@@ -103,6 +109,24 @@ pub struct ServerMetrics {
     /// the target does not report process data.
     #[serde(default)]
     top_processes: Vec<TopProcess>,
+    /// NVIDIA GPU utilization, when `nvidia-smi` is available and reported a
+    /// usable value. `None` means the target does not expose GPU data; it is
+    /// never invented.
+    #[serde(default)]
+    gpu_percent: Option<f32>,
+    #[serde(default)]
+    gpu_memory_used_bytes: Option<u64>,
+    #[serde(default)]
+    gpu_memory_total_bytes: Option<u64>,
+    /// Container/runtime name when the sample comes from inside one
+    /// (`docker`, `podman` or `cgroup v2`). `None` for a plain host.
+    #[serde(default)]
+    container: Option<String>,
+    /// Container memory usage and limit, when a cgroup v2 limit is readable.
+    #[serde(default)]
+    container_memory_used_bytes: Option<u64>,
+    #[serde(default)]
+    container_memory_total_bytes: Option<u64>,
 }
 
 impl ServerMetrics {
@@ -148,6 +172,12 @@ impl ServerMetrics {
             disk_read_rate: None,
             disk_write_rate: None,
             top_processes: Vec::new(),
+            gpu_percent: None,
+            gpu_memory_used_bytes: None,
+            gpu_memory_total_bytes: None,
+            container: None,
+            container_memory_used_bytes: None,
+            container_memory_total_bytes: None,
         })
     }
 
@@ -207,6 +237,54 @@ impl ServerMetrics {
             return Err(MetricsError::TooManyProcesses);
         }
         self.top_processes = processes;
+        Ok(self)
+    }
+
+    /// Adds NVIDIA GPU utilization and memory. `memory.used` above
+    /// `memory.total` is rejected; a target without `nvidia-smi` simply never
+    /// calls this method and the fields stay `None`.
+    pub fn with_gpu(
+        mut self,
+        percent: f32,
+        memory_used_bytes: u64,
+        memory_total_bytes: u64,
+    ) -> Result<Self, MetricsError> {
+        if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+            return Err(MetricsError::InvalidGpu);
+        }
+        if memory_used_bytes > memory_total_bytes {
+            return Err(MetricsError::InvalidGpuMemory);
+        }
+        self.gpu_percent = Some(percent);
+        self.gpu_memory_used_bytes = Some(memory_used_bytes);
+        self.gpu_memory_total_bytes = Some(memory_total_bytes);
+        Ok(self)
+    }
+
+    /// Marks the sample as taken inside a container. Blank names are ignored so
+    /// the UI never shows an empty chip.
+    #[must_use]
+    pub fn with_container(mut self, container: impl Into<String>) -> Self {
+        let container = container.into();
+        if !container.trim().is_empty() {
+            self.container = Some(container);
+        }
+        self
+    }
+
+    /// Adds the container memory usage and limit read from cgroup v2. A limit
+    /// of zero or a used value above it is rejected instead of showing a bogus
+    /// percentage.
+    pub fn with_container_memory(
+        mut self,
+        used_bytes: u64,
+        total_bytes: u64,
+    ) -> Result<Self, MetricsError> {
+        if total_bytes == 0 || used_bytes > total_bytes {
+            return Err(MetricsError::InvalidContainerMemory);
+        }
+        self.container_memory_used_bytes = Some(used_bytes);
+        self.container_memory_total_bytes = Some(total_bytes);
         Ok(self)
     }
 
@@ -364,6 +442,59 @@ impl ServerMetrics {
         &self.top_processes
     }
 
+    /// GPU utilization percentage, when `nvidia-smi` reported it.
+    #[must_use]
+    pub const fn gpu_percent(&self) -> Option<f32> {
+        self.gpu_percent
+    }
+
+    #[must_use]
+    pub const fn gpu_memory_used_bytes(&self) -> Option<u64> {
+        self.gpu_memory_used_bytes
+    }
+
+    #[must_use]
+    pub const fn gpu_memory_total_bytes(&self) -> Option<u64> {
+        self.gpu_memory_total_bytes
+    }
+
+    #[must_use]
+    pub fn gpu_memory_used_human(&self) -> Option<String> {
+        self.gpu_memory_used_bytes.map(human_bytes)
+    }
+
+    #[must_use]
+    pub fn gpu_memory_total_human(&self) -> Option<String> {
+        self.gpu_memory_total_bytes.map(human_bytes)
+    }
+
+    /// Container runtime name, when the sample comes from inside one.
+    #[must_use]
+    pub fn container(&self) -> Option<&str> {
+        self.container.as_deref()
+    }
+
+    #[must_use]
+    pub const fn container_memory_used_bytes(&self) -> Option<u64> {
+        self.container_memory_used_bytes
+    }
+
+    #[must_use]
+    pub const fn container_memory_total_bytes(&self) -> Option<u64> {
+        self.container_memory_total_bytes
+    }
+
+    /// Container memory percentage, when a cgroup v2 limit is known.
+    #[must_use]
+    pub fn container_memory_percent(&self) -> Option<f32> {
+        let total = self.container_memory_total_bytes?;
+        let used = self.container_memory_used_bytes?;
+        if total == 0 {
+            return None;
+        }
+        Some((used as f64 / total as f64 * 100.0) as f32)
+    }
+
     #[must_use]
     pub fn memory_used_human(&self) -> String {
         human_bytes(self.memory_used_bytes)
@@ -492,6 +623,12 @@ mod tests {
         assert_eq!(metrics.disk_percent(), None);
         assert_eq!(metrics.network_rx_bytes(), None);
         assert_eq!(metrics.network_tx_bytes(), None);
+        assert_eq!(metrics.gpu_percent(), None);
+        assert_eq!(metrics.gpu_memory_used_bytes(), None);
+        assert_eq!(metrics.gpu_memory_total_bytes(), None);
+        assert_eq!(metrics.container(), None);
+        assert_eq!(metrics.container_memory_used_bytes(), None);
+        assert_eq!(metrics.container_memory_total_bytes(), None);
     }
 
     #[test]
@@ -603,6 +740,54 @@ mod tests {
         assert_eq!(TopProcess::new(1, "uno", -1.0), Err(MetricsError::InvalidProcessCpu));
     }
 
+    #[test]
+    fn accepts_a_gpu_sample() {
+        let metrics =
+            base().with_gpu(73.5, 2 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024).unwrap();
+
+        assert_eq!(metrics.gpu_percent(), Some(73.5));
+        assert_eq!(metrics.gpu_memory_used_bytes(), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(metrics.gpu_memory_total_bytes(), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(metrics.gpu_memory_used_human().as_deref(), Some("2.0 GiB"));
+        assert_eq!(metrics.gpu_memory_total_human().as_deref(), Some("8.0 GiB"));
+    }
+
+    #[test]
+    fn rejects_invalid_gpu_values() {
+        assert_eq!(base().with_gpu(101.0, 1, 2), Err(MetricsError::InvalidGpu));
+        assert_eq!(base().with_gpu(f32::NAN, 1, 2), Err(MetricsError::InvalidGpu));
+        assert_eq!(base().with_gpu(-1.0, 1, 2), Err(MetricsError::InvalidGpu));
+    }
+
+    #[test]
+    fn rejects_gpu_memory_used_above_total() {
+        assert_eq!(base().with_gpu(50.0, 3, 2), Err(MetricsError::InvalidGpuMemory));
+    }
+
+    #[test]
+    fn accepts_a_container_name_and_ignores_blank_ones() {
+        assert_eq!(base().with_container("docker").container(), Some("docker"));
+        assert_eq!(base().with_container("   ").container(), None);
+    }
+
+    #[test]
+    fn accepts_container_memory_within_its_limit() {
+        let metrics = base().with_container_memory(512, 2_048).expect("límite válido");
+
+        assert_eq!(metrics.container_memory_used_bytes(), Some(512));
+        assert_eq!(metrics.container_memory_total_bytes(), Some(2_048));
+        assert!(
+            (metrics.container_memory_percent().expect("límite presente") - 25.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_container_memory() {
+        assert_eq!(base().with_container_memory(1, 0), Err(MetricsError::InvalidContainerMemory));
+        assert_eq!(base().with_container_memory(3, 2), Err(MetricsError::InvalidContainerMemory));
+    }
+
     /// Minimal map deserializer used to prove that the new optional fields
     /// default when the serialized map omits them, without pulling
     /// `serde_json` into this crate.
@@ -674,6 +859,12 @@ mod tests {
             assert_eq!(metrics.disk_read_rate(), None);
             assert_eq!(metrics.disk_write_rate(), None);
             assert!(metrics.top_processes().is_empty());
+            assert_eq!(metrics.gpu_percent(), None);
+            assert_eq!(metrics.gpu_memory_used_bytes(), None);
+            assert_eq!(metrics.gpu_memory_total_bytes(), None);
+            assert_eq!(metrics.container(), None);
+            assert_eq!(metrics.container_memory_used_bytes(), None);
+            assert_eq!(metrics.container_memory_total_bytes(), None);
         }
     }
 }

@@ -1,5 +1,7 @@
 use std::{
+    fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         mpsc::{Receiver, RecvTimeoutError},
         Arc, Mutex,
@@ -117,6 +119,30 @@ if [ -r /proc/net/dev ]; then
 fi
 if top=$(ps -eo pid,pcpu,comm --sort=-pcpu 2>/dev/null | head -6); then
   printf '%s\n' "$top" | awk 'NR > 1 && NF >= 3 { pid = $1; cpu = $2; name = $3; for (i = 4; i <= NF; i++) name = name " " $i; printf "ARKA_TOP=%s\t%s\t%s\n", pid, cpu, name }'
+fi
+if command -v nvidia-smi >/dev/null 2>&1; then
+  gpu=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)
+  if [ -n "$gpu" ]; then
+    printf 'ARKA_GPU=%s\n' "$gpu"
+  fi
+fi
+if [ -f /.dockerenv ]; then
+  printf 'ARKA_CONTAINER=docker\n'
+elif [ -f /run/.containerenv ]; then
+  printf 'ARKA_CONTAINER=podman\n'
+fi
+if [ -r /sys/fs/cgroup/memory.max ] && [ -r /sys/fs/cgroup/memory.current ]; then
+  cg_total=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+  cg_used=$(cat /sys/fs/cgroup/memory.current 2>/dev/null)
+  case "$cg_total" in
+    ''|*[!0-9]*) ;;
+    *)
+      case "$cg_used" in
+        ''|*[!0-9]*) ;;
+        *) printf 'ARKA_CGROUP_MEM_USED=%s\nARKA_CGROUP_MEM_TOTAL=%s\n' "$cg_used" "$cg_total" ;;
+      esac
+      ;;
+  esac
 fi
 ;;
 Darwin)
@@ -417,6 +443,26 @@ fn probe_local(state: &mut LocalProbeState) -> Result<ServerMetrics, ProbeError>
         }
         None => metrics,
     };
+    let metrics = match state.gpu_snapshot() {
+        Some(gpu) => metrics
+            .with_gpu(gpu.percent, gpu.memory_used_bytes, gpu.memory_total_bytes)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
+        None => metrics,
+    };
+    let metrics = match state.container.as_deref() {
+        Some(container) => metrics.with_container(container),
+        None => metrics,
+    };
+    let metrics = if state.cgroup_memory {
+        match read_cgroup_memory() {
+            Some((used, total)) => metrics
+                .with_container_memory(used, total)
+                .map_err(|error| ProbeError::new(error.to_string()))?,
+            None => metrics,
+        }
+    } else {
+        metrics
+    };
     Ok(metrics.with_rates(rx_rate, tx_rate, read_rate, write_rate))
 }
 
@@ -431,18 +477,35 @@ struct LocalProbeState {
     disks: Option<Disks>,
     last_network: Option<(u64, u64, Instant)>,
     last_disk: Option<(PathBuf, u64, u64, Instant)>,
+    /// `nvidia-smi` resolved once; `None` on machines without NVIDIA tooling.
+    gpu_command: Option<PathBuf>,
+    /// Container runtime detected at startup, if any.
+    container: Option<String>,
+    /// Whether cgroup v2 memory files are readable and should be polled.
+    cgroup_memory: bool,
 }
 
 impl LocalProbeState {
     fn new() -> Result<Self, ProbeError> {
         let system = System::new().map_err(|error| ProbeError::new(error.to_string()))?;
+        let (container, cgroup_memory) = match local_container() {
+            Some((name, memory)) => (Some(name), memory),
+            None => (None, false),
+        };
         Ok(Self {
             system,
             networks: Networks::new_with_refreshed_list().ok(),
             disks: Disks::new_with_refreshed_list().ok(),
             last_network: None,
             last_disk: None,
+            gpu_command: executable_in_path("nvidia-smi"),
+            container,
+            cgroup_memory,
         })
+    }
+
+    fn gpu_snapshot(&self) -> Option<GpuSnapshot> {
+        gpu_snapshot_from(self.gpu_command.as_deref()?)
     }
 
     /// Refreshes the network counters and returns `(rx_total, tx_total,
@@ -583,6 +646,118 @@ fn is_loopback_interface(name: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// One NVIDIA GPU reading, already converted to bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GpuSnapshot {
+    percent: f32,
+    memory_used_bytes: u64,
+    memory_total_bytes: u64,
+}
+
+/// Parses the first line of `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`.
+///
+/// `nounits` reports memory in MiB, so the values are scaled to bytes here.
+/// A malformed line, `[N/A]`, an out-of-range percentage or
+/// `used > total` yields `None`: the sample omits the GPU instead of inventing
+/// a value.
+fn parse_nvidia_smi(output: &str) -> Option<GpuSnapshot> {
+    let line = output.lines().find(|line| !line.trim().is_empty())?;
+    let mut parts = line.split(',');
+    let percent = parts.next()?.trim().parse::<f32>().ok()?;
+    let used_mib = parts.next()?.trim().parse::<u64>().ok()?;
+    let total_mib = parts.next()?.trim().parse::<u64>().ok()?;
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) || used_mib > total_mib {
+        return None;
+    }
+    const MIB: u64 = 1024 * 1024;
+    Some(GpuSnapshot {
+        percent,
+        memory_used_bytes: used_mib.saturating_mul(MIB),
+        memory_total_bytes: total_mib.saturating_mul(MIB),
+    })
+}
+
+/// Runs `nvidia-smi` and parses the first GPU. The program is a parameter so
+/// tests can prove that a missing binary simply yields `None`.
+fn gpu_snapshot_from(program: &Path) -> Option<GpuSnapshot> {
+    let output = Command::new(program)
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Resolves `program` in `PATH` once, so a machine without NVIDIA hardware
+/// does not spawn a failing process on every 2 s poll.
+fn executable_in_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(program)).find(|candidate| candidate.is_file())
+}
+
+/// Pure container-runtime detection from the markers the probe can read.
+///
+/// `.dockerenv` and `/run/.containerenv` are authoritative. A non-root cgroup
+/// v2 path with a numeric `memory.max` is a best-effort fallback; a host with
+/// the root cgroup (`/`) or an unlimited (`max`) limit is not a container.
+fn detect_container_from(
+    dockerenv: bool,
+    containerenv: bool,
+    cgroup_path: Option<&str>,
+    memory_max: Option<&str>,
+) -> Option<String> {
+    if dockerenv {
+        return Some("docker".to_string());
+    }
+    if containerenv {
+        return Some("podman".to_string());
+    }
+    let path = cgroup_path?.trim();
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    let limit = memory_max?.trim();
+    if limit.is_empty() || limit == "max" || limit.parse::<u64>().is_err() {
+        return None;
+    }
+    Some("cgroup v2".to_string())
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    fs::read_to_string(path).ok().map(|value| value.trim().to_string())
+}
+
+/// cgroup v2 path of the current process (`0::/…`), if the host uses the
+/// unified hierarchy.
+fn current_cgroup_path() -> Option<String> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    raw.lines().find_map(|line| line.strip_prefix("0::").map(|path| path.trim().to_string()))
+}
+
+/// Reads cgroup v2 memory usage and limit. `memory.max == "max"` (unlimited)
+/// and unreadable files yield `None`.
+fn read_cgroup_memory() -> Option<(u64, u64)> {
+    let used = read_trimmed("/sys/fs/cgroup/memory.current")?.parse::<u64>().ok()?;
+    let total = read_trimmed("/sys/fs/cgroup/memory.max")?.parse::<u64>().ok()?;
+    (total > 0 && used <= total).then_some((used, total))
+}
+
+/// Container name plus whether cgroup v2 memory files should be polled.
+fn local_container() -> Option<(String, bool)> {
+    let name = detect_container_from(
+        Path::new("/.dockerenv").exists(),
+        Path::new("/run/.containerenv").exists(),
+        current_cgroup_path().as_deref(),
+        read_trimmed("/sys/fs/cgroup/memory.max").as_deref(),
+    )?;
+    Some((name, true))
+}
+
 /// Fallback path: opens, uses and releases its own SSH session.
 ///
 /// Kept for hosts the manager cannot serve (no live transport, dead handle,
@@ -666,6 +841,10 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
     let mut disk_read_rate = None;
     let mut disk_write_rate = None;
     let mut top_processes: Vec<TopProcess> = Vec::new();
+    let mut gpu = None;
+    let mut container = None;
+    let mut cgroup_memory_used = None;
+    let mut cgroup_memory_total = None;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -699,6 +878,14 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
                     top_processes.push(process);
                 }
             }
+            "ARKA_GPU" => gpu = parse_nvidia_smi(value),
+            "ARKA_CONTAINER" => {
+                if !value.is_empty() {
+                    container = Some(value.to_string());
+                }
+            }
+            "ARKA_CGROUP_MEM_USED" => cgroup_memory_used = value.parse::<u64>().ok(),
+            "ARKA_CGROUP_MEM_TOTAL" => cgroup_memory_total = value.parse::<u64>().ok(),
             "ARKA_UNSUPPORTED" => unsupported = Some(value.to_string()),
             // Per-core keys are `ARKA_CORE<N>`. Each malformed value is dropped
             // on its own: one broken core must not discard the whole sample.
@@ -763,6 +950,22 @@ fn parse_remote_metrics(raw: &[u8], latency_ms: f64) -> Result<ServerMetrics, Pr
     let metrics = match network {
         Some((rx, tx)) => metrics.with_network_totals(rx, tx),
         None => metrics,
+    };
+    let metrics = match gpu {
+        Some(gpu) => metrics
+            .with_gpu(gpu.percent, gpu.memory_used_bytes, gpu.memory_total_bytes)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
+        None => metrics,
+    };
+    let metrics = match container {
+        Some(container) => metrics.with_container(container),
+        None => metrics,
+    };
+    let metrics = match (cgroup_memory_used, cgroup_memory_total) {
+        (Some(used), Some(total)) if total > 0 && used <= total => metrics
+            .with_container_memory(used, total)
+            .map_err(|error| ProbeError::new(error.to_string()))?,
+        _ => metrics,
     };
     Ok(metrics.with_rates(network_rx_rate, network_tx_rate, disk_read_rate, disk_write_rate))
 }
@@ -1174,6 +1377,71 @@ mod tests {
         assert_eq!(metrics.top_processes()[0].pid(), 42, "ordenados por CPU descendente");
         assert_eq!(metrics.top_processes()[0].name(), "cargo build");
         assert_eq!(metrics.top_processes()[1].pid(), 1);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_first_gpu() {
+        let snapshot = parse_nvidia_smi("45, 2048, 8192\n99, 0, 0\n").expect("GPU válida");
+
+        assert!((snapshot.percent - 45.0).abs() < f32::EPSILON);
+        assert_eq!(snapshot.memory_used_bytes, 2_048 * 1024 * 1024);
+        assert_eq!(snapshot.memory_total_bytes, 8_192 * 1024 * 1024);
+    }
+
+    #[test]
+    fn malformed_nvidia_smi_is_ignored() {
+        for output in ["", "  \n", "[N/A], 1, 2\n", "120, 1, 2\n", "50, 3, 2\n", "50, n/a, 2\n"] {
+            assert!(parse_nvidia_smi(output).is_none(), "salida inesperada: {output:?}");
+        }
+    }
+
+    #[test]
+    fn absent_nvidia_smi_binary_yields_none() {
+        assert!(
+            gpu_snapshot_from(std::path::Path::new("arka-nvidia-smi-absent")).is_none(),
+            "un binario ausente no puede producir GPU"
+        );
+    }
+
+    #[test]
+    fn parses_remote_gpu_container_and_cgroup_memory() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_GPU=73, 1024, 8192\nARKA_CONTAINER=docker\nARKA_CGROUP_MEM_USED=512\nARKA_CGROUP_MEM_TOTAL=2048\n";
+        let metrics = parse_remote_metrics(output, 1.0).expect("payload con GPU y contenedor");
+
+        assert_eq!(metrics.gpu_percent(), Some(73.0));
+        assert_eq!(metrics.gpu_memory_used_bytes(), Some(1024 * 1024 * 1024));
+        assert_eq!(metrics.gpu_memory_total_bytes(), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(metrics.container(), Some("docker"));
+        assert_eq!(metrics.container_memory_used_bytes(), Some(512));
+        assert_eq!(metrics.container_memory_total_bytes(), Some(2_048));
+        assert!(
+            (metrics.container_memory_percent().expect("límite presente") - 25.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn invalid_remote_gpu_and_cgroup_values_are_omitted() {
+        let output = b"ARKA_CPU=10\nARKA_MEM_TOTAL=100\nARKA_MEM_USED=50\nARKA_GPU=n/a, 1, 2\nARKA_CONTAINER=\nARKA_CGROUP_MEM_USED=4096\nARKA_CGROUP_MEM_TOTAL=2048\n";
+        let metrics = parse_remote_metrics(output, 1.0).expect("la muestra base sigue válida");
+
+        assert_eq!(metrics.gpu_percent(), None);
+        assert_eq!(metrics.container(), None);
+        assert_eq!(metrics.container_memory_used_bytes(), None);
+        assert_eq!(metrics.container_memory_total_bytes(), None);
+    }
+
+    #[test]
+    fn detects_containers_from_markers_and_cgroup_v2() {
+        assert_eq!(detect_container_from(true, false, None, None).as_deref(), Some("docker"));
+        assert_eq!(detect_container_from(false, true, None, None).as_deref(), Some("podman"));
+        assert_eq!(
+            detect_container_from(false, false, Some("/docker/abc"), Some("1073741824")).as_deref(),
+            Some("cgroup v2")
+        );
+        assert_eq!(detect_container_from(false, false, Some("/"), Some("1073741824")), None);
+        assert_eq!(detect_container_from(false, false, Some("/user.slice"), Some("max")), None);
+        assert_eq!(detect_container_from(false, false, None, None), None);
     }
 
     #[test]
