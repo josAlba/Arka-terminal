@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arka_application::{GitFileChange, GitOperations, GitOpsError};
+use arka_application::{GitBranch, GitFileChange, GitOperations, GitOpsError};
 
 /// Upper bound for one interactive `git` invocation (ARK-603).
 ///
@@ -55,6 +55,75 @@ impl GitOperations for CliGitOperations {
         }
         run_git(root, &["commit", "-m", message])
     }
+
+    fn branches(&self, root: &str) -> Result<Vec<GitBranch>, GitOpsError> {
+        // `%(HEAD)` is `*` for the branch HEAD points at and empty otherwise.
+        // The NUL separator keeps branch names with spaces parseable.
+        let output =
+            run_git(root, &["for-each-ref", "--format=%(refname:short)%00%(HEAD)", "refs/heads"])?;
+        Ok(parse_branches(&output))
+    }
+
+    fn checkout(&self, root: &str, branch: &str, create: bool) -> Result<(), GitOpsError> {
+        let branch = branch.trim();
+        validate_branch_name(branch)?;
+        let args: Vec<&str> =
+            if create { vec!["switch", "-c", branch] } else { vec!["switch", branch] };
+        match run_git(root, &args) {
+            Ok(_) => Ok(()),
+            // `git switch` landed in 2.23; older installations fall back to
+            // `checkout`, which has supported the same shape for ages.
+            Err(error) if switch_unsupported(&error) => {
+                let fallback: Vec<&str> =
+                    if create { vec!["checkout", "-b", branch] } else { vec!["checkout", branch] };
+                run_git(root, &fallback).map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Parses `for-each-ref --format=%(refname:short)%00%(HEAD)` output.
+fn parse_branches(output: &str) -> Vec<GitBranch> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, head) = line.split_once('\0')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(GitBranch { name: name.to_owned(), current: head.trim() == "*" })
+        })
+        .collect()
+}
+
+/// Rejects names that cannot be a single literal `git` argument.
+///
+/// Whitespace and control characters would be split or mangled by the CLI, and
+/// a leading `-` would be parsed as an option. The adapter never passes the
+/// name through a shell, so quoting is not an option here.
+fn validate_branch_name(branch: &str) -> Result<(), GitOpsError> {
+    if branch.is_empty() {
+        return Err(GitOpsError::new("el nombre de la rama no puede estar vacío"));
+    }
+    if branch.starts_with('-') {
+        return Err(GitOpsError::new("el nombre de la rama no puede empezar por guion"));
+    }
+    if branch.chars().any(|character| character.is_whitespace() || character.is_control()) {
+        return Err(GitOpsError::new(
+            "el nombre de la rama no puede tener espacios ni caracteres de control",
+        ));
+    }
+    Ok(())
+}
+
+/// True when the failure means `git switch` is not available in this
+/// installation, which is the only case where the `checkout` fallback helps.
+fn switch_unsupported(error: &GitOpsError) -> bool {
+    let message = error.0.to_lowercase();
+    message.contains("switch")
+        && (message.contains("not a git command") || message.contains("unknown subcommand"))
 }
 
 /// Parses `git status --porcelain=v1`.
@@ -225,6 +294,17 @@ mod tests {
         git_ok(dir, &["commit", "-qm", "init"]);
     }
 
+    fn current_branch(dir: &Path) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "no se pudo leer la rama actual");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
     #[test]
     fn status_reports_modified_and_untracked_paths() {
         let dir = temp_dir("status");
@@ -363,5 +443,100 @@ mod tests {
         assert_eq!(changes[0].path, "nuevo.txt");
         assert_eq!(changes[0].status, "renombrado");
         assert!(changes[0].staged);
+    }
+
+    #[test]
+    fn branches_lists_local_branches_and_marks_the_current_one() {
+        let dir = temp_dir("branches");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+        let current = current_branch(&dir);
+
+        let branches = CliGitOperations.branches(root).unwrap();
+
+        let entry = branches
+            .iter()
+            .find(|branch| branch.name == current)
+            .expect("la rama actual debe aparecer");
+        assert!(entry.current, "la rama actual debe marcarse: {branches:?}");
+        assert_eq!(
+            branches.iter().filter(|branch| branch.current).count(),
+            1,
+            "solo una rama puede ser la actual: {branches:?}"
+        );
+        assert!(branches.iter().all(|branch| !branch.name.is_empty()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_creates_a_branch_and_switches_back() {
+        let dir = temp_dir("checkout");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+        let original = current_branch(&dir);
+
+        CliGitOperations.checkout(root, "feature/arka", true).unwrap();
+        assert_eq!(current_branch(&dir), "feature/arka");
+        let branches = CliGitOperations.branches(root).unwrap();
+        assert!(
+            branches.iter().any(|branch| branch.name == "feature/arka" && branch.current),
+            "la rama nueva debe ser la actual: {branches:?}"
+        );
+
+        CliGitOperations.checkout(root, &original, false).unwrap();
+        assert_eq!(current_branch(&dir), original);
+        let branches = CliGitOperations.branches(root).unwrap();
+        assert!(
+            branches.iter().any(|branch| branch.name == "feature/arka" && !branch.current),
+            "la rama nueva sigue existiendo: {branches:?}"
+        );
+        assert!(
+            branches.iter().any(|branch| branch.name == original && branch.current),
+            "la rama original vuelve a ser la actual: {branches:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkout_rejects_empty_or_malformed_branch_names() {
+        let dir = temp_dir("checkout-invalid");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+        let original = current_branch(&dir);
+
+        let empty = CliGitOperations.checkout(root, "   ", true).unwrap_err();
+        assert!(empty.0.contains("vacío"), "mensaje inesperado: {}", empty.0);
+
+        let spaced = CliGitOperations.checkout(root, "feat rama", true).unwrap_err();
+        assert!(spaced.0.contains("espacios"), "mensaje inesperado: {}", spaced.0);
+
+        let flag = CliGitOperations.checkout(root, "-x", true).unwrap_err();
+        assert!(flag.0.contains("guion"), "mensaje inesperado: {}", flag.0);
+
+        assert_eq!(current_branch(&dir), original, "no se debe cambiar de rama");
+        assert!(
+            !CliGitOperations
+                .branches(root)
+                .unwrap()
+                .iter()
+                .any(|branch| branch.name == "feat rama"),
+            "no se debe crear una rama inválida"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_branches_reads_the_head_marker() {
+        let branches = parse_branches("main\0*\nfeature/x\0\n");
+        assert_eq!(
+            branches,
+            vec![
+                GitBranch { name: "main".to_owned(), current: true },
+                GitBranch { name: "feature/x".to_owned(), current: false },
+            ]
+        );
     }
 }

@@ -27,3 +27,7 @@ criterion = "0.5"
 [[bench]]
 name = "parsers"
 harness = false
+
+[[bench]]
+name = "load"
+harness = false

@@ -70,6 +70,31 @@ puras y testearlas. Para el resto, checklist manual:
 - status bar git en repo y fuera de repo;
 - errores visibles (SSH caído, contraseña incorrecta).
 
+## Fuzz y carga (ARK-903 / ARK-910)
+
+El fuzz vive en `fuzz/`, un workspace `cargo-fuzz` independiente (no es miembro
+del workspace raíz y no entra en `cargo test --workspace` ni en CI normal).
+Necesita nightly y `cargo-fuzz`; ver `fuzz/README.md`.
+
+```bash
+cargo install cargo-fuzz
+cargo +nightly fuzz run sanitize
+cargo +nightly fuzz run osc7
+```
+
+Targets: `sanitize` cubre `ansi::sanitize`, `Utf8Sanitizer` y `ChatFilter`;
+`osc7` cubre `Osc7Parser`. Ambos afirman que no hay pánicos, que no se filtran
+escapes y que las salidas quedan dentro del límite del buffer de entrada.
+
+Los benchmarks de carga están en `crates/arka-ui/benches/load.rs` (chat de 10k
+líneas con recorte, pantalla 200x50 alimentando `vt100` y transcripción con 10k
+enlaces). Los micro-benchmarks siguen en `benches/parsers.rs`.
+
+```bash
+cargo bench -p arka-ui
+cargo bench -p arka-ui --no-run   # solo compilar, sin medir
+```
+
 ## Comandos
 
 ```bash

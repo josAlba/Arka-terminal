@@ -11,15 +11,16 @@ use std::{
 use arka_application::{
     Application, Clock, CollectMetrics, ConnectHost, CreateHost, CreateSnippet, DeleteHost,
     DeleteSnippet, Dependencies, DuplicateHost, ExportVault, GetHost, GetKnownHostKeys, GetProfile,
-    GetSession, GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError, GitStage, GitStatus,
-    GitUnstage, HostRepository, IdGenerator, ImportReport, ImportSshConfig, ImportVault,
-    ImportedHost, InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError, KnownHostsInspector,
-    ListHosts, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal, ProbeError,
-    ProfileRepository, QuickConnect, RemoteAuth, RemoteWorkspaceInspector, RepositoryError,
-    SaveProfile, SecretError, SecretStore, SessionRepository, SetFavoriteHost, SnippetRepository,
-    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
-    UpdateHost, UpdateSnippet, VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet,
-    VaultStore, WorkspaceError, WorkspaceInspector,
+    GetSession, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange,
+    GitOperations, GitOpsError, GitStage, GitStatus, GitUnstage, HostRepository, IdGenerator,
+    ImportReport, ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace,
+    KnownHostKeyView, KnownHostsError, KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe,
+    MetricsTarget, OpenLocalTerminal, ProbeError, ProfileRepository, QuickConnect, RemoteAuth,
+    RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
+    SessionRepository, SetFavoriteHost, SnippetRepository, SshConfigError, SshConfigImporter,
+    TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateSnippet,
+    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
+    WorkspaceInspector,
 };
 use arka_domain::{
     AuthMethod, GitContext, Host, HostId, Profile, ProfileId, ServerMetrics, Session, SessionId,
@@ -348,6 +349,8 @@ impl KnownHostsInspector for FakeKnownHosts {
 #[derive(Default)]
 struct FakeGitOps {
     files: Mutex<Vec<GitFileChange>>,
+    branches: Mutex<Vec<GitBranch>>,
+    checkouts: Mutex<Vec<(String, String, bool)>>,
     diff: Mutex<String>,
     diffs: Mutex<Vec<(String, String, bool)>>,
     staged: Mutex<Vec<(String, String)>>,
@@ -359,6 +362,10 @@ struct FakeGitOps {
 impl FakeGitOps {
     fn set_files(&self, files: Vec<GitFileChange>) {
         *self.files.lock().unwrap() = files;
+    }
+
+    fn set_branches(&self, branches: Vec<GitBranch>) {
+        *self.branches.lock().unwrap() = branches;
     }
 
     fn set_diff(&self, diff: &str) {
@@ -411,6 +418,18 @@ impl GitOperations for FakeGitOps {
         }
         self.commits.lock().unwrap().push((root.to_owned(), message.to_owned()));
         Ok("abc1234".to_owned())
+    }
+
+    fn branches(&self, root: &str) -> Result<Vec<GitBranch>, GitOpsError> {
+        self.fail_if_configured()?;
+        assert!(!root.is_empty(), "el comando debe llevar el root del repo");
+        Ok(self.branches.lock().unwrap().clone())
+    }
+
+    fn checkout(&self, root: &str, branch: &str, create: bool) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.checkouts.lock().unwrap().push((root.to_owned(), branch.to_owned(), create));
+        Ok(())
     }
 }
 
@@ -1519,6 +1538,63 @@ fn git_commit_rejects_a_blank_message() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert!(fixture.git_ops.commits.lock().unwrap().is_empty(), "no se commitea en blanco");
+}
+
+#[test]
+fn git_branches_returns_the_reported_branches() {
+    let fixture = fixture();
+    let branches = vec![
+        GitBranch { name: "main".into(), current: true },
+        GitBranch { name: "feature/x".into(), current: false },
+    ];
+    fixture.git_ops.set_branches(branches.clone());
+
+    let reported = fixture.app.dispatch(GitBranches { root: "/repo".into() }).unwrap();
+
+    assert_eq!(reported, branches);
+}
+
+#[test]
+fn git_checkout_forwards_root_branch_and_create_flag() {
+    let fixture = fixture();
+
+    fixture
+        .app
+        .dispatch(GitCheckout { root: "/repo".into(), branch: "main".into(), create: false })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(GitCheckout { root: "/repo".into(), branch: "feature".into(), create: true })
+        .unwrap();
+
+    assert_eq!(
+        fixture.git_ops.checkouts.lock().unwrap().as_slice(),
+        &[
+            ("/repo".to_owned(), "main".to_owned(), false),
+            ("/repo".to_owned(), "feature".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
+fn git_checkout_rejects_a_blank_branch_without_touching_git() {
+    let fixture = fixture();
+
+    let error = fixture
+        .app
+        .dispatch(GitCheckout { root: "/repo".into(), branch: "   ".into(), create: true })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("rama"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(
+        fixture.git_ops.checkouts.lock().unwrap().is_empty(),
+        "no se debe invocar git con una rama vacía"
+    );
 }
 
 #[test]

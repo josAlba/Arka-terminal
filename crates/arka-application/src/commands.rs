@@ -11,7 +11,7 @@ use arka_domain::{
 use crate::{
     error::ApplicationError,
     ports::{
-        Clock, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
+        Clock, GitBranch, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
         MetricsProbe, MetricsTarget, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
         SecretStore, SessionRepository, SnippetRepository, SshConfigImporter, TerminalBackend,
         TerminalEvent, TerminalSpec, VaultDocument, VaultError, VaultHost, VaultProfile,
@@ -1048,6 +1048,65 @@ impl CommandHandler<GitCommit> for GitCommitHandler {
 
 fn git_error(error: GitOpsError) -> ApplicationError {
     ApplicationError::InvalidInput(error.to_string())
+}
+
+/// Lists the local branches of a repository.
+#[derive(Debug, Clone)]
+pub struct GitBranches {
+    pub root: String,
+}
+
+impl Command for GitBranches {
+    type Output = Vec<GitBranch>;
+}
+
+pub struct GitBranchesHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitBranchesHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitBranches> for GitBranchesHandler {
+    fn handle(&self, command: GitBranches) -> Result<Vec<GitBranch>, ApplicationError> {
+        self.git.branches(&command.root).map_err(git_error)
+    }
+}
+
+/// Switches to a branch, optionally creating it first.
+#[derive(Debug, Clone)]
+pub struct GitCheckout {
+    pub root: String,
+    pub branch: String,
+    pub create: bool,
+}
+
+impl Command for GitCheckout {
+    type Output = ();
+}
+
+pub struct GitCheckoutHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitCheckoutHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitCheckout> for GitCheckoutHandler {
+    fn handle(&self, command: GitCheckout) -> Result<(), ApplicationError> {
+        if command.branch.trim().is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "el nombre de la rama no puede estar vacío".to_owned(),
+            ));
+        }
+        self.git.checkout(&command.root, &command.branch, command.create).map_err(git_error)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -110,5 +110,41 @@ fn bench_split_links(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_sanitize, bench_chat_filter, bench_split_links);
+/// Ten thousand sanitized chat lines for the load case (ARK-910).
+fn load_chat_lines() -> Vec<String> {
+    (0..10_000)
+        .map(|index| {
+            format!("user@host:~/proyecto$ cargo test --package arka-ui --test caso_{index:05}\n")
+        })
+        .collect()
+}
+
+fn bench_chat_filter_load(criterion: &mut Criterion) {
+    let lines = load_chat_lines();
+    let mut group = criterion.benchmark_group("ui/chat_filter/load");
+    group.sample_size(10);
+    group.bench_function("push_10k_lines", |bencher| {
+        bencher.iter_batched(
+            ChatFilter::new,
+            |mut filter| {
+                let mut shown = 0usize;
+                for line in &lines {
+                    shown += filter.push(black_box(line)).len();
+                }
+                shown += filter.finish().len();
+                black_box(shown)
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_sanitize,
+    bench_chat_filter,
+    bench_split_links,
+    bench_chat_filter_load
+);
 criterion_main!(benches);

@@ -10,9 +10,10 @@ use std::{
 
 use arka_application::{
     Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
-    GetKnownHostKeys, GetProfile, GitCommit, GitDiff, GitFileChange, GitStage, GitStatus,
-    GitUnstage, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace, InspectWorkspace,
-    ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SetFavoriteHost, SnippetView,
+    GetKnownHostKeys, GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff,
+    GitFileChange, GitStage, GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault,
+    InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
+    ProfileView, SetFavoriteHost, SnippetView,
 };
 use arka_domain::{HostId, SnippetId, WorkspaceContext};
 use arka_infrastructure::{HostKeyDecision, HostKeyPromptRequest, HostKeyStatus};
@@ -71,6 +72,9 @@ struct ChangesPanel {
     selected: Option<String>,
     diff: String,
     message: String,
+    branches: Vec<GitBranch>,
+    selected_branch: Option<String>,
+    new_branch: String,
     error: Option<String>,
 }
 
@@ -1215,6 +1219,9 @@ impl ArkaApp {
             selected: None,
             diff: String::new(),
             message: String::new(),
+            branches: Vec::new(),
+            selected_branch: None,
+            new_branch: String::new(),
             error: None,
         };
         self.reload_changes(&mut panel, true);
@@ -1222,6 +1229,23 @@ impl ArkaApp {
     }
 
     fn reload_changes(&self, panel: &mut ChangesPanel, load_diff: bool) {
+        match self.application.dispatch(GitBranches { root: panel.root.clone() }) {
+            Ok(branches) => {
+                panel.branches = branches;
+                let selected_is_valid = panel.selected_branch.as_ref().is_some_and(|selected| {
+                    panel.branches.iter().any(|branch| &branch.name == selected)
+                });
+                if !selected_is_valid {
+                    panel.selected_branch = panel
+                        .branches
+                        .iter()
+                        .find(|branch| branch.current)
+                        .map(|branch| branch.name.clone())
+                        .or_else(|| panel.branches.first().map(|branch| branch.name.clone()));
+                }
+            }
+            Err(error) => panel.error = Some(error.to_string()),
+        }
         match self.application.dispatch(GitStatus { root: panel.root.clone() }) {
             Ok(files) => {
                 panel.files = files;
@@ -1264,6 +1288,7 @@ impl ArkaApp {
         let mut unstage = None;
         let mut commit = false;
         let mut refresh = false;
+        let mut checkout: Option<(String, bool)> = None;
 
         egui::Window::new("Cambios")
             .collapsible(false)
@@ -1272,6 +1297,40 @@ impl ArkaApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&panel.root).small().monospace().color(theme::MUTED));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Rama").small().color(theme::MUTED));
+                    egui::ComboBox::from_id_salt("changes-branch")
+                        .selected_text(
+                            panel.selected_branch.clone().unwrap_or_else(|| "—".to_owned()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for branch in &panel.branches {
+                                ui.selectable_value(
+                                    &mut panel.selected_branch,
+                                    Some(branch.name.clone()),
+                                    &branch.name,
+                                );
+                            }
+                        });
+                    if ui.button("Cambiar").clicked() {
+                        if let Some(branch) = panel.selected_branch.clone() {
+                            checkout = Some((branch, false));
+                        }
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut panel.new_branch)
+                            .hint_text("nueva-rama")
+                            .desired_width(140.0),
+                    );
+                    if ui.button("Crear y cambiar").clicked() {
+                        let branch = panel.new_branch.trim();
+                        if !branch.is_empty() {
+                            checkout = Some((branch.to_owned(), true));
+                        }
+                    }
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
@@ -1378,6 +1437,20 @@ impl ArkaApp {
         if let Some(path) = unstage {
             match self.application.dispatch(GitUnstage { root: panel.root.clone(), file: path }) {
                 Ok(()) => self.reload_changes(&mut panel, true),
+                Err(error) => panel.error = Some(error.to_string()),
+            }
+        }
+        if let Some((branch, create)) = checkout {
+            match self.application.dispatch(GitCheckout {
+                root: panel.root.clone(),
+                branch: branch.clone(),
+                create,
+            }) {
+                Ok(()) => {
+                    panel.new_branch.clear();
+                    self.reload_changes(&mut panel, true);
+                    self.info(format!("Rama «{branch}» activa."));
+                }
                 Err(error) => panel.error = Some(error.to_string()),
             }
         }

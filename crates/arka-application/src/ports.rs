@@ -365,6 +365,16 @@ pub struct GitFileChange {
     pub staged: bool,
 }
 
+/// One local branch of a repository.
+///
+/// `current` marks the branch HEAD points at, so the UI can show it without a
+/// second round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBranch {
+    pub name: String,
+    pub current: bool,
+}
+
 /// Failure while running a local git operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("error de git: {0}")]
@@ -388,6 +398,14 @@ pub trait GitOperations: Send + Sync {
     fn stage(&self, root: &str, file: &str) -> Result<(), GitOpsError>;
     fn unstage(&self, root: &str, file: &str) -> Result<(), GitOpsError>;
     fn commit(&self, root: &str, message: &str) -> Result<String, GitOpsError>;
+
+    /// Lists the local branches of the repository. The current branch is
+    /// flagged so the UI can preselect it.
+    fn branches(&self, root: &str) -> Result<Vec<GitBranch>, GitOpsError>;
+
+    /// Switches to `branch`. When `create` is true the branch is created first
+    /// (`git switch -c`), otherwise it must already exist.
+    fn checkout(&self, root: &str, branch: &str, create: bool) -> Result<(), GitOpsError>;
 }
 
 /// Reads candidate hosts from an OpenSSH client configuration.

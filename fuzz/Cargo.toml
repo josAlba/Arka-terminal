@@ -1,0 +1,32 @@
+[package]
+name = "arka-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: the root manifest only lists `crates/*`, so this
+# directory is deliberately not a member and needs no root `exclude`.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "sanitize"
+path = "fuzz_targets/sanitize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "osc7"
+path = "fuzz_targets/osc7.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

@@ -5,14 +5,15 @@ use crate::{
         CloseSession, CloseSessionHandler, CollectMetrics, CollectMetricsHandler, ConnectHost,
         ConnectHostHandler, CreateHost, CreateHostHandler, CreateSnippet, CreateSnippetHandler,
         DeleteHost, DeleteHostHandler, DeleteSnippet, DeleteSnippetHandler, DuplicateHost,
-        DuplicateHostHandler, ExportVault, ExportVaultHandler, GitCommit, GitCommitHandler,
-        GitDiff, GitDiffHandler, GitStage, GitStageHandler, GitStatus, GitStatusHandler,
-        GitUnstage, GitUnstageHandler, ImportSshConfig, ImportSshConfigHandler, ImportVault,
-        ImportVaultHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
-        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
-        QuickConnect, QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile,
-        SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, UpdateHost, UpdateHostHandler,
-        UpdateSnippet, UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
+        DuplicateHostHandler, ExportVault, ExportVaultHandler, GitBranches, GitBranchesHandler,
+        GitCheckout, GitCheckoutHandler, GitCommit, GitCommitHandler, GitDiff, GitDiffHandler,
+        GitStage, GitStageHandler, GitStatus, GitStatusHandler, GitUnstage, GitUnstageHandler,
+        ImportSshConfig, ImportSshConfigHandler, ImportVault, ImportVaultHandler,
+        InspectRemoteWorkspace, InspectRemoteWorkspaceHandler, InspectWorkspace,
+        InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect,
+        QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler,
+        SetFavoriteHost, SetFavoriteHostHandler, UpdateHost, UpdateHostHandler, UpdateSnippet,
+        UpdateSnippetHandler, WriteToSession, WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -142,6 +143,8 @@ impl Application {
         commands.register::<GitStage, _>(GitStageHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitUnstage, _>(GitUnstageHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitCommit, _>(GitCommitHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitBranches, _>(GitBranchesHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitCheckout, _>(GitCheckoutHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<CreateSnippet, _>(CreateSnippetHandler::new(
             Arc::clone(&deps.snippets),
             Arc::clone(&deps.clock),

@@ -23,12 +23,12 @@ pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandle
 pub use error::ApplicationError;
 pub use osc7::{CwdUpdate, Osc7Parser};
 pub use ports::{
-    Clock, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, ImportedHost,
-    KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe, MetricsTarget,
-    ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector, RepositoryError,
-    SecretError, SecretStore, SessionRepository, SnippetRepository, SshConfigError,
-    SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec, VaultDocument,
-    VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
+    Clock, GitBranch, GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator,
+    ImportedHost, KnownHostKeyView, KnownHostsError, KnownHostsInspector, MetricsProbe,
+    MetricsTarget, ProbeError, ProfileRepository, RemoteAuth, RemoteWorkspaceInspector,
+    RepositoryError, SecretError, SecretStore, SessionRepository, SnippetRepository,
+    SshConfigError, SshConfigImporter, TerminalBackend, TerminalError, TerminalEvent, TerminalSpec,
+    VaultDocument, VaultError, VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceError,
     WorkspaceInspector, VAULT_VERSION,
 };
 pub use queries::*;
