@@ -314,6 +314,7 @@ impl HostDraft {
             auth: self.auth_method(),
             tags: self.tag_list(),
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
+            jump_host_id: None,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
         })
     }
@@ -335,6 +336,7 @@ impl HostDraft {
             auth: self.auth_method(),
             tags: self.tag_list(),
             group: Some(self.group.trim().to_owned()).filter(|group| !group.is_empty()),
+            jump_host_id: None,
             password: Some(self.password.clone()).filter(|password| !password.is_empty()),
         })
     }

@@ -13,9 +13,10 @@ use arka_application::{
     ActiveForward, Application, ConnectHost, DeleteHost, DeleteSnippet, DuplicateHost, ExportVault,
     ForwardHandle, ForwardList, ForwardRule, ForwardStart, ForwardStop, GetKnownHostKeys,
     GetProfile, GitBranch, GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitStage,
-    GitStatus, GitUnstage, HostView, ImportSshConfig, ImportVault, InspectRemoteWorkspace,
-    InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal, ProfileView, SaveProfile,
-    SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
+    GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules, GitUnstage, GitWorktree,
+    GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostView, ImportSshConfig, ImportVault,
+    InspectRemoteWorkspace, InspectWorkspace, ListHosts, ListSnippets, OpenLocalTerminal,
+    ProfileView, SaveProfile, SetFavoriteHost, SnippetView, UpdateHost, UpdateProfileAvatar,
 };
 use arka_domain::profile::{ProfileDocument, PROFILE_DOCUMENT_VERSION};
 use arka_domain::{AuthMethod, HostId, ProfileId, SnippetId, WorkspaceContext};
@@ -84,6 +85,9 @@ pub struct ArkaApp {
     focus: PaneFocus,
     git: GitPanel,
     changes: Option<ChangesPanel>,
+    /// Last known git state per saved host (ARK-609). Filled from the git panel
+    /// result of the inspected target; memory-only, never persisted.
+    host_git: HashMap<String, HostGitSummary>,
     sftp: Option<SftpPanel>,
     forwards: Option<ForwardsPanel>,
     palette: Option<PaletteState>,
@@ -174,8 +178,18 @@ struct SnippetPrompt {
     values: Vec<String>,
 }
 
+/// Sections of the «Cambios» modal (ARK-602/606/607).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ChangesTab {
+    #[default]
+    Files,
+    Worktrees,
+    Submodules,
+}
+
 struct ChangesPanel {
     root: String,
+    tab: ChangesTab,
     files: Vec<GitFileChange>,
     selected: Option<String>,
     diff: String,
@@ -183,7 +197,120 @@ struct ChangesPanel {
     branches: Vec<GitBranch>,
     selected_branch: Option<String>,
     new_branch: String,
+    worktrees: Vec<GitWorktree>,
+    submodules: Vec<GitSubmodule>,
+    add_path: String,
+    add_branch: String,
+    add_create: bool,
+    remove_candidate: Option<String>,
+    remove_force: bool,
+    submodule_init: bool,
+    submodule_recursive: bool,
     error: Option<String>,
+}
+
+/// Last known git state for one saved host (ARK-609).
+///
+/// The sidebar never inspects git per host: this cache is filled from the git
+/// panel result for the target being inspected (the active tab), so only hosts
+/// visited during this session show a chip. It lives in memory and is never
+/// persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostGitSummary {
+    branch: String,
+    dirty: bool,
+    root: String,
+}
+
+impl HostGitSummary {
+    fn from_context(context: &WorkspaceContext) -> Option<Self> {
+        let git = context.git()?;
+        Some(Self {
+            branch: git.branch().to_owned(),
+            dirty: git.is_dirty(),
+            root: context.path().to_owned(),
+        })
+    }
+
+    /// Branch name plus a `*` marker while the working copy has changes.
+    fn chip_label(&self) -> String {
+        if self.dirty {
+            format!("{} *", self.branch)
+        } else {
+            self.branch.clone()
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        let state = if self.dirty { "con cambios sin commitear" } else { "limpio" };
+        format!("Último git conocido de este host: {} ({state})", self.root)
+    }
+}
+
+/// Validated payload of the «Añadir worktree» form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreeRequest {
+    path: String,
+    branch: Option<String>,
+}
+
+/// Shortens a git object id to the seven-character prefix git prints.
+fn short_commit(commit: &str) -> String {
+    commit.trim().chars().take(7).collect()
+}
+
+/// Human-readable row for a worktree: path, branch (or detached short head)
+/// and a «principal» marker for the repository's main worktree.
+fn worktree_row(worktree: &GitWorktree) -> String {
+    let reference = match worktree.branch.as_deref().map(str::trim) {
+        Some(branch) if !branch.is_empty() => branch.to_owned(),
+        _ => match worktree.head.as_deref().map(short_commit) {
+            Some(head) if !head.is_empty() => format!("detached {head}"),
+            _ => "detached".to_owned(),
+        },
+    };
+    if worktree.is_main {
+        format!("{} · {reference} · principal", worktree.path)
+    } else {
+        format!("{} · {reference}", worktree.path)
+    }
+}
+
+/// Spanish status label for a submodule (ARK-607).
+fn submodule_status_label(submodule: &GitSubmodule) -> &'static str {
+    if submodule.initialized {
+        "inicializado"
+    } else {
+        "pendiente"
+    }
+}
+
+/// Validates the add-worktree form before touching git.
+///
+/// A NUL byte cannot travel through `Command::arg`, so it is rejected here
+/// instead of failing later with an opaque OS error. Editing an existing
+/// branch is optional, but creating one needs a name.
+fn validate_worktree_form(
+    path: &str,
+    branch: &str,
+    create_branch: bool,
+) -> Result<WorktreeRequest, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("La ruta del worktree no puede estar vacía.".to_owned());
+    }
+    if path.contains('\0') {
+        return Err("La ruta del worktree no puede contener NUL.".to_owned());
+    }
+    let branch = branch.trim();
+    if branch.contains('\0') {
+        return Err("La rama no puede contener NUL.".to_owned());
+    }
+    let branch = if branch.is_empty() { None } else { Some(branch.to_owned()) };
+    if create_branch && branch.is_none() {
+        return Err("Hay que indicar la rama del worktree nuevo.".to_owned());
+    }
+    Ok(WorktreeRequest { path: path.to_owned(), branch })
 }
 
 /// Ephemeral state of the command palette (ARK-511).
@@ -315,9 +442,11 @@ impl GitPanel {
         self.rx = Some(receiver);
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Polls the in-flight inspection and reports whether it produced a new
+    /// result, so the caller can cache it for the host card (ARK-609).
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
         let Some(receiver) = self.rx.take() else {
-            return;
+            return false;
         };
         match receiver.try_recv() {
             Ok(Ok(context)) => {
@@ -325,19 +454,23 @@ impl GitPanel {
                 self.error = None;
                 self.pending = false;
                 ctx.request_repaint();
+                true
             }
             Ok(Err(error)) => {
                 self.context = None;
                 self.error = Some(error);
                 self.pending = false;
                 ctx.request_repaint();
+                false
             }
             Err(TryRecvError::Empty) => {
                 self.rx = Some(receiver);
+                false
             }
             Err(TryRecvError::Disconnected) => {
                 self.pending = false;
                 self.error = Some("la detección de git terminó inesperadamente".into());
+                false
             }
         }
     }
@@ -964,6 +1097,7 @@ fn update_for_group(host: &HostView, group: Option<&str>) -> Result<UpdateHost, 
         auth,
         tags: host.tags.clone(),
         group: group.map(str::to_owned),
+        jump_host_id: None,
         password: None,
     })
 }
@@ -1072,6 +1206,7 @@ impl ArkaApp {
             focus: PaneFocus::Primary,
             git: GitPanel::default(),
             changes: None,
+            host_git: HashMap::new(),
             sftp: None,
             forwards: None,
             palette: None,
@@ -2206,6 +2341,7 @@ impl ArkaApp {
                         self.selecting,
                         &self.selected_hosts,
                         &reasons,
+                        &self.host_git,
                         &mut action,
                     );
                 } else if let Some(node) = tree.first() {
@@ -2218,6 +2354,7 @@ impl ArkaApp {
                             self.selecting,
                             self.selected_hosts.contains(&host.id),
                             reasons.get(&host.id).map(String::as_str),
+                            self.host_git.get(&host.id),
                         ) {
                             action = Some(selected);
                         }
@@ -3268,6 +3405,7 @@ impl ArkaApp {
     fn open_changes(&mut self, root: &str) {
         let mut panel = ChangesPanel {
             root: root.to_owned(),
+            tab: ChangesTab::Files,
             files: Vec::new(),
             selected: None,
             diff: String::new(),
@@ -3275,10 +3413,34 @@ impl ArkaApp {
             branches: Vec::new(),
             selected_branch: None,
             new_branch: String::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            add_path: String::new(),
+            add_branch: String::new(),
+            add_create: false,
+            remove_candidate: None,
+            remove_force: false,
+            submodule_init: true,
+            submodule_recursive: true,
             error: None,
         };
         self.reload_changes(&mut panel, true);
+        self.reload_git_extras(&mut panel);
         self.changes = Some(panel);
+    }
+
+    /// Loads the worktree and submodule lists of the open repository
+    /// (ARK-606/607). Called on open and after every action so the modal never
+    /// shows a stale list.
+    fn reload_git_extras(&self, panel: &mut ChangesPanel) {
+        match self.application.dispatch(GitWorktrees { root: panel.root.clone() }) {
+            Ok(worktrees) => panel.worktrees = worktrees,
+            Err(error) => panel.error = Some(error.to_string()),
+        }
+        match self.application.dispatch(GitSubmodules { root: panel.root.clone() }) {
+            Ok(submodules) => panel.submodules = submodules,
+            Err(error) => panel.error = Some(error.to_string()),
+        }
     }
 
     fn reload_changes(&self, panel: &mut ChangesPanel, load_diff: bool) {
@@ -3342,115 +3504,270 @@ impl ArkaApp {
         let mut commit = false;
         let mut refresh = false;
         let mut checkout: Option<(String, bool)> = None;
+        let mut add_worktree = false;
+        let mut remove_worktree: Option<String> = None;
+        let mut cancel_remove = false;
+        let mut update_submodules = false;
 
         egui::Window::new("Cambios")
             .collapsible(false)
             .resizable(true)
-            .default_width(760.0)
+            .default_width(860.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&panel.root).small().monospace().color(self.theme.muted));
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Rama").small().color(self.theme.muted));
-                    egui::ComboBox::from_id_salt("changes-branch")
-                        .selected_text(
-                            panel.selected_branch.clone().unwrap_or_else(|| "—".to_owned()),
-                        )
-                        .show_ui(ui, |ui| {
-                            for branch in &panel.branches {
-                                ui.selectable_value(
-                                    &mut panel.selected_branch,
-                                    Some(branch.name.clone()),
-                                    &branch.name,
-                                );
-                            }
-                        });
-                    if ui.button("Cambiar").clicked() {
-                        if let Some(branch) = panel.selected_branch.clone() {
-                            checkout = Some((branch, false));
-                        }
-                    }
-                    ui.separator();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut panel.new_branch)
-                            .hint_text("nueva-rama")
-                            .desired_width(140.0),
-                    );
-                    if ui.button("Crear y cambiar").clicked() {
-                        let branch = panel.new_branch.trim();
-                        if !branch.is_empty() {
-                            checkout = Some((branch.to_owned(), true));
-                        }
-                    }
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Files, "Cambios");
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Worktrees, "Worktrees");
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Submodules, "Submodules");
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(240.0, 340.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("changes-files")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if panel.files.is_empty() {
-                                        ui.label(
-                                            RichText::new("sin cambios")
-                                                .small()
-                                                .color(self.theme.muted),
-                                        );
-                                    }
-                                    for file in &panel.files {
-                                        let marker = if file.staged { "●" } else { "○" };
-                                        let selected =
-                                            panel.selected.as_deref() == Some(file.path.as_str());
-                                        if ui
-                                            .selectable_label(
-                                                selected,
-                                                format!("{marker} {}", file.path),
-                                            )
-                                            .clicked()
-                                        {
-                                            select = Some(file.path.clone());
-                                        }
-                                        ui.label(
-                                            RichText::new(&file.status)
-                                                .small()
-                                                .color(self.theme.muted),
+                ui.separator();
+                match panel.tab {
+                    ChangesTab::Files => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Rama").small().color(self.theme.muted));
+                            egui::ComboBox::from_id_salt("changes-branch")
+                                .selected_text(
+                                    panel.selected_branch.clone().unwrap_or_else(|| "—".to_owned()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for branch in &panel.branches {
+                                        ui.selectable_value(
+                                            &mut panel.selected_branch,
+                                            Some(branch.name.clone()),
+                                            &branch.name,
                                         );
                                     }
                                 });
-                        },
-                    );
-                    ui.separator();
-                    ui.vertical(|ui| {
+                            if ui.button("Cambiar").clicked() {
+                                if let Some(branch) = panel.selected_branch.clone() {
+                                    checkout = Some((branch, false));
+                                }
+                            }
+                            ui.separator();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut panel.new_branch)
+                                    .hint_text("nueva-rama")
+                                    .desired_width(140.0),
+                            );
+                            if ui.button("Crear y cambiar").clicked() {
+                                let branch = panel.new_branch.trim();
+                                if !branch.is_empty() {
+                                    checkout = Some((branch.to_owned(), true));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(240.0, 340.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("changes-files")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            if panel.files.is_empty() {
+                                                ui.label(
+                                                    RichText::new("sin cambios")
+                                                        .small()
+                                                        .color(self.theme.muted),
+                                                );
+                                            }
+                                            for file in &panel.files {
+                                                let marker =
+                                                    if file.staged { "●" } else { "○" };
+                                                let selected = panel.selected.as_deref()
+                                                    == Some(file.path.as_str());
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!("{marker} {}", file.path),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    select = Some(file.path.clone());
+                                                }
+                                                ui.label(
+                                                    RichText::new(&file.status)
+                                                        .small()
+                                                        .color(self.theme.muted),
+                                                );
+                                            }
+                                        });
+                                },
+                            );
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("changes-diff")
+                                    .max_height(340.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let text = if panel.diff.is_empty() {
+                                            "sin diff para el archivo seleccionado"
+                                        } else {
+                                            &panel.diff
+                                        };
+                                        ui.label(
+                                            RichText::new(text)
+                                                .monospace()
+                                                .small()
+                                                .color(self.theme.text),
+                                        );
+                                    });
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Mensaje de commit").small().color(self.theme.muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut panel.message)
+                                .hint_text("Describe el cambio")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if let Some(path) = &panel.selected {
+                                if ui.button("Stage").clicked() {
+                                    stage = Some(path.clone());
+                                }
+                                if ui.button("Unstage").clicked() {
+                                    unstage = Some(path.clone());
+                                }
+                            }
+                            if ui.button("Commit").clicked() {
+                                commit = true;
+                            }
+                        });
+                    }
+                    ChangesTab::Worktrees => {
+                        ui.label(
+                            RichText::new("Worktrees del repositorio")
+                                .small()
+                                .color(self.theme.muted),
+                        );
                         egui::ScrollArea::vertical()
-                            .id_salt("changes-diff")
-                            .max_height(340.0)
+                            .id_salt("changes-worktrees")
+                            .max_height(220.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let text = if panel.diff.is_empty() {
-                                    "sin diff para el archivo seleccionado"
-                                } else {
-                                    &panel.diff
-                                };
-                                ui.label(
-                                    RichText::new(text).monospace().small().color(self.theme.text),
-                                );
+                                if panel.worktrees.is_empty() {
+                                    ui.label(
+                                        RichText::new("sin worktrees")
+                                            .small()
+                                            .color(self.theme.muted),
+                                    );
+                                }
+                                for worktree in &panel.worktrees {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(worktree_row(worktree))
+                                                .small()
+                                                .monospace(),
+                                        );
+                                        if !worktree.is_main
+                                            && ui.small_button("Eliminar").clicked()
+                                        {
+                                            panel.remove_candidate = Some(worktree.path.clone());
+                                            panel.remove_force = false;
+                                        }
+                                    });
+                                }
                             });
-                    });
-                });
+                        if let Some(candidate) = panel.remove_candidate.clone() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("¿Eliminar el worktree «{candidate}»?"))
+                                    .small()
+                                    .color(self.theme.amber),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut panel.remove_force,
+                                    "Forzar (descarta cambios sin commitear)",
+                                );
+                                if ui.button("Confirmar").clicked() {
+                                    remove_worktree = Some(candidate.clone());
+                                }
+                                if ui.button("Cancelar").clicked() {
+                                    cancel_remove = true;
+                                }
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Añadir worktree").small().color(self.theme.muted));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut panel.add_path)
+                                    .hint_text("/ruta/del/worktree")
+                                    .desired_width(260.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut panel.add_branch)
+                                    .hint_text("rama (opcional)")
+                                    .desired_width(150.0),
+                            );
+                            ui.checkbox(&mut panel.add_create, "Crear rama");
+                            if ui.button("Añadir").clicked() {
+                                add_worktree = true;
+                            }
+                        });
+                    }
+                    ChangesTab::Submodules => {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut panel.submodule_init, "Inicializar");
+                            ui.checkbox(&mut panel.submodule_recursive, "Recursivo");
+                            if ui
+                                .button("Actualizar")
+                                .on_hover_text("git submodule update")
+                                .clicked()
+                            {
+                                update_submodules = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("changes-submodules")
+                            .max_height(280.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if panel.submodules.is_empty() {
+                                    ui.label(
+                                        RichText::new("sin submódulos")
+                                            .small()
+                                            .color(self.theme.muted),
+                                    );
+                                }
+                                for submodule in &panel.submodules {
+                                    let status = submodule_status_label(submodule);
+                                    let color = if submodule.initialized {
+                                        self.theme.green
+                                    } else {
+                                        self.theme.amber
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} · {} · {status}",
+                                                submodule.path,
+                                                submodule.url,
+                                                short_commit(&submodule.commit),
+                                            ))
+                                            .small()
+                                            .monospace(),
+                                        );
+                                        theme::chip(ui, status, color);
+                                    });
+                                }
+                            });
+                    }
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if let Some(path) = &panel.selected {
-                        if ui.button("Stage").clicked() {
-                            stage = Some(path.clone());
-                        }
-                        if ui.button("Unstage").clicked() {
-                            unstage = Some(path.clone());
-                        }
-                    }
                     if ui.button("Refrescar").clicked() {
                         refresh = true;
                     }
@@ -3458,17 +3775,6 @@ impl ArkaApp {
                         close = true;
                     }
                 });
-                ui.add_space(6.0);
-                ui.label(RichText::new("Mensaje de commit").small().color(self.theme.muted));
-                ui.add(
-                    egui::TextEdit::multiline(&mut panel.message)
-                        .hint_text("Describe el cambio")
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Commit").clicked() {
-                    commit = true;
-                }
                 if let Some(error) = &panel.error {
                     ui.add_space(4.0);
                     ui.label(RichText::new(error).small().color(self.theme.red));
@@ -3526,8 +3832,61 @@ impl ArkaApp {
                 }
             }
         }
+        if add_worktree {
+            match validate_worktree_form(&panel.add_path, &panel.add_branch, panel.add_create) {
+                Ok(request) => match self.application.dispatch(GitWorktreeAdd {
+                    root: panel.root.clone(),
+                    path: request.path.clone(),
+                    branch: request.branch.clone(),
+                    create_branch: panel.add_create,
+                }) {
+                    Ok(()) => {
+                        panel.add_path.clear();
+                        panel.add_branch.clear();
+                        panel.add_create = false;
+                        self.reload_git_extras(&mut panel);
+                        self.info(format!("Worktree «{}» añadido.", request.path));
+                    }
+                    Err(error) => panel.error = Some(error.to_string()),
+                },
+                Err(message) => panel.error = Some(message),
+            }
+        }
+        if let Some(path) = remove_worktree {
+            match self.application.dispatch(GitWorktreeRemove {
+                root: panel.root.clone(),
+                path: path.clone(),
+                force: panel.remove_force,
+            }) {
+                Ok(()) => {
+                    panel.remove_candidate = None;
+                    panel.remove_force = false;
+                    self.reload_git_extras(&mut panel);
+                    self.info(format!("Worktree «{path}» eliminado."));
+                }
+                Err(error) => panel.error = Some(error.to_string()),
+            }
+        }
+        if cancel_remove {
+            panel.remove_candidate = None;
+            panel.remove_force = false;
+        }
+        if update_submodules {
+            match self.application.dispatch(GitSubmoduleUpdate {
+                root: panel.root.clone(),
+                init: panel.submodule_init,
+                recursive: panel.submodule_recursive,
+            }) {
+                Ok(()) => {
+                    self.reload_git_extras(&mut panel);
+                    self.info("Submódulos actualizados.");
+                }
+                Err(error) => panel.error = Some(error.to_string()),
+            }
+        }
         if refresh {
             self.reload_changes(&mut panel, true);
+            self.reload_git_extras(&mut panel);
         }
         self.changes = Some(panel);
     }
@@ -4588,7 +4947,19 @@ impl eframe::App for ArkaApp {
         for tab in &mut self.tabs {
             tab.poll_metrics(&self.application, &ctx);
         }
-        self.git.poll(&ctx);
+        let git_updated = self.git.poll(&ctx);
+        if git_updated {
+            let summary = match (&self.git.target, &self.git.context) {
+                (Some(GitTarget::Remote { host_id, .. }), Some(context)) => {
+                    HostGitSummary::from_context(context)
+                        .map(|summary| (host_id.to_string(), summary))
+                }
+                _ => None,
+            };
+            if let Some((host_id, summary)) = summary {
+                self.host_git.insert(host_id, summary);
+            }
+        }
 
         if let Some(target) = self.active_git_target() {
             let force = !cwds.is_empty();
@@ -4728,6 +5099,7 @@ fn group_nodes(
     selecting: bool,
     selected: &BTreeSet<String>,
     reasons: &HashMap<String, String>,
+    host_git: &HashMap<String, HostGitSummary>,
     action: &mut Option<HostAction>,
 ) {
     for node in nodes {
@@ -4744,6 +5116,7 @@ fn group_nodes(
                         selecting,
                         selected.contains(&host.id),
                         reasons.get(&host.id).map(String::as_str),
+                        host_git.get(&host.id),
                     ) {
                         *action = Some(selected_action);
                     }
@@ -4756,6 +5129,7 @@ fn group_nodes(
                     selecting,
                     selected,
                     reasons,
+                    host_git,
                     action,
                 );
             });
@@ -4817,6 +5191,7 @@ fn host_card(
     selecting: bool,
     selected: bool,
     reason: Option<&str>,
+    git_summary: Option<&HostGitSummary>,
 ) -> Option<HostAction> {
     let mut action = None;
     let card = Frame::new().fill(palette.card).corner_radius(10).inner_margin(10).show(ui, |ui| {
@@ -4867,6 +5242,13 @@ fn host_card(
             ui.label(RichText::new(host.auth_label()).small().color(palette.muted));
             if host.has_password {
                 theme::chip(ui, "secreto guardado", palette.green);
+            }
+            if let Some(summary) = git_summary {
+                let color = if summary.dirty { palette.amber } else { palette.green };
+                let _ = ui
+                    .scope(|ui| theme::chip(ui, &summary.chip_label(), color))
+                    .response
+                    .on_hover_text(summary.tooltip());
             }
         });
     });
@@ -5022,7 +5404,7 @@ fn startup_warning_banner(
 mod tests {
     use std::{path::PathBuf, sync::mpsc};
 
-    use arka_domain::SessionId;
+    use arka_domain::{GitContext, SessionId};
 
     use super::*;
 
@@ -5378,6 +5760,105 @@ mod tests {
         let shortened = first_line(&long);
         assert_eq!(shortened.chars().count(), 80);
         assert!(shortened.ends_with('…'));
+    }
+
+    // --- Worktrees y submódulos (ARK-606/607) ------------------------------
+
+    fn worktree(
+        path: &str,
+        branch: Option<&str>,
+        head: Option<&str>,
+        is_main: bool,
+    ) -> GitWorktree {
+        GitWorktree {
+            path: path.into(),
+            branch: branch.map(str::to_owned),
+            head: head.map(str::to_owned),
+            is_main,
+        }
+    }
+
+    #[test]
+    fn short_commit_keeps_seven_chars_and_trims() {
+        assert_eq!(short_commit("0123456789abcdef"), "0123456");
+        assert_eq!(short_commit("  abc1234  "), "abc1234");
+        assert_eq!(short_commit("abc"), "abc");
+        assert_eq!(short_commit(""), "");
+    }
+
+    #[test]
+    fn worktree_row_shows_branch_main_and_detached_head() {
+        let main = worktree("/repo", Some("main"), Some("0123456789abcdef"), true);
+        assert_eq!(worktree_row(&main), "/repo · main · principal");
+
+        let linked = worktree("/repo-wt", Some("feat/x"), None, false);
+        assert_eq!(worktree_row(&linked), "/repo-wt · feat/x");
+
+        let detached = worktree("/repo-detached", None, Some("0123456789abcdef"), false);
+        assert_eq!(worktree_row(&detached), "/repo-detached · detached 0123456");
+
+        let empty = worktree("/repo-vacio", Some("   "), None, false);
+        assert_eq!(worktree_row(&empty), "/repo-vacio · detached");
+    }
+
+    #[test]
+    fn submodule_status_label_is_spanish_and_distinguishes_pending() {
+        let pending = GitSubmodule {
+            path: "libs/x".into(),
+            url: "https://example.com/x.git".into(),
+            commit: "0123456789".into(),
+            initialized: false,
+        };
+        let ready = GitSubmodule { initialized: true, ..pending.clone() };
+        assert_eq!(submodule_status_label(&pending), "pendiente");
+        assert_eq!(submodule_status_label(&ready), "inicializado");
+    }
+
+    #[test]
+    fn validate_worktree_form_rejects_blank_and_nul() {
+        assert!(validate_worktree_form("", "main", false).is_err(), "ruta vacía");
+        assert!(validate_worktree_form("   ", "main", false).is_err(), "ruta en blanco");
+        assert!(validate_worktree_form("/wt\0x", "main", false).is_err(), "NUL en la ruta");
+        assert!(validate_worktree_form("/wt", "ma\0in", false).is_err(), "NUL en la rama");
+    }
+
+    #[test]
+    fn validate_worktree_form_requires_a_branch_only_when_creating() {
+        assert!(validate_worktree_form("/wt", "", true).is_err(), "crear sin rama");
+
+        let request = validate_worktree_form(" /wt ", " feat/x ", true).expect("formulario válido");
+        assert_eq!(request.path, "/wt");
+        assert_eq!(request.branch.as_deref(), Some("feat/x"));
+
+        let existing = validate_worktree_form("/wt", "  ", false).expect("rama opcional");
+        assert_eq!(existing.path, "/wt");
+        assert_eq!(existing.branch, None);
+    }
+
+    // --- Git en tarjeta de host (ARK-609) ---------------------------------
+
+    #[test]
+    fn host_git_summary_marks_dirty_repositories() {
+        let clean = WorkspaceContext::new(
+            "/srv/app",
+            Some(GitContext::new("/srv/app", "main", Some("abc1234".into()), false, 0, 0)),
+        );
+        let summary = HostGitSummary::from_context(&clean).expect("contexto git");
+        assert_eq!(summary.chip_label(), "main");
+        assert!(summary.tooltip().contains("/srv/app"));
+
+        let dirty = WorkspaceContext::new(
+            "/srv/app",
+            Some(GitContext::new("/srv/app", "feat/x", None, true, 0, 0)),
+        );
+        let summary = HostGitSummary::from_context(&dirty).expect("contexto git");
+        assert_eq!(summary.chip_label(), "feat/x *");
+        assert!(summary.tooltip().contains("sin commitear"));
+
+        assert!(
+            HostGitSummary::from_context(&WorkspaceContext::new("/tmp", None)).is_none(),
+            "sin repositorio no hay resumen"
+        );
     }
 
     #[test]
