@@ -56,6 +56,7 @@ use tokio::{
 };
 
 use crate::{
+    auth_prompt::{AuthPrompter, AUTH_PROMPT_TIMEOUT},
     host_key_prompt::HostKeyPrompter,
     ssh::{self, ClientSession},
 };
@@ -296,14 +297,14 @@ fn keepalive_failure_state(error: &russh::Error) -> SshTransportState {
     SshTransportState::Failed(format!("se perdió el transporte SSH durante el keepalive: {error}"))
 }
 
-/// Spanish error for a handshake that exceeded [`ssh::CONNECT_TIMEOUT`].
+/// Spanish error for a handshake that exceeded its deadline.
 ///
 /// Only endpoint and deadline are reported: credentials and key material never
 /// reach the message (ARK-009).
-fn connect_timeout_error(hostname: &str, port: u16) -> SshManagerError {
+fn connect_timeout_error(hostname: &str, port: u16, budget: Duration) -> SshManagerError {
     SshManagerError::TransportLost(format!(
         "la conexión SSH a {hostname}:{port} superó el tiempo límite de {} s",
-        ssh::CONNECT_TIMEOUT.as_secs()
+        budget.as_secs()
     ))
 }
 
@@ -324,6 +325,7 @@ fn map_connect_result<T, E>(
     result: Result<Result<T, E>, Elapsed>,
     hostname: &str,
     port: u16,
+    budget: Duration,
 ) -> Result<T, SshManagerError>
 where
     E: fmt::Display,
@@ -331,7 +333,7 @@ where
     match result {
         Ok(Ok(session)) => Ok(session),
         Ok(Err(error)) => Err(SshManagerError::TransportLost(format!("{error:#}"))),
-        Err(_elapsed) => Err(connect_timeout_error(hostname, port)),
+        Err(_elapsed) => Err(connect_timeout_error(hostname, port, budget)),
     }
 }
 
@@ -382,6 +384,9 @@ struct ManagerInner {
     reconnecting: Mutex<HashSet<SshConnectionKey>>,
     /// Optional interactive host-key confirmation; `None` keeps TOFU auto-learn.
     prompter: Option<Arc<dyn HostKeyPrompter>>,
+    /// Optional keyboard-interactive prompt handler (OTP/2FA); `None` fails
+    /// closed when the server asks for answers.
+    auth_prompter: Option<Arc<dyn AuthPrompter>>,
 }
 
 impl ManagerInner {
@@ -391,6 +396,7 @@ impl ManagerInner {
         reconnect: ReconnectPolicy,
         runtime: tokio::runtime::Handle,
         prompter: Option<Arc<dyn HostKeyPrompter>>,
+        auth_prompter: Option<Arc<dyn AuthPrompter>>,
     ) -> Self {
         Self {
             resolver,
@@ -404,6 +410,19 @@ impl ManagerInner {
             reconnect,
             reconnecting: Mutex::new(HashSet::new()),
             prompter,
+            auth_prompter,
+        }
+    }
+
+    /// Deadline for one connect+auth attempt.
+    ///
+    /// An interactive prompt can legitimately take up to [`AUTH_PROMPT_TIMEOUT`],
+    /// so the base budget is extended by exactly that amount when a prompter is
+    /// registered. Without one the historical [`ssh::CONNECT_TIMEOUT`] applies.
+    fn connect_budget(&self) -> Duration {
+        match self.auth_prompter {
+            Some(_) => ssh::CONNECT_TIMEOUT.saturating_add(AUTH_PROMPT_TIMEOUT),
+            None => ssh::CONNECT_TIMEOUT,
         }
     }
 
@@ -440,14 +459,23 @@ impl ManagerInner {
             Some(auth) => auth,
             None => self.resolver.resolve(key)?,
         };
+        let budget = self.connect_budget();
         let session = map_connect_result(
             tokio::time::timeout(
-                ssh::CONNECT_TIMEOUT,
-                ssh::connect(&key.hostname, key.port, &key.username, &auth, self.prompter.clone()),
+                budget,
+                ssh::connect_with_prompters(
+                    &key.hostname,
+                    key.port,
+                    &key.username,
+                    &auth,
+                    self.prompter.clone(),
+                    self.auth_prompter.clone(),
+                ),
             )
             .await,
             &key.hostname,
             key.port,
+            budget,
         )?;
 
         let session = Arc::new(session);
@@ -696,7 +724,7 @@ impl RusshConnectionManager {
     ///
     /// Returns the runtime build error when the worker threads cannot start.
     pub fn new(resolver: Arc<RepositoryAuthResolver>) -> std::io::Result<Self> {
-        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL, ReconnectPolicy::default(), None)
+        Self::build(resolver, DEFAULT_KEEPALIVE_INTERVAL, ReconnectPolicy::default(), None, None)
     }
 
     /// Builds the manager with an interactive host-key prompter.
@@ -713,6 +741,47 @@ impl RusshConnectionManager {
             DEFAULT_KEEPALIVE_INTERVAL,
             ReconnectPolicy::default(),
             Some(prompter),
+            None,
+        )
+    }
+
+    /// Builds the manager with a keyboard-interactive prompter (ARK-225).
+    ///
+    /// Without it, servers that ask for an OTP or 2FA token fail closed with a
+    /// Spanish error instead of leaving the handshake waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build error when the worker threads cannot start.
+    pub fn with_auth_prompter(
+        resolver: Arc<RepositoryAuthResolver>,
+        auth_prompter: Arc<dyn AuthPrompter>,
+    ) -> std::io::Result<Self> {
+        Self::build(
+            resolver,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            ReconnectPolicy::default(),
+            None,
+            Some(auth_prompter),
+        )
+    }
+
+    /// Builds the manager with both interactive prompters.
+    ///
+    /// # Errors
+    ///
+    /// Returns the runtime build error when the worker threads cannot start.
+    pub fn with_prompters(
+        resolver: Arc<RepositoryAuthResolver>,
+        host_key_prompter: Arc<dyn HostKeyPrompter>,
+        auth_prompter: Arc<dyn AuthPrompter>,
+    ) -> std::io::Result<Self> {
+        Self::build(
+            resolver,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            ReconnectPolicy::default(),
+            Some(host_key_prompter),
+            Some(auth_prompter),
         )
     }
 
@@ -729,7 +798,7 @@ impl RusshConnectionManager {
         resolver: Arc<RepositoryAuthResolver>,
         interval: Duration,
     ) -> std::io::Result<Self> {
-        Self::build(resolver, interval, ReconnectPolicy::default(), None)
+        Self::build(resolver, interval, ReconnectPolicy::default(), None, None)
     }
 
     /// Builds the manager with a custom keepalive interval and reconnect policy.
@@ -745,7 +814,7 @@ impl RusshConnectionManager {
         keepalive_interval: Duration,
         reconnect: ReconnectPolicy,
     ) -> std::io::Result<Self> {
-        Self::build(resolver, keepalive_interval, reconnect, None)
+        Self::build(resolver, keepalive_interval, reconnect, None, None)
     }
 
     fn build(
@@ -753,6 +822,7 @@ impl RusshConnectionManager {
         keepalive_interval: Duration,
         reconnect: ReconnectPolicy,
         prompter: Option<Arc<dyn HostKeyPrompter>>,
+        auth_prompter: Option<Arc<dyn AuthPrompter>>,
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -768,6 +838,7 @@ impl RusshConnectionManager {
                 reconnect,
                 handle,
                 prompter,
+                auth_prompter,
             )),
         })
     }
@@ -1426,6 +1497,39 @@ mod tests {
         assert_eq!(manager.inner.keepalive_interval, Duration::from_secs(30));
     }
 
+    /// Prompter that always cancels; used only to assert the budget wiring.
+    struct NeverPrompter;
+
+    impl AuthPrompter for NeverPrompter {
+        fn prompt(
+            &self,
+            _details: crate::auth_prompt::AuthPromptDetails,
+        ) -> Option<crate::auth_prompt::AuthPromptResponse> {
+            None
+        }
+    }
+
+    #[test]
+    fn auth_prompter_extends_the_connect_budget() {
+        let (_key, resolver) = unreachable_key();
+        let plain = RusshConnectionManager::new(resolver).expect("runtime");
+        assert_eq!(
+            plain.inner.connect_budget(),
+            ssh::CONNECT_TIMEOUT,
+            "sin prompter se conserva el límite histórico"
+        );
+
+        let (_key, resolver) = unreachable_key();
+        let interactive =
+            RusshConnectionManager::with_auth_prompter(resolver, Arc::new(NeverPrompter))
+                .expect("runtime");
+        assert_eq!(
+            interactive.inner.connect_budget(),
+            ssh::CONNECT_TIMEOUT + AUTH_PROMPT_TIMEOUT,
+            "un prompt interactivo necesita su propio margen"
+        );
+    }
+
     #[test]
     fn keepalive_interval_is_configurable() {
         let (_key, resolver) = unreachable_key();
@@ -1708,6 +1812,7 @@ mod tests {
             Err(timed_out()),
             "srv.example.com",
             2222,
+            ssh::CONNECT_TIMEOUT,
         ) {
             Ok(_) => panic!("un timeout no puede devolver una sesión"),
             Err(error) => error,
@@ -1742,6 +1847,7 @@ mod tests {
             Ok(Err("host key cambiada")),
             "srv",
             22,
+            ssh::CONNECT_TIMEOUT,
         ) {
             Ok(_) => panic!("un error no puede devolver una sesión"),
             Err(error) => error,

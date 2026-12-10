@@ -5,6 +5,7 @@
 //! cover with fakes. The server accepts user `arka` / password `secret`.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::{SocketAddr, TcpListener as StdListener},
     sync::{Arc, Mutex, Once},
@@ -16,17 +17,22 @@ use arka_application::{
     SshChannelRequest, SshConnectionKey, SshConnectionManager,
 };
 use arka_domain::{AuthMethod, Host, HostId, NewHost};
-use arka_infrastructure::{RepositoryAuthResolver, RusshConnectionManager, RusshSftpTransfer};
+use arka_infrastructure::{
+    auth_prompt_channel_with_timeout, AuthPromptHandle, AuthPrompter, RepositoryAuthResolver,
+    RusshConnectionManager, RusshSftpTransfer,
+};
 use chrono::Utc;
 use russh::{
     keys::PrivateKey,
-    server::{Auth, ChannelOpenHandle, Msg, Server as _, Session},
+    server::{Auth, ChannelOpenHandle, Msg, Response, Server as _, Session},
     Channel, ChannelId,
 };
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 const USER: &str = "arka";
 const PASSWORD: &str = "secret";
+const OTP: &str = "654321";
 const EXEC_MARKER: &str = "ARKA_EXEC_OK";
 
 struct MemoryHosts(Mutex<HashMap<HostId, Host>>);
@@ -86,6 +92,28 @@ impl russh::server::Handler for TestHandler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         if user == USER && password == PASSWORD {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(mut responses) = response else {
+            // First round: ask for the one-time password.
+            return Ok(Auth::Partial {
+                name: Cow::Borrowed("OTP"),
+                instructions: Cow::Borrowed("Introduce el código"),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Código:"), false)]),
+            });
+        };
+        let answer = responses.next().unwrap_or_default();
+        if user == USER && &answer[..] == OTP.as_bytes() {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -231,6 +259,28 @@ fn fixture(addr: SocketAddr) -> Fixture {
 }
 
 fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
+    fixture_built(addr, password, |resolver| {
+        RusshConnectionManager::new(resolver).expect("manager")
+    })
+}
+
+/// Fixture whose manager answers keyboard-interactive challenges through
+/// `prompter` (ARK-225).
+fn fixture_with_auth_prompter(
+    addr: SocketAddr,
+    password: &str,
+    prompter: Arc<dyn AuthPrompter>,
+) -> Fixture {
+    fixture_built(addr, password, move |resolver| {
+        RusshConnectionManager::with_auth_prompter(resolver, prompter).expect("manager")
+    })
+}
+
+fn fixture_built(
+    addr: SocketAddr,
+    password: &str,
+    build_manager: impl FnOnce(Arc<RepositoryAuthResolver>) -> RusshConnectionManager,
+) -> Fixture {
     host_key_policy_insecure();
     let host_id = HostId::new();
     let host = Host::create(
@@ -252,7 +302,7 @@ fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
     let secrets =
         Arc::new(MemorySecrets(Mutex::new(HashMap::from([(host_id, password.to_owned())]))));
     let resolver = Arc::new(RepositoryAuthResolver::new(hosts, secrets));
-    let manager = Arc::new(RusshConnectionManager::new(resolver).expect("manager"));
+    let manager = Arc::new(build_manager(resolver));
 
     Fixture {
         manager,
@@ -265,6 +315,36 @@ fn fixture_with_password(addr: SocketAddr, password: &str) -> Fixture {
         },
         host,
     }
+}
+
+/// Answers the first challenge with the fixed OTP. Returns whether `respond`
+/// found the pending id.
+fn answer_with_otp(
+    requests: std::sync::mpsc::Receiver<arka_infrastructure::AuthPromptRequest>,
+    handle: AuthPromptHandle,
+) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let request = requests.recv_timeout(Duration::from_secs(10)).expect("el prompt llega");
+        assert_eq!(request.prompts.len(), 1, "el servidor pide exactamente un campo");
+        assert!(!request.prompts[0].echo, "el OTP no debe mostrarse en claro");
+        assert!(
+            request.instructions.contains("código"),
+            "instructions inesperadas: {}",
+            request.instructions
+        );
+        handle.respond(request.id, vec![Zeroizing::new(OTP.to_string())])
+    })
+}
+
+/// Cancels the first challenge, as the user closing the modal would.
+fn cancel_first_prompt(
+    requests: std::sync::mpsc::Receiver<arka_infrastructure::AuthPromptRequest>,
+    handle: AuthPromptHandle,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let request = requests.recv_timeout(Duration::from_secs(10)).expect("el prompt llega");
+        assert!(handle.cancel(request.id), "cancelar un id pendiente debe funcionar");
+    })
 }
 
 fn drain_until_eof(
@@ -378,4 +458,67 @@ fn sftp_subsystem_rejection_is_reported() {
         transfer.list(&fixture.host, "/").expect_err("el servidor rechaza el subsistema SFTP");
 
     assert!(error.to_string().contains("SFTP"), "el error debe nombrar el subsistema: {error}");
+}
+
+#[test]
+fn keyboard_interactive_otp_opens_a_session() {
+    let server = start_server();
+    let (prompter, handle, requests) = auth_prompt_channel_with_timeout(Duration::from_secs(10));
+    let responder = answer_with_otp(requests, handle);
+
+    // The password is wrong, so the OTP challenge is the only way in: this
+    // exercises the real keyboard-interactive roundtrip.
+    let fixture = fixture_with_auth_prompter(server.addr, "wrong-password", prompter);
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("abrir exec");
+
+    let data = drain_until_eof(&receiver, Duration::from_secs(10)).expect("salida de exec");
+    assert!(
+        String::from_utf8_lossy(&data).contains(EXEC_MARKER),
+        "el canal debía abrirse tras responder el OTP"
+    );
+    assert!(responder.join().expect("responder termina"), "el id pendiente debe responderse");
+}
+
+#[test]
+fn cancelled_keyboard_interactive_reports_a_spanish_error() {
+    let server = start_server();
+    let (prompter, handle, requests) = auth_prompt_channel_with_timeout(Duration::from_secs(10));
+    let responder = cancel_first_prompt(requests, handle);
+
+    let fixture = fixture_with_auth_prompter(server.addr, "wrong-password", prompter);
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("abrir exec");
+
+    let error = drain_until_eof(&receiver, Duration::from_secs(10))
+        .expect_err("cancelar el OTP no puede abrir la sesión");
+    assert!(error.contains("interactiva"), "el error debe nombrar la autenticación: {error}");
+    assert!(
+        error.contains("canceló") || error.contains("tiempo límite"),
+        "el error debe explicar la cancelación o el tiempo agotado: {error}"
+    );
+    responder.join().expect("responder termina");
+}
+
+#[test]
+fn keyboard_interactive_without_prompter_fails_clearly() {
+    let server = start_server();
+    // A manager without a prompter (headless) must fail closed, not hang.
+    let fixture = fixture_with_password(server.addr, "wrong-password");
+    let (_channel, receiver) = fixture
+        .manager
+        .open_channel(&fixture.key, SshChannelRequest::Exec { command: "echo".into() })
+        .expect("abrir exec");
+
+    let error = drain_until_eof(&receiver, Duration::from_secs(10))
+        .expect_err("sin prompter el OTP no puede responderse");
+    assert!(error.contains("interactiva"), "el error debe nombrar la autenticación: {error}");
+    assert!(
+        error.contains("interfaz"),
+        "el error debe decir que no hay interfaz disponible: {error}"
+    );
 }

@@ -12,7 +12,10 @@ use russh::keys::{
     HashAlg, PublicKey, PublicKeyOrCertificate,
 };
 
-use crate::host_key_prompt::{HostKeyChallenge, HostKeyDecision, HostKeyPrompter, HostKeyStatus};
+use crate::{
+    auth_prompt::{AuthPromptDetails, AuthPromptField, AuthPromptResponse, AuthPrompter},
+    host_key_prompt::{HostKeyChallenge, HostKeyDecision, HostKeyPrompter, HostKeyStatus},
+};
 
 /// Environment variable that selects how server host keys are verified.
 const HOST_KEY_POLICY_ENV: &str = "ARKA_SSH_HOST_KEY_POLICY";
@@ -383,14 +386,135 @@ async fn authenticate_with_agent(
     bail!(describe_agent_rejection(hostname, username, offered, sign_failures))
 }
 
+/// Maximum number of keyboard-interactive rounds accepted before giving up.
+///
+/// A normal 2FA exchange needs one or two; the bound only stops a misbehaving
+/// server from looping forever.
+const MAX_INTERACTIVE_ROUNDS: usize = 8;
+
+/// Result of one keyboard-interactive authentication attempt.
+enum InteractiveOutcome {
+    Success,
+    Rejected,
+}
+
+/// Maps a russh prompt list into the UI-facing description.
+///
+/// Only the server text and the echo hint are carried: prompts never contain
+/// the user's answers.
+fn auth_prompt_details(
+    host_label: &str,
+    name: String,
+    instructions: String,
+    prompts: &[russh::client::Prompt],
+) -> AuthPromptDetails {
+    AuthPromptDetails {
+        host_label: host_label.to_string(),
+        name,
+        instructions,
+        prompts: prompts
+            .iter()
+            .map(|prompt| AuthPromptField { label: prompt.prompt.clone(), echo: prompt.echo })
+            .collect(),
+    }
+}
+
+/// Runs the blocking prompter on the blocking pool.
+///
+/// The prompt waits for a human (up to [`crate::auth_prompt::AUTH_PROMPT_TIMEOUT`]),
+/// so it must never occupy a tokio worker thread.
+async fn prompt_in_background(
+    prompter: Arc<dyn AuthPrompter>,
+    details: AuthPromptDetails,
+) -> Result<Option<AuthPromptResponse>> {
+    tokio::task::spawn_blocking(move || prompter.prompt(details)).await.map_err(|_| {
+        anyhow::anyhow!("el diálogo de autenticación interactiva terminó inesperadamente")
+    })
+}
+
+/// Completes keyboard-interactive authentication, asking the UI for answers.
+///
+/// The answers never reach a log: they go from the registry straight into the
+/// russh response. A cancel, timeout or missing prompter aborts with a Spanish
+/// error so the user knows the connection was not silently rejected.
+async fn authenticate_keyboard_interactive(
+    session: &mut ClientSession,
+    host_label: &str,
+    username: &str,
+    prompter: Option<Arc<dyn AuthPrompter>>,
+) -> Result<InteractiveOutcome> {
+    use russh::client::KeyboardInteractiveAuthResponse;
+
+    let mut response =
+        session.authenticate_keyboard_interactive_start(username, None::<String>).await?;
+
+    for _round in 0..MAX_INTERACTIVE_ROUNDS {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(InteractiveOutcome::Success),
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Ok(InteractiveOutcome::Rejected);
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
+                if prompts.is_empty() {
+                    // Banner-only request: acknowledge it without asking anything.
+                    response =
+                        session.authenticate_keyboard_interactive_respond(Vec::new()).await?;
+                    continue;
+                }
+                let Some(prompter) = prompter.clone() else {
+                    bail!(
+                        "el servidor {host_label} solicita autenticación interactiva (OTP o 2FA) y no hay una interfaz disponible para responder"
+                    );
+                };
+                let details = auth_prompt_details(host_label, name, instructions, &prompts);
+                let Some(answer) = prompt_in_background(prompter, details).await? else {
+                    bail!(
+                        "la autenticación interactiva de {username}@{host_label} se canceló o superó el tiempo límite"
+                    );
+                };
+                if answer.answers.len() != prompts.len() {
+                    bail!(
+                        "la respuesta interactiva de {username}@{host_label} no coincide con los {} campo(s) solicitados",
+                        prompts.len()
+                    );
+                }
+                let answers: Vec<String> =
+                    answer.answers.iter().map(|answer| answer.to_string()).collect();
+                response = session.authenticate_keyboard_interactive_respond(answers).await?;
+            }
+        }
+    }
+
+    bail!("el servidor {host_label} pidió demasiadas rondas de autenticación interactiva")
+}
+
 /// Connects and authenticates. Shared by the interactive shell and the metrics
 /// probe, so both use exactly the same auth path.
+///
+/// This wrapper keeps the historical signature; keyboard-interactive callers use
+/// [`connect_with_prompters`].
 pub(crate) async fn connect(
     hostname: &str,
     port: u16,
     username: &str,
     auth: &RemoteAuth,
     prompter: Option<Arc<dyn HostKeyPrompter>>,
+) -> Result<ClientSession> {
+    connect_with_prompters(hostname, port, username, auth, prompter, None).await
+}
+
+/// Connects and authenticates, optionally answering interactive challenges.
+///
+/// `auth_prompter` is required for servers that ask for a password, OTP or 2FA
+/// token through keyboard-interactive. Without it those challenges fail closed
+/// with a Spanish explanation.
+pub(crate) async fn connect_with_prompters(
+    hostname: &str,
+    port: u16,
+    username: &str,
+    auth: &RemoteAuth,
+    prompter: Option<Arc<dyn HostKeyPrompter>>,
+    auth_prompter: Option<Arc<dyn AuthPrompter>>,
 ) -> Result<ClientSession> {
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(90)),
@@ -418,9 +542,11 @@ pub(crate) async fn connect(
         }
     };
 
-    let auth_result = match auth {
+    let host_label = format!("{username}@{hostname}:{port}");
+    let mut primary_error: Option<anyhow::Error> = None;
+    let primary_success = match auth {
         RemoteAuth::Password(password) => {
-            session.authenticate_password(username, password.as_str()).await?
+            session.authenticate_password(username, password.as_str()).await?.success()
         }
         RemoteAuth::PrivateKey { path } => {
             let path = expand_tilde(path);
@@ -428,19 +554,39 @@ pub(crate) async fn connect(
                 .with_context(|| format!("no se pudo leer la clave {}", path.display()))?;
             let hash = session.best_supported_rsa_hash().await?.flatten();
             let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash);
-            session.authenticate_publickey(username, key).await?
+            session.authenticate_publickey(username, key).await?.success()
         }
         RemoteAuth::Agent => {
-            authenticate_with_agent(&mut session, hostname, username).await?;
-            return Ok(session);
+            match authenticate_with_agent(&mut session, hostname, username).await {
+                Ok(()) => true,
+                Err(error) => {
+                    // Keep the agent-specific reason in case keyboard-interactive is
+                    // not offered either.
+                    primary_error = Some(error);
+                    false
+                }
+            }
         }
     };
 
-    if !auth_result.success() {
-        bail!("autenticación SSH rechazada para {username}@{hostname}");
+    if primary_success {
+        return Ok(session);
     }
 
-    Ok(session)
+    // A failed primary method may be a 2FA flow where the server now expects
+    // keyboard-interactive answers (password + OTP, challenge questions).
+    match authenticate_keyboard_interactive(&mut session, &host_label, username, auth_prompter)
+        .await
+    {
+        Ok(InteractiveOutcome::Success) => return Ok(session),
+        Ok(InteractiveOutcome::Rejected) => {}
+        Err(error) => return Err(error),
+    }
+
+    if let Some(error) = primary_error {
+        return Err(error);
+    }
+    bail!("autenticación SSH rechazada para {username}@{hostname}")
 }
 
 pub(crate) fn expand_tilde(path: &Path) -> PathBuf {

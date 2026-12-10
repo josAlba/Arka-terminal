@@ -15,6 +15,7 @@
 // Production code must not panic on unwrap/expect; tests keep the ergonomic version.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod auth_prompt;
 pub mod builder;
 pub mod clock;
 pub mod config;
@@ -37,6 +38,12 @@ pub mod ssh_terminal;
 pub mod vault_file;
 pub mod workspace;
 
+pub use auth_prompt::{
+    prompt_channel as auth_prompt_channel,
+    prompt_channel_with_timeout as auth_prompt_channel_with_timeout, AuthPromptDetails,
+    AuthPromptField, AuthPromptHandle, AuthPromptRequest, AuthPromptResponse, AuthPrompter,
+    AUTH_PROMPT_TIMEOUT,
+};
 pub use builder::{bootstrap, ArkaRuntime, BootstrapError};
 pub use clock::{SystemClock, UuidIds};
 pub use config::{
