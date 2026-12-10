@@ -1,11 +1,14 @@
 use std::{
+    collections::HashMap,
     io::Read,
     process::{Command, Stdio},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use arka_application::{GitBranch, GitFileChange, GitOperations, GitOpsError};
+use arka_application::{
+    GitBranch, GitFileChange, GitOperations, GitOpsError, GitSubmodule, GitWorktree,
+};
 
 /// Upper bound for one interactive `git` invocation (ARK-603).
 ///
@@ -81,9 +84,202 @@ impl GitOperations for CliGitOperations {
             Err(error) => Err(error),
         }
     }
+
+    fn worktrees(&self, root: &str) -> Result<Vec<GitWorktree>, GitOpsError> {
+        let output = run_git(root, &["worktree", "list", "--porcelain"])?;
+        Ok(parse_worktrees(&output))
+    }
+
+    fn add_worktree(
+        &self,
+        root: &str,
+        path: &str,
+        branch: Option<&str>,
+        create_branch: bool,
+    ) -> Result<(), GitOpsError> {
+        validate_path_argument(path, "la ruta del worktree")?;
+        if create_branch {
+            let branch = branch
+                .ok_or_else(|| GitOpsError::new("hay que indicar la rama del worktree nuevo"))?;
+            validate_branch_name(branch)?;
+            // `git worktree add -b <branch> <path>`
+            return run_git(root, &["worktree", "add", "-b", branch, path]).map(|_| ());
+        }
+        if let Some(branch) = branch {
+            validate_branch_name(branch)?;
+            // `git worktree add <path> <branch>`
+            return run_git(root, &["worktree", "add", path, branch]).map(|_| ());
+        }
+        // `git worktree add <path>` (detached HEAD at the current commit).
+        run_git(root, &["worktree", "add", path]).map(|_| ())
+    }
+
+    fn remove_worktree(&self, root: &str, path: &str, force: bool) -> Result<(), GitOpsError> {
+        validate_path_argument(path, "la ruta del worktree")?;
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(path);
+        run_git(root, &args).map(|_| ())
+    }
+
+    fn submodules(&self, root: &str) -> Result<Vec<GitSubmodule>, GitOpsError> {
+        let output = run_git(root, &["submodule", "status", "--recursive"])?;
+        let mut submodules = parse_submodule_status(&output);
+        if submodules.is_empty() {
+            return Ok(submodules);
+        }
+        // `status` knows the path and commit but not the URL, which lives in
+        // `.gitmodules`. A missing or unreadable file leaves the URL empty
+        // instead of failing the whole listing.
+        let urls = run_git(
+            root,
+            &["config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.(path|url)$"],
+        )
+        .map(|output| parse_gitmodules_urls(&output))
+        .unwrap_or_default();
+        for submodule in &mut submodules {
+            if let Some(url) = urls.get(&submodule.path) {
+                submodule.url.clone_from(url);
+            }
+        }
+        Ok(submodules)
+    }
+
+    fn update_submodules(
+        &self,
+        root: &str,
+        init: bool,
+        recursive: bool,
+    ) -> Result<(), GitOpsError> {
+        let mut args = vec!["submodule", "update"];
+        if init {
+            args.push("--init");
+        }
+        if recursive {
+            args.push("--recursive");
+        }
+        run_git(root, &args).map(|_| ())
+    }
 }
 
-/// Parses `for-each-ref --format=%(refname:short)%00%(HEAD)` output.
+/// Escapes nothing: rejects a path that cannot be a single literal `git`
+/// argument. Paths with spaces are fine because the adapter passes them as one
+/// argument; a leading `-` would be read as an option and NUL cannot reach a
+/// process argument.
+fn validate_path_argument(path: &str, label: &str) -> Result<(), GitOpsError> {
+    if path.trim().is_empty() {
+        return Err(GitOpsError::new(format!("{label} no puede estar vacía")));
+    }
+    if path.contains('\0') {
+        return Err(GitOpsError::new(format!("{label} no puede contener bytes nulos")));
+    }
+    if path.starts_with('-') {
+        return Err(GitOpsError::new(format!("{label} no puede empezar por guion")));
+    }
+    Ok(())
+}
+
+/// Parses `git worktree list --porcelain`.
+///
+/// `git` emits a blank line between worktrees and always lists the main
+/// worktree first, so the first parsed entry is flagged as `is_main`. A branch
+/// line holds a full `refs/heads/...` ref; `detached` worktrees get `None`.
+fn parse_worktrees(output: &str) -> Vec<GitWorktree> {
+    let mut worktrees: Vec<GitWorktree> = Vec::new();
+    let mut current: Option<GitWorktree> = None;
+
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            if let Some(worktree) = current.take() {
+                worktrees.push(worktree);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(worktree) = current.take() {
+                worktrees.push(worktree);
+            }
+            current = Some(GitWorktree {
+                path: path.trim().to_owned(),
+                branch: None,
+                head: None,
+                is_main: false,
+            });
+        } else if let Some(head) = line.strip_prefix("HEAD ") {
+            if let Some(worktree) = current.as_mut() {
+                worktree.head = Some(head.trim().to_owned());
+            }
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            if let Some(worktree) = current.as_mut() {
+                let branch = branch.trim();
+                worktree.branch =
+                    Some(branch.strip_prefix("refs/heads/").unwrap_or(branch).to_owned());
+            }
+        }
+    }
+    if let Some(worktree) = current.take() {
+        worktrees.push(worktree);
+    }
+    if let Some(main) = worktrees.first_mut() {
+        main.is_main = true;
+    }
+    worktrees
+}
+
+/// Parses `git submodule status --recursive`.
+///
+/// Each line is `<marker><commit> <path>[ (<describe>)]`; the marker is `-`
+/// for an uninitialized submodule, `+` for a checkout that differs from the
+/// index and a space (or `U`) for a clean one.
+fn parse_submodule_status(output: &str) -> Vec<GitSubmodule> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut chars = line.chars();
+            let marker = chars.next()?;
+            if !matches!(marker, ' ' | '-' | '+' | 'U') {
+                return None;
+            }
+            let (commit, remainder) = chars.as_str().split_once(' ')?;
+            let path = remainder.split(" (").next()?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            Some(GitSubmodule {
+                path: path.to_owned(),
+                url: String::new(),
+                commit: commit.to_owned(),
+                initialized: marker != '-',
+            })
+        })
+        .collect()
+}
+
+/// Parses `git config --file .gitmodules --get-regexp` output into a
+/// `path -> url` map.
+///
+/// Lines look like `submodule.<name>.path <path>` and
+/// `submodule.<name>.url <url>`; the section name pairs both values even when
+/// it contains dots.
+fn parse_gitmodules_urls(output: &str) -> HashMap<String, String> {
+    let mut entries: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(".path") {
+            entries.entry(name.to_owned()).or_default().0 = Some(value.trim().to_owned());
+        } else if let Some(name) = rest.strip_suffix(".url") {
+            entries.entry(name.to_owned()).or_default().1 = Some(value.trim().to_owned());
+        }
+    }
+    entries.into_values().filter_map(|(path, url)| Some((path?, url?))).collect()
+}
 fn parse_branches(output: &str) -> Vec<GitBranch> {
     output
         .lines()
@@ -526,6 +722,171 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktrees_lists_the_main_worktree() {
+        let dir = temp_dir("worktree-list");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+
+        let worktrees = CliGitOperations.worktrees(root).unwrap();
+
+        assert_eq!(worktrees.len(), 1, "un repo recién creado tiene un worktree: {worktrees:?}");
+        let main = &worktrees[0];
+        assert!(main.is_main, "el primer worktree es el principal: {main:?}");
+        assert_eq!(
+            Path::new(&main.path),
+            fs::canonicalize(&dir).unwrap(),
+            "la ruta del worktree principal debe coincidir"
+        );
+        assert_eq!(main.branch.as_deref(), Some(current_branch(&dir).as_str()));
+        assert!(
+            main.head.as_deref().is_some_and(|head| head.len() >= 7),
+            "el HEAD debe ser un objeto git: {main:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_and_remove_worktree_roundtrip() {
+        let dir = temp_dir("worktree-add");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+        let linked = temp_dir("worktree-linked");
+        let linked_path = linked.to_str().unwrap().to_owned();
+
+        CliGitOperations.add_worktree(root, &linked_path, Some("feature/wt"), true).unwrap();
+
+        let worktrees = CliGitOperations.worktrees(root).unwrap();
+        assert_eq!(worktrees.len(), 2, "debe aparecer el worktree nuevo: {worktrees:?}");
+        let added = worktrees
+            .iter()
+            .find(|worktree| Path::new(&worktree.path) == fs::canonicalize(&linked).unwrap())
+            .expect("el worktree nuevo debe estar en la lista");
+        assert!(!added.is_main, "el worktree nuevo no es el principal");
+        assert_eq!(added.branch.as_deref(), Some("feature/wt"));
+
+        CliGitOperations.remove_worktree(root, &linked_path, false).unwrap();
+
+        let remaining = CliGitOperations.worktrees(root).unwrap();
+        assert_eq!(remaining.len(), 1, "el worktree eliminado debe desaparecer: {remaining:?}");
+        assert!(remaining[0].is_main);
+        assert!(!linked.exists(), "git debe borrar la ruta del worktree");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&linked);
+    }
+
+    #[test]
+    fn add_worktree_rejects_an_empty_path_without_touching_git() {
+        let dir = temp_dir("worktree-invalid");
+        init_repo(&dir);
+        let root = dir.to_str().unwrap();
+
+        let error = CliGitOperations.add_worktree(root, "  ", None, false).unwrap_err();
+        assert!(error.0.contains("vacía"), "mensaje inesperado: {}", error.0);
+
+        let nul = CliGitOperations.add_worktree(root, "/tmp/a\0b", None, false).unwrap_err();
+        assert!(nul.0.contains("nulos"), "mensaje inesperado: {}", nul.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_worktrees_flags_the_first_entry_and_strips_the_ref_prefix() {
+        let output = "worktree /repo\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /repo-wt\nHEAD 2222222222222222222222222222222222222222\ndetached\n";
+
+        let worktrees = parse_worktrees(output);
+
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees[0].is_main);
+        assert_eq!(worktrees[0].path, "/repo");
+        assert_eq!(worktrees[0].branch.as_deref(), Some("main"));
+        assert_eq!(worktrees[0].head.as_deref(), Some("1111111111111111111111111111111111111111"));
+        assert!(!worktrees[1].is_main);
+        assert_eq!(worktrees[1].path, "/repo-wt");
+        assert_eq!(worktrees[1].branch, None, "un worktree detached no tiene rama");
+        assert_eq!(worktrees[1].head.as_deref(), Some("2222222222222222222222222222222222222222"));
+    }
+
+    #[test]
+    fn parse_submodule_status_reads_markers_paths_and_commits() {
+        let output = concat!(
+            "-1111111111111111111111111111111111111111 vendor/sin-init\n",
+            "+2222222222222222222222222222222222222222 vendor/cambiado (heads/main)\n",
+            " 3333333333333333333333333333333333333333 vendor/limpio\n",
+        );
+
+        let submodules = parse_submodule_status(output);
+
+        assert_eq!(submodules.len(), 3, "se esperaban tres submodules: {submodules:?}");
+        assert!(!submodules[0].initialized, "el marcador - no está inicializado");
+        assert_eq!(submodules[0].path, "vendor/sin-init");
+        assert_eq!(submodules[0].commit, "1111111111111111111111111111111111111111");
+        assert!(submodules[1].initialized, "el marcador + está inicializado");
+        assert_eq!(submodules[1].path, "vendor/cambiado");
+        assert_eq!(submodules[1].commit, "2222222222222222222222222222222222222222");
+        assert!(submodules[2].initialized, "el marcador espacio está limpio");
+        assert_eq!(submodules[2].path, "vendor/limpio");
+    }
+
+    #[test]
+    fn parse_gitmodules_urls_pairs_path_and_url_by_name() {
+        let output = "submodule.vendor/lib.path vendor/lib\n\
+                      submodule.vendor/lib.url https://example.com/lib.git\n\
+                      submodule.otro.path otro\n\
+                      submodule.otro.url ../otro.git\n";
+
+        let urls = parse_gitmodules_urls(output);
+
+        assert_eq!(urls.get("vendor/lib").map(String::as_str), Some("https://example.com/lib.git"));
+        assert_eq!(urls.get("otro").map(String::as_str), Some("../otro.git"));
+    }
+
+    #[test]
+    fn submodules_lists_a_gitlink_and_reads_its_url() {
+        let origin = temp_dir("submodule-origin");
+        init_repo(&origin);
+        let commit = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let dir = temp_dir("submodule-main");
+        init_repo(&dir);
+        let origin_path = origin.to_str().unwrap();
+        fs::write(
+            dir.join(".gitmodules"),
+            format!("[submodule \"vendor/lib\"]\n\tpath = vendor/lib\n\turl = {origin_path}\n"),
+        )
+        .unwrap();
+        // A gitlink needs no clone, so the test never uses the `file` transport.
+        git_ok(
+            &dir,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},vendor/lib")],
+        );
+        git_ok(&dir, &["add", ".gitmodules"]);
+        git_ok(&dir, &["commit", "-qm", "add gitlink"]);
+        let root = dir.to_str().unwrap();
+
+        let submodules = CliGitOperations.submodules(root).unwrap();
+        assert_eq!(submodules.len(), 1, "debe listarse el submodule: {submodules:?}");
+        assert_eq!(submodules[0].path, "vendor/lib");
+        assert_eq!(submodules[0].url, origin_path);
+        assert!(!submodules[0].initialized, "un gitlink sin .git/modules no está inicializado");
+        assert_eq!(submodules[0].commit, commit);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
     }
 
     #[test]

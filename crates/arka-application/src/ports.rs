@@ -375,6 +375,31 @@ pub struct GitBranch {
     pub current: bool,
 }
 
+/// One worktree linked to a repository (ARK-606).
+///
+/// `branch` is `None` for a detached worktree and `head` is the commit it
+/// points at. `is_main` marks the original worktree of the repository, the one
+/// the UI opens by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub is_main: bool,
+}
+
+/// One submodule declared by a repository (ARK-607).
+///
+/// `commit` is the object id recorded in the index and `initialized` is false
+/// while the submodule has not been cloned yet (`-` in `git submodule status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSubmodule {
+    pub path: String,
+    pub url: String,
+    pub commit: String,
+    pub initialized: bool,
+}
+
 /// Failure while running a local git operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("error de git: {0}")]
@@ -406,6 +431,33 @@ pub trait GitOperations: Send + Sync {
     /// Switches to `branch`. When `create` is true the branch is created first
     /// (`git switch -c`), otherwise it must already exist.
     fn checkout(&self, root: &str, branch: &str, create: bool) -> Result<(), GitOpsError>;
+
+    /// Lists every worktree linked to the repository (ARK-606). The main
+    /// worktree is reported first with `is_main` set.
+    fn worktrees(&self, root: &str) -> Result<Vec<GitWorktree>, GitOpsError>;
+
+    /// Adds a worktree at `path`. When `create_branch` is set `branch` is
+    /// created in the new worktree (`git worktree add -b <branch> <path>`);
+    /// otherwise an existing `branch` is checked out there.
+    fn add_worktree(
+        &self,
+        root: &str,
+        path: &str,
+        branch: Option<&str>,
+        create_branch: bool,
+    ) -> Result<(), GitOpsError>;
+
+    /// Removes the worktree at `path`. `force` discards its uncommitted
+    /// changes (`git worktree remove --force <path>`).
+    fn remove_worktree(&self, root: &str, path: &str, force: bool) -> Result<(), GitOpsError>;
+
+    /// Lists the submodules of the repository and whether they are initialized
+    /// (ARK-607).
+    fn submodules(&self, root: &str) -> Result<Vec<GitSubmodule>, GitOpsError>;
+
+    /// Initializes (when `init`) and checks out the recorded submodule commits.
+    fn update_submodules(&self, root: &str, init: bool, recursive: bool)
+        -> Result<(), GitOpsError>;
 }
 
 /// Reads candidate hosts from an OpenSSH client configuration.

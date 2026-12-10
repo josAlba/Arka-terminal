@@ -8,16 +8,19 @@ use crate::{
         DuplicateHostHandler, ExportVault, ExportVaultHandler, ForwardList, ForwardListHandler,
         ForwardStart, ForwardStartHandler, ForwardStop, ForwardStopHandler, GitBranches,
         GitBranchesHandler, GitCheckout, GitCheckoutHandler, GitCommit, GitCommitHandler, GitDiff,
-        GitDiffHandler, GitStage, GitStageHandler, GitStatus, GitStatusHandler, GitUnstage,
-        GitUnstageHandler, ImportSshConfig, ImportSshConfigHandler, ImportVault,
-        ImportVaultHandler, InspectRemoteWorkspace, InspectRemoteWorkspaceHandler,
-        InspectWorkspace, InspectWorkspaceHandler, OpenLocalTerminal, OpenLocalTerminalHandler,
-        QuickConnect, QuickConnectHandler, ResizeSession, ResizeSessionHandler, SaveProfile,
-        SaveProfileHandler, SetFavoriteHost, SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler,
-        SftpList, SftpListHandler, SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler,
-        SftpRename, SftpRenameHandler, SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler,
-        UpdateProfileAvatar, UpdateProfileAvatarHandler, UpdateSnippet, UpdateSnippetHandler,
-        WriteToSession, WriteToSessionHandler,
+        GitDiffHandler, GitStage, GitStageHandler, GitStatus, GitStatusHandler, GitSubmoduleUpdate,
+        GitSubmoduleUpdateHandler, GitSubmodules, GitSubmodulesHandler, GitUnstage,
+        GitUnstageHandler, GitWorktreeAdd, GitWorktreeAddHandler, GitWorktreeRemove,
+        GitWorktreeRemoveHandler, GitWorktrees, GitWorktreesHandler, ImportSshConfig,
+        ImportSshConfigHandler, ImportVault, ImportVaultHandler, InspectRemoteWorkspace,
+        InspectRemoteWorkspaceHandler, InspectWorkspace, InspectWorkspaceHandler,
+        OpenLocalTerminal, OpenLocalTerminalHandler, QuickConnect, QuickConnectHandler,
+        ResizeSession, ResizeSessionHandler, SaveProfile, SaveProfileHandler, SetFavoriteHost,
+        SetFavoriteHostHandler, SftpDelete, SftpDeleteHandler, SftpList, SftpListHandler,
+        SftpMkdir, SftpMkdirHandler, SftpRead, SftpReadHandler, SftpRename, SftpRenameHandler,
+        SftpWrite, SftpWriteHandler, UpdateHost, UpdateHostHandler, UpdateProfileAvatar,
+        UpdateProfileAvatarHandler, UpdateSnippet, UpdateSnippetHandler, WriteToSession,
+        WriteToSessionHandler,
     },
     cqrs::{Command, CommandBus, Query, QueryBus},
     error::ApplicationError,
@@ -158,6 +161,16 @@ impl Application {
         commands.register::<GitCommit, _>(GitCommitHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitBranches, _>(GitBranchesHandler::new(Arc::clone(&deps.git_ops)));
         commands.register::<GitCheckout, _>(GitCheckoutHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitWorktrees, _>(GitWorktreesHandler::new(Arc::clone(&deps.git_ops)));
+        commands
+            .register::<GitWorktreeAdd, _>(GitWorktreeAddHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitWorktreeRemove, _>(GitWorktreeRemoveHandler::new(Arc::clone(
+            &deps.git_ops,
+        )));
+        commands.register::<GitSubmodules, _>(GitSubmodulesHandler::new(Arc::clone(&deps.git_ops)));
+        commands.register::<GitSubmoduleUpdate, _>(GitSubmoduleUpdateHandler::new(Arc::clone(
+            &deps.git_ops,
+        )));
         commands.register::<SftpList, _>(SftpListHandler::new(
             Arc::clone(&deps.hosts),
             Arc::clone(&deps.file_transfer),

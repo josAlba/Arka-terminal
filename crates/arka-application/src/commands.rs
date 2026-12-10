@@ -13,9 +13,9 @@ use crate::{
     ports::{
         clamp_read_limit, validate_forward_rule, validate_remote_path, ActiveForward, Clock,
         FileTransfer, FileTransferError, ForwardError, ForwardHandle, ForwardRule, GitBranch,
-        GitFileChange, GitOperations, GitOpsError, HostRepository, IdGenerator, MetricsProbe,
-        MetricsTarget, PortForwarder, ProfileRepository, RemoteAuth, RemoteEntry,
-        RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
+        GitFileChange, GitOperations, GitOpsError, GitSubmodule, GitWorktree, HostRepository,
+        IdGenerator, MetricsProbe, MetricsTarget, PortForwarder, ProfileRepository, RemoteAuth,
+        RemoteEntry, RemoteWorkspaceInspector, SecretStore, SessionRepository, SnippetRepository,
         SshConfigImporter, TerminalBackend, TerminalEvent, TerminalSpec, VaultDocument, VaultError,
         VaultHost, VaultProfile, VaultSnippet, VaultStore, WorkspaceInspector,
         DEFAULT_FILE_READ_LIMIT, VAULT_VERSION,
@@ -1149,6 +1149,163 @@ impl CommandHandler<GitCheckout> for GitCheckoutHandler {
             ));
         }
         self.git.checkout(&command.root, &command.branch, command.create).map_err(git_error)
+    }
+}
+
+/// Lists the worktrees linked to a local repository (ARK-606).
+#[derive(Debug, Clone)]
+pub struct GitWorktrees {
+    pub root: String,
+}
+
+impl Command for GitWorktrees {
+    type Output = Vec<GitWorktree>;
+}
+
+pub struct GitWorktreesHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitWorktreesHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitWorktrees> for GitWorktreesHandler {
+    fn handle(&self, command: GitWorktrees) -> Result<Vec<GitWorktree>, ApplicationError> {
+        self.git.worktrees(&command.root).map_err(git_error)
+    }
+}
+
+/// Adds a worktree, optionally creating its branch (ARK-606).
+#[derive(Debug, Clone)]
+pub struct GitWorktreeAdd {
+    pub root: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub create_branch: bool,
+}
+
+impl Command for GitWorktreeAdd {
+    type Output = ();
+}
+
+pub struct GitWorktreeAddHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitWorktreeAddHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitWorktreeAdd> for GitWorktreeAddHandler {
+    fn handle(&self, command: GitWorktreeAdd) -> Result<(), ApplicationError> {
+        if command.path.trim().is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "la ruta del worktree no puede estar vacía".to_owned(),
+            ));
+        }
+        let branch = command.branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty());
+        if command.create_branch && branch.is_none() {
+            return Err(ApplicationError::InvalidInput(
+                "hay que indicar la rama del worktree nuevo".to_owned(),
+            ));
+        }
+        self.git
+            .add_worktree(&command.root, &command.path, branch, command.create_branch)
+            .map_err(git_error)
+    }
+}
+
+/// Removes a linked worktree (ARK-606).
+#[derive(Debug, Clone)]
+pub struct GitWorktreeRemove {
+    pub root: String,
+    pub path: String,
+    pub force: bool,
+}
+
+impl Command for GitWorktreeRemove {
+    type Output = ();
+}
+
+pub struct GitWorktreeRemoveHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitWorktreeRemoveHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitWorktreeRemove> for GitWorktreeRemoveHandler {
+    fn handle(&self, command: GitWorktreeRemove) -> Result<(), ApplicationError> {
+        if command.path.trim().is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "la ruta del worktree no puede estar vacía".to_owned(),
+            ));
+        }
+        self.git.remove_worktree(&command.root, &command.path, command.force).map_err(git_error)
+    }
+}
+
+/// Lists the submodules of a local repository (ARK-607).
+#[derive(Debug, Clone)]
+pub struct GitSubmodules {
+    pub root: String,
+}
+
+impl Command for GitSubmodules {
+    type Output = Vec<GitSubmodule>;
+}
+
+pub struct GitSubmodulesHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitSubmodulesHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitSubmodules> for GitSubmodulesHandler {
+    fn handle(&self, command: GitSubmodules) -> Result<Vec<GitSubmodule>, ApplicationError> {
+        self.git.submodules(&command.root).map_err(git_error)
+    }
+}
+
+/// Initializes and checks out the recorded submodule commits (ARK-607).
+#[derive(Debug, Clone)]
+pub struct GitSubmoduleUpdate {
+    pub root: String,
+    pub init: bool,
+    pub recursive: bool,
+}
+
+impl Command for GitSubmoduleUpdate {
+    type Output = ();
+}
+
+pub struct GitSubmoduleUpdateHandler {
+    git: Arc<dyn GitOperations>,
+}
+
+impl GitSubmoduleUpdateHandler {
+    pub fn new(git: Arc<dyn GitOperations>) -> Self {
+        Self { git }
+    }
+}
+
+impl CommandHandler<GitSubmoduleUpdate> for GitSubmoduleUpdateHandler {
+    fn handle(&self, command: GitSubmoduleUpdate) -> Result<(), ApplicationError> {
+        self.git
+            .update_submodules(&command.root, command.init, command.recursive)
+            .map_err(git_error)
     }
 }
 

@@ -14,11 +14,12 @@ use arka_application::{
     FileTransferError, ForwardError, ForwardHandle, ForwardId, ForwardList, ForwardRule,
     ForwardStart, ForwardStop, GetHost, GetKnownHostKeys, GetProfile, GetSession, GitBranch,
     GitBranches, GitCheckout, GitCommit, GitDiff, GitFileChange, GitOperations, GitOpsError,
-    GitStage, GitStatus, GitUnstage, HostRepository, IdGenerator, ImportReport, ImportSshConfig,
-    ImportVault, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView, KnownHostsError,
-    KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe, MetricsTarget, OpenLocalTerminal,
-    PortForwarder, ProbeError, ProfileRepository, QuickConnect, RemoteAuth, RemoteEntry,
-    RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
+    GitStage, GitStatus, GitSubmodule, GitSubmoduleUpdate, GitSubmodules, GitUnstage, GitWorktree,
+    GitWorktreeAdd, GitWorktreeRemove, GitWorktrees, HostRepository, IdGenerator, ImportReport,
+    ImportSshConfig, ImportVault, ImportedHost, InspectRemoteWorkspace, KnownHostKeyView,
+    KnownHostsError, KnownHostsInspector, ListHosts, ListSnippets, MetricsProbe, MetricsTarget,
+    OpenLocalTerminal, PortForwarder, ProbeError, ProfileRepository, QuickConnect, RemoteAuth,
+    RemoteEntry, RemoteWorkspaceInspector, RepositoryError, SaveProfile, SecretError, SecretStore,
     SessionRepository, SetFavoriteHost, SftpDelete, SftpList, SftpMkdir, SftpRead, SftpRename,
     SftpWrite, SnippetRepository, SshConfigError, SshConfigImporter, TerminalBackend,
     TerminalError, TerminalEvent, TerminalSpec, UpdateHost, UpdateProfileAvatar, UpdateSnippet,
@@ -354,6 +355,11 @@ struct FakeGitOps {
     files: Mutex<Vec<GitFileChange>>,
     branches: Mutex<Vec<GitBranch>>,
     checkouts: Mutex<Vec<(String, String, bool)>>,
+    worktrees: Mutex<Vec<GitWorktree>>,
+    worktree_adds: Mutex<Vec<(String, String, Option<String>, bool)>>,
+    worktree_removals: Mutex<Vec<(String, String, bool)>>,
+    submodules: Mutex<Vec<GitSubmodule>>,
+    submodule_updates: Mutex<Vec<(String, bool, bool)>>,
     diff: Mutex<String>,
     diffs: Mutex<Vec<(String, String, bool)>>,
     staged: Mutex<Vec<(String, String)>>,
@@ -369,6 +375,14 @@ impl FakeGitOps {
 
     fn set_branches(&self, branches: Vec<GitBranch>) {
         *self.branches.lock().unwrap() = branches;
+    }
+
+    fn set_worktrees(&self, worktrees: Vec<GitWorktree>) {
+        *self.worktrees.lock().unwrap() = worktrees;
+    }
+
+    fn set_submodules(&self, submodules: Vec<GitSubmodule>) {
+        *self.submodules.lock().unwrap() = submodules;
     }
 
     fn set_diff(&self, diff: &str) {
@@ -432,6 +446,52 @@ impl GitOperations for FakeGitOps {
     fn checkout(&self, root: &str, branch: &str, create: bool) -> Result<(), GitOpsError> {
         self.fail_if_configured()?;
         self.checkouts.lock().unwrap().push((root.to_owned(), branch.to_owned(), create));
+        Ok(())
+    }
+
+    fn worktrees(&self, root: &str) -> Result<Vec<GitWorktree>, GitOpsError> {
+        self.fail_if_configured()?;
+        assert!(!root.is_empty(), "el comando debe llevar el root del repo");
+        Ok(self.worktrees.lock().unwrap().clone())
+    }
+
+    fn add_worktree(
+        &self,
+        root: &str,
+        path: &str,
+        branch: Option<&str>,
+        create_branch: bool,
+    ) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.worktree_adds.lock().unwrap().push((
+            root.to_owned(),
+            path.to_owned(),
+            branch.map(str::to_owned),
+            create_branch,
+        ));
+        Ok(())
+    }
+
+    fn remove_worktree(&self, root: &str, path: &str, force: bool) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.worktree_removals.lock().unwrap().push((root.to_owned(), path.to_owned(), force));
+        Ok(())
+    }
+
+    fn submodules(&self, root: &str) -> Result<Vec<GitSubmodule>, GitOpsError> {
+        self.fail_if_configured()?;
+        assert!(!root.is_empty(), "el comando debe llevar el root del repo");
+        Ok(self.submodules.lock().unwrap().clone())
+    }
+
+    fn update_submodules(
+        &self,
+        root: &str,
+        init: bool,
+        recursive: bool,
+    ) -> Result<(), GitOpsError> {
+        self.fail_if_configured()?;
+        self.submodule_updates.lock().unwrap().push((root.to_owned(), init, recursive));
         Ok(())
     }
 }
@@ -1813,6 +1873,188 @@ fn git_errors_are_surfaced_as_spanish_application_errors() {
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
+}
+
+fn git_worktree(path: &str, branch: Option<&str>, is_main: bool) -> GitWorktree {
+    GitWorktree {
+        path: path.into(),
+        branch: branch.map(Into::into),
+        head: Some("abc1234".into()),
+        is_main,
+    }
+}
+
+#[test]
+fn git_worktrees_returns_the_reported_worktrees() {
+    let fixture = fixture();
+    let worktrees = vec![
+        git_worktree("/repo", Some("main"), true),
+        git_worktree("/repo-feature", Some("feature/x"), false),
+    ];
+    fixture.git_ops.set_worktrees(worktrees.clone());
+
+    let reported = fixture.app.dispatch(GitWorktrees { root: "/repo".into() }).unwrap();
+
+    assert_eq!(reported, worktrees);
+}
+
+#[test]
+fn git_worktree_add_forwards_root_path_branch_and_create_flag() {
+    let fixture = fixture();
+
+    fixture
+        .app
+        .dispatch(GitWorktreeAdd {
+            root: "/repo".into(),
+            path: "/repo-wt".into(),
+            branch: Some("feature/wt".into()),
+            create_branch: true,
+        })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(GitWorktreeAdd {
+            root: "/repo".into(),
+            path: "/repo-detached".into(),
+            branch: None,
+            create_branch: false,
+        })
+        .unwrap();
+
+    assert_eq!(
+        fixture.git_ops.worktree_adds.lock().unwrap().as_slice(),
+        &[
+            ("/repo".to_owned(), "/repo-wt".to_owned(), Some("feature/wt".to_owned()), true),
+            ("/repo".to_owned(), "/repo-detached".to_owned(), None, false),
+        ]
+    );
+}
+
+#[test]
+fn git_worktree_add_rejects_a_blank_path_without_touching_git() {
+    let fixture = fixture();
+
+    let error = fixture
+        .app
+        .dispatch(GitWorktreeAdd {
+            root: "/repo".into(),
+            path: "   ".into(),
+            branch: None,
+            create_branch: false,
+        })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("ruta"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(
+        fixture.git_ops.worktree_adds.lock().unwrap().is_empty(),
+        "no se debe invocar git con una ruta vacía"
+    );
+}
+
+#[test]
+fn git_worktree_add_requires_a_branch_when_creating_one() {
+    let fixture = fixture();
+
+    let error = fixture
+        .app
+        .dispatch(GitWorktreeAdd {
+            root: "/repo".into(),
+            path: "/repo-wt".into(),
+            branch: Some("  ".into()),
+            create_branch: true,
+        })
+        .unwrap_err();
+
+    match error {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("rama"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(fixture.git_ops.worktree_adds.lock().unwrap().is_empty());
+}
+
+#[test]
+fn git_worktree_remove_forwards_root_path_and_force() {
+    let fixture = fixture();
+
+    fixture
+        .app
+        .dispatch(GitWorktreeRemove { root: "/repo".into(), path: "/repo-wt".into(), force: true })
+        .unwrap();
+
+    assert_eq!(
+        fixture.git_ops.worktree_removals.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), "/repo-wt".to_owned(), true)]
+    );
+}
+
+#[test]
+fn git_submodules_returns_the_reported_submodules() {
+    let fixture = fixture();
+    let submodules = vec![
+        GitSubmodule {
+            path: "vendor/lib".into(),
+            url: "https://example.com/lib.git".into(),
+            commit: "abc1234".into(),
+            initialized: true,
+        },
+        GitSubmodule {
+            path: "vendor/pending".into(),
+            url: "../pending.git".into(),
+            commit: "def5678".into(),
+            initialized: false,
+        },
+    ];
+    fixture.git_ops.set_submodules(submodules.clone());
+
+    let reported = fixture.app.dispatch(GitSubmodules { root: "/repo".into() }).unwrap();
+
+    assert_eq!(reported, submodules);
+}
+
+#[test]
+fn git_submodule_update_forwards_init_and_recursive() {
+    let fixture = fixture();
+
+    fixture
+        .app
+        .dispatch(GitSubmoduleUpdate { root: "/repo".into(), init: true, recursive: true })
+        .unwrap();
+    fixture
+        .app
+        .dispatch(GitSubmoduleUpdate { root: "/repo".into(), init: false, recursive: false })
+        .unwrap();
+
+    assert_eq!(
+        fixture.git_ops.submodule_updates.lock().unwrap().as_slice(),
+        &[("/repo".to_owned(), true, true), ("/repo".to_owned(), false, false)]
+    );
+}
+
+#[test]
+fn git_worktree_and_submodule_errors_are_surfaced() {
+    let fixture = fixture();
+    fixture.git_ops.fail_with(GitOpsError::new("no es un repositorio git"));
+
+    let worktrees = fixture.app.dispatch(GitWorktrees { root: "/tmp".into() }).unwrap_err();
+    match worktrees {
+        arka_application::ApplicationError::InvalidInput(message) => {
+            assert!(message.contains("no es un repositorio"), "mensaje inesperado: {message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let update = fixture
+        .app
+        .dispatch(GitSubmoduleUpdate { root: "/tmp".into(), init: true, recursive: true })
+        .unwrap_err();
+    assert!(matches!(update, arka_application::ApplicationError::InvalidInput(_)));
 }
 
 // ---------------------------------------------------------------------------
