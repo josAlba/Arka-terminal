@@ -54,6 +54,16 @@ cargo build --release -p arka-ui
 El paquete se llama `arka-ui` y el binario resultante es `arka`; al instalarlo
 se renombra a `arka-terminal` para que coincida con la entrada de escritorio.
 
+### Windows y ConPTY
+
+En Windows, el terminal local usa `portable-pty`, que se apoya en **ConPTY**
+(Windows 10 1809+). Si `SHELL` no está definido se usa `%COMSPEC%`
+(`cmd.exe`); PowerShell también funciona si lo configuras como shell. La CI
+compila y ejecuta los tests en `windows-latest`.
+
+Limitaciones: la integración de shell automática es solo para bash/zsh
+locales; en Windows no se inyecta nada. Los artefactos siguen sin firma.
+
 ### Diagnóstico y datos
 
 Si activas `crash_reports`/`telemetry` en `config.json`, los informes y

@@ -842,6 +842,19 @@ impl OpenLocalTerminalHandler {
     }
 }
 
+/// Shell used when `$SHELL` is unavailable. On Windows this is the system
+/// command processor, which portable-pty runs through ConPTY.
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        "/bin/bash".to_owned()
+    }
+}
+
 impl CommandHandler<OpenLocalTerminal> for OpenLocalTerminalHandler {
     fn handle(&self, command: OpenLocalTerminal) -> Result<TerminalOpened, ApplicationError> {
         let session_id = self.ids.session_id();
@@ -852,7 +865,7 @@ impl CommandHandler<OpenLocalTerminal> for OpenLocalTerminalHandler {
             .shell
             .filter(|shell| !shell.trim().is_empty())
             .or_else(|| std::env::var("SHELL").ok())
-            .unwrap_or_else(|| "/bin/bash".to_owned());
+            .unwrap_or_else(default_shell);
         let spec = TerminalSpec::Local {
             shell,
             cwd: std::env::current_dir().ok(),
