@@ -5263,12 +5263,8 @@ impl ArkaApp {
                 ui.add_space(6.0);
                 field(ui, &self.theme, "Nombre (opcional)", &mut draft.name, "Producción");
                 field(ui, &self.theme, "Host o IP", &mut draft.hostname, "ssh.example.com");
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| field(ui, &self.theme, "Puerto", &mut draft.port, "22"));
-                    ui.vertical(|ui| {
-                        field(ui, &self.theme, "Usuario", &mut draft.username, "deploy")
-                    });
-                });
+                field(ui, &self.theme, "Puerto", &mut draft.port, "22");
+                field(ui, &self.theme, "Usuario", &mut draft.username, "deploy");
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Autenticación")).small().color(self.theme.muted));
                 ui.horizontal(|ui| {
@@ -5710,14 +5706,8 @@ impl ArkaApp {
                 ui.add_space(6.0);
                 field(ui, &self.theme, "Nombre", &mut draft.name, "Producción");
                 field(ui, &self.theme, "Host o IP", &mut draft.hostname, "ssh.example.com");
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        field(ui, &self.theme, "Puerto", &mut draft.port, "22");
-                    });
-                    ui.vertical(|ui| {
-                        field(ui, &self.theme, "Usuario", &mut draft.username, "deploy");
-                    });
-                });
+                field(ui, &self.theme, "Puerto", &mut draft.port, "22");
+                field(ui, &self.theme, "Usuario", &mut draft.username, "deploy");
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Autenticación")).small().color(self.theme.muted));
                 ui.horizontal(|ui| {
@@ -5808,6 +5798,22 @@ impl ArkaApp {
                     .on_hover_text(
                         "Conecta para métricas, git, SFTP y reenvíos sin abrir una terminal.",
                     );
+                ui.add_space(6.0);
+                ui.label(RichText::new(t("Alertas de métricas")).small().color(self.theme.muted));
+                ui.columns(2, |cols| {
+                    field(&mut cols[0], &self.theme, "CPU %", &mut draft.alert_cpu, "90");
+                    field(&mut cols[1], &self.theme, "RAM %", &mut draft.alert_ram, "90");
+                });
+                ui.columns(2, |cols| {
+                    field(&mut cols[0], &self.theme, "Disco %", &mut draft.alert_disk, "90");
+                    field(
+                        &mut cols[1],
+                        &self.theme,
+                        "Carga × núcleos",
+                        &mut draft.alert_load,
+                        "1.0",
+                    );
+                });
 
                 if draft.is_editing() {
                     ui.add_space(6.0);
@@ -6696,8 +6702,14 @@ fn host_card(
             }
             theme::avatar(ui, None, &theme::initials(&host.name), accent, 30.0);
             ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 96.0).max(120.0));
                 ui.label(RichText::new(&host.name).strong());
-                ui.label(RichText::new(host.endpoint()).small().monospace().color(palette.muted));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(host.endpoint()).small().monospace().color(palette.muted),
+                    )
+                    .truncate(),
+                );
                 if let Some(reason) = reason {
                     ui.label(
                         RichText::new(format!("coincide por {reason}"))

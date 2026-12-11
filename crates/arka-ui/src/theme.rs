@@ -178,21 +178,59 @@ pub fn clamp_font_size(size: u16) -> u16 {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy constants
+// Active palette accessors
 //
-// terminal.rs is owned by another change and still reads these constants.
-// Keep them pointing at the dark palette so that file compiles; new UI code
-// should use the `Theme` value stored in `ArkaApp` instead.
+// Terminal/chat code reads the palette through these functions so the selected
+// theme applies without threading `Theme` through every render function.
 // ---------------------------------------------------------------------------
 
-pub const CARD: Color32 = DARK.card;
-pub const TEXT: Color32 = DARK.text;
-pub const MUTED: Color32 = DARK.muted;
-pub const TERM_BG: Color32 = DARK.term_bg;
-pub const TERM_FG: Color32 = DARK.term_fg;
-pub const GREEN: Color32 = DARK.green;
-pub const AMBER: Color32 = DARK.amber;
-pub const RED: Color32 = DARK.red;
+static CURRENT: std::sync::OnceLock<std::sync::RwLock<Theme>> = std::sync::OnceLock::new();
+
+/// Stores the active palette.
+pub fn set_current(theme: Theme) {
+    let lock = CURRENT.get_or_init(|| std::sync::RwLock::new(DARK));
+    if let Ok(mut current) = lock.write() {
+        *current = theme;
+    }
+}
+
+#[must_use]
+pub fn current() -> Theme {
+    CURRENT.get_or_init(|| std::sync::RwLock::new(DARK)).read().map(|theme| *theme).unwrap_or(DARK)
+}
+
+#[must_use]
+pub fn card() -> Color32 {
+    current().card
+}
+#[must_use]
+pub fn text() -> Color32 {
+    current().text
+}
+#[must_use]
+pub fn muted() -> Color32 {
+    current().muted
+}
+#[must_use]
+pub fn term_bg() -> Color32 {
+    current().term_bg
+}
+#[must_use]
+pub fn term_fg() -> Color32 {
+    current().term_fg
+}
+#[must_use]
+pub fn green() -> Color32 {
+    current().green
+}
+#[must_use]
+pub fn amber() -> Color32 {
+    current().amber
+}
+#[must_use]
+pub fn red() -> Color32 {
+    current().red
+}
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
 
 /// Appearance chosen by the user: theme family plus font size, and the active
@@ -332,6 +370,7 @@ impl Theme {
 /// the next frame. `Monospace` is part of the style, which makes every label
 /// that does not hardcode a size follow the selected font size automatically.
 pub fn apply(ctx: &Context, theme: &Theme) {
+    set_current(*theme);
     let mut visuals = match theme.kind {
         ThemeKind::Claro => Visuals::light(),
         ThemeKind::Oscuro | ThemeKind::AltoContraste => Visuals::dark(),
@@ -559,11 +598,11 @@ pub fn initials(name: &str) -> String {
 #[must_use]
 pub fn load_color(value: f32) -> Color32 {
     if value >= 85.0 {
-        RED
+        red()
     } else if value >= 65.0 {
-        AMBER
+        amber()
     } else {
-        GREEN
+        green()
     }
 }
 
@@ -688,12 +727,12 @@ mod tests {
 
     #[test]
     fn load_color_uses_red_amber_green_thresholds() {
-        assert_eq!(load_color(100.0), RED);
-        assert_eq!(load_color(85.0), RED);
-        assert_eq!(load_color(84.9), AMBER);
-        assert_eq!(load_color(65.0), AMBER);
-        assert_eq!(load_color(64.9), GREEN);
-        assert_eq!(load_color(0.0), GREEN);
+        assert_eq!(load_color(100.0), DARK.red);
+        assert_eq!(load_color(85.0), DARK.red);
+        assert_eq!(load_color(84.9), DARK.amber);
+        assert_eq!(load_color(65.0), DARK.amber);
+        assert_eq!(load_color(64.9), DARK.green);
+        assert_eq!(load_color(0.0), DARK.green);
     }
 
     #[test]

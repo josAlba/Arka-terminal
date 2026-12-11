@@ -63,13 +63,13 @@ impl TabStatus {
     }
 
     #[must_use]
-    pub const fn color(self) -> Color32 {
+    pub fn color(self) -> Color32 {
         match self {
-            Self::Connecting => theme::AMBER,
-            Self::Connected => theme::GREEN,
-            Self::Reconnecting => theme::AMBER,
-            Self::Closed => theme::MUTED,
-            Self::Failed => theme::RED,
+            Self::Connecting => theme::amber(),
+            Self::Connected => theme::green(),
+            Self::Reconnecting => theme::amber(),
+            Self::Closed => theme::muted(),
+            Self::Failed => theme::red(),
         }
     }
 }
@@ -798,9 +798,9 @@ pub fn exit_chip(exit_code: Option<i32>) -> String {
 #[must_use]
 pub fn exit_chip_color(exit_code: Option<i32>) -> Color32 {
     match exit_code {
-        Some(0) => theme::GREEN,
-        Some(_) => theme::RED,
-        None => theme::AMBER,
+        Some(0) => theme::green(),
+        Some(_) => theme::red(),
+        None => theme::amber(),
     }
 }
 
@@ -2287,11 +2287,11 @@ impl SessionTab {
         let mut select = None;
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("tmux")).small().strong().color(theme::AMBER));
+            ui.label(RichText::new(t("tmux")).small().strong().color(theme::amber()));
             if exited {
-                ui.label(RichText::new(t("cliente terminado")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("cliente terminado")).small().color(theme::muted()));
             } else if windows.is_empty() {
-                ui.label(RichText::new(t("iniciando…")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("iniciando…")).small().color(theme::muted()));
             }
             for (id, name) in &windows {
                 if ui
@@ -2317,7 +2317,7 @@ impl SessionTab {
                 }
             }
             ui.label(
-                RichText::new(t("el teclado no se reenvía al panel")).small().color(theme::MUTED),
+                RichText::new(t("el teclado no se reenvía al panel")).small().color(theme::muted()),
             );
         });
         if let Some(id) = select {
@@ -2337,59 +2337,43 @@ impl SessionTab {
     }
 
     fn render_toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        // Wrapped on purpose: the terminal can be narrow (split panes, sidebar
+        // and metrics visible at once) and an unwrapped row used to paint over
+        // the neighbouring panels.
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t("●")).size(10.0).color(self.status.color()));
             ui.label(RichText::new(&self.title).strong());
-            ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
+            ui.label(RichText::new(&self.subtitle).small().color(theme::muted()));
             if let Some(cwd) = &self.cwd {
-                theme::chip(ui, &cwd.display().to_string(), theme::MUTED);
+                theme::chip(ui, &cwd.display().to_string(), theme::muted());
             }
             self.render_key_chip(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(self.status.label()).small().color(self.status.color()));
-                let mut scrollback = self.scrollback();
-                let selector = egui::ComboBox::from_id_salt(("scrollback", self.id))
-                    .selected_text(format!("Historial {}", scrollback_label(scrollback)))
-                    .show_ui(ui, |ui| {
-                        for option in SCROLLBACK_OPTIONS {
-                            ui.selectable_value(&mut scrollback, option, scrollback_label(option));
-                        }
-                    });
-                selector.response.on_hover_text(
-                    "Líneas de scrollback del terminal. Reducirlo descarta el historial guardado.",
-                );
-                if scrollback != self.scrollback {
-                    self.set_scrollback(scrollback);
-                }
-                if ui.selectable_label(self.raw_mode, t("Terminal")).clicked() {
-                    self.raw_mode = true;
-                }
-                if ui.selectable_label(!self.raw_mode, t("Chat")).clicked() {
-                    self.raw_mode = false;
-                }
-                if !self.raw_mode
-                    && ui
-                        .selectable_label(self.rich_render, "Render enriquecido")
-                        .on_hover_text(
-                            "Colorea rutas, errores y avisos; el texto copiado no cambia",
-                        )
-                        .clicked()
-                {
-                    self.rich_render = !self.rich_render;
-                }
-                if !self.raw_mode && ui.small_button(t("Copiar todo")).clicked() {
-                    ui.ctx().copy_text(transcript(&self.chat));
-                }
-                if !self.raw_mode
-                    && ui
-                        .small_button("Exportar")
-                        .on_hover_text(t("Copiar la conversación en Markdown"))
-                        .clicked()
-                {
-                    self.export_to_clipboard(ui.ctx());
-                }
+            ui.separator();
+            if ui.selectable_label(!self.raw_mode, t("Chat")).clicked() {
+                self.raw_mode = false;
+            }
+            if ui.selectable_label(self.raw_mode, t("Terminal")).clicked() {
+                self.raw_mode = true;
+            }
+            let mut scrollback = self.scrollback();
+            let selector = egui::ComboBox::from_id_salt(("scrollback", self.id))
+                .selected_text(format!("{} {}", t("Historial"), scrollback_label(scrollback)))
+                .show_ui(ui, |ui| {
+                    for option in SCROLLBACK_OPTIONS {
+                        ui.selectable_value(&mut scrollback, option, scrollback_label(option));
+                    }
+                });
+            selector.response.on_hover_text(
+                "Líneas de scrollback del terminal. Reducirlo descarta el historial guardado.",
+            );
+            if scrollback != self.scrollback {
+                self.set_scrollback(scrollback);
+            }
+            ui.label(RichText::new(self.status.label()).small().color(self.status.color()));
+            if !self.raw_mode {
+                ui.separator();
                 if ui
-                    .selectable_label(self.search_open, "Buscar")
+                    .selectable_label(self.search_open, t("Buscar"))
                     .on_hover_text(t("Buscar en la conversación (Ctrl+F)"))
                     .clicked()
                 {
@@ -2398,6 +2382,23 @@ impl SessionTab {
                     } else {
                         self.open_search();
                     }
+                }
+                if ui.small_button(t("Copiar todo")).clicked() {
+                    ui.ctx().copy_text(transcript(&self.chat));
+                }
+                if ui
+                    .small_button(t("Exportar"))
+                    .on_hover_text(t("Copiar la conversación en Markdown"))
+                    .clicked()
+                {
+                    self.export_to_clipboard(ui.ctx());
+                }
+                if ui
+                    .selectable_label(self.rich_render, t("Render enriquecido"))
+                    .on_hover_text("Colorea rutas, errores y avisos; el texto copiado no cambia")
+                    .clicked()
+                {
+                    self.rich_render = !self.rich_render;
                 }
                 let mut shell = self.shell_integration_shell;
                 egui::ComboBox::from_id_salt(("shell_integration", self.id))
@@ -2409,7 +2410,7 @@ impl SessionTab {
                     });
                 self.shell_integration_shell = shell;
                 if ui
-                    .small_button("Integración de shell")
+                    .small_button(t("Integración de shell"))
                     .on_hover_text(
                         "Copia un fragmento para bash/zsh con OSC 7 y OSC 133. Arka no modifica tu shell automáticamente.",
                     )
@@ -2417,13 +2418,11 @@ impl SessionTab {
                 {
                     self.copy_shell_integration(ui.ctx());
                 }
-            });
-            // Ctrl+F opens the search only in chat mode: in raw mode the same
-            // chord is forwarded to the remote shell as ^F (see `key_bytes`).
-            if !self.raw_mode && ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
-                self.open_search();
             }
         });
+        if !self.raw_mode && ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
+            self.open_search();
+        }
     }
 
     fn open_search(&mut self) {
@@ -2513,7 +2512,7 @@ impl SessionTab {
         let Some(info) = self.key_info.as_deref() else {
             return;
         };
-        let color = theme::GREEN;
+        let color = theme::green();
         let response = egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30))
             .corner_radius(CornerRadius::same(8))
@@ -2555,7 +2554,11 @@ impl SessionTab {
         }
         let pending = self.rerun_confirm.as_ref().map(|pending| pending.command.as_str());
         let rich = self.rich_render;
-        let height = (ui.available_height() - 52.0).max(140.0);
+        // Reserve the composer and, when shown, the suggestion strip above it;
+        // otherwise the strip pushes the input below the window.
+        let suggestions_height =
+            if !self.completion_dismissed && suggestions_visible(&self.input) { 44.0 } else { 0.0 };
+        let height = (ui.available_height() - 52.0 - suggestions_height).max(120.0);
         let range = visible_range(self.chat.len(), CHAT_WINDOW_MESSAGES, self.chat_expanded_pages);
         let visible = &self.chat[range.clone()];
         // The texture cache is taken out of `self` so the chat closure can pass
@@ -2608,7 +2611,7 @@ impl SessionTab {
                         ui.label(
                             RichText::new(format!("{} mensajes anteriores ocultos", range.start))
                                 .small()
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     });
                 }
@@ -2743,12 +2746,12 @@ impl SessionTab {
         }
         let mut picked = None;
         egui::Frame::new()
-            .fill(theme::CARD)
+            .fill(theme::card())
             .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(t("Sugerencias")).small().color(theme::MUTED));
+                    ui.label(RichText::new(t("Sugerencias")).small().color(theme::muted()));
                     for suggestion in &suggestions {
                         if ui
                             .small_button(RichText::new(suggestion).monospace())
@@ -2775,9 +2778,9 @@ impl SessionTab {
         let mut next = false;
         let mut clear = false;
         let mut close = false;
-        egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(6).show(ui, |ui| {
+        egui::Frame::new().fill(theme::card()).corner_radius(8).inner_margin(6).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t("Buscar")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("Buscar")).small().color(theme::muted()));
                 let width = (ui.available_width() - 330.0).max(110.0);
                 let response = ui.add_sized(
                     [width, 24.0],
@@ -2794,7 +2797,7 @@ impl SessionTab {
                 } else {
                     search_status(self.search_current.unwrap_or(0), self.search_matches.len())
                 };
-                ui.label(RichText::new(status).small().color(theme::MUTED));
+                ui.label(RichText::new(status).small().color(theme::muted()));
                 previous = ui.small_button(t("Anterior")).clicked();
                 next = ui.small_button(t("Siguiente")).clicked();
                 clear = ui.small_button(t("Limpiar")).clicked();
@@ -2833,9 +2836,9 @@ impl SessionTab {
         }
         egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(
-                theme::AMBER.r(),
-                theme::AMBER.g(),
-                theme::AMBER.b(),
+                theme::amber().r(),
+                theme::amber().g(),
+                theme::amber().b(),
                 30,
             ))
             .corner_radius(8)
@@ -2845,7 +2848,7 @@ impl SessionTab {
                     ui.label(
                         RichText::new(t("Aplicación de pantalla completa detectada"))
                             .small()
-                            .color(theme::AMBER),
+                            .color(theme::amber()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(t("Usar terminal real")).clicked() {
@@ -2884,7 +2887,7 @@ impl SessionTab {
             self.flush_resize(app);
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(6), theme::TERM_BG);
+        painter.rect_filled(rect, CornerRadius::same(6), theme::term_bg());
         let origin = rect.min + Vec2::new(4.0, 4.0);
         let grid_rect = Rect::from_min_size(
             origin,
@@ -2898,7 +2901,7 @@ impl SessionTab {
                 let y = origin.y + f32::from(row) * row_height;
                 let mut run = String::new();
                 let mut run_start = 0u16;
-                let mut run_fg = theme::TERM_FG;
+                let mut run_fg = theme::term_fg();
                 for col in 0..cols {
                     let Some(cell) = screen.cell(row, col) else {
                         continue;
@@ -2906,12 +2909,12 @@ impl SessionTab {
                     if cell.is_wide_continuation() {
                         continue;
                     }
-                    let mut foreground = vt_color(cell.fgcolor(), theme::TERM_FG);
-                    let mut background = vt_color(cell.bgcolor(), theme::TERM_BG);
+                    let mut foreground = vt_color(cell.fgcolor(), theme::term_fg());
+                    let mut background = vt_color(cell.bgcolor(), theme::term_bg());
                     if cell.inverse() {
                         std::mem::swap(&mut foreground, &mut background);
                     }
-                    if background != theme::TERM_BG {
+                    if background != theme::term_bg() {
                         let cell_rect = Rect::from_min_size(
                             Pos2::new(origin.x + f32::from(col) * char_width, y),
                             Vec2::new(char_width, row_height),
@@ -3001,13 +3004,19 @@ impl SessionTab {
                 Rect::from_min_size(position, Vec2::new(width, row_height)),
                 CornerRadius::same(2),
                 Color32::from_rgba_unmultiplied(
-                    theme::AMBER.r(),
-                    theme::AMBER.g(),
-                    theme::AMBER.b(),
+                    theme::amber().r(),
+                    theme::amber().g(),
+                    theme::amber().b(),
                     45,
                 ),
             );
-            painter.text(position, Align2::LEFT_TOP, &self.ime_preedit, font.clone(), theme::AMBER);
+            painter.text(
+                position,
+                Align2::LEFT_TOP,
+                &self.ime_preedit,
+                font.clone(),
+                theme::amber(),
+            );
         }
 
         // In tmux control mode the keyboard belongs to the tmux client;
@@ -3161,16 +3170,16 @@ impl SessionTab {
         let mut export = false;
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("MÉTRICAS")).small().color(theme::MUTED));
+            ui.label(RichText::new(t("MÉTRICAS")).small().color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.metrics.latest.is_some() && ui.small_button(t("Exportar")).clicked() {
                     export = true;
                 }
-                ui.label(RichText::new(t("cada 2 s")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("cada 2 s")).small().color(theme::muted()));
             });
         });
         ui.label(RichText::new(&self.title).strong().size(17.0));
-        ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
+        ui.label(RichText::new(&self.subtitle).small().color(theme::muted()));
         ui.add_space(8.0);
         if export {
             let csv = metrics_csv(&self.metrics.samples);
@@ -3182,19 +3191,19 @@ impl SessionTab {
         if let Some(error) = &self.metrics.error {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(
-                    theme::RED.r(),
-                    theme::RED.g(),
-                    theme::RED.b(),
+                    theme::red().r(),
+                    theme::red().g(),
+                    theme::red().b(),
                     28,
                 ))
                 .corner_radius(8)
                 .inner_margin(8)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(error).small().color(theme::RED));
+                    ui.label(RichText::new(error).small().color(theme::red()));
                     ui.label(
                         RichText::new(probe_error_hint(classify_probe_error(error)))
                             .small()
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 });
             ui.add_space(6.0);
@@ -3204,9 +3213,9 @@ impl SessionTab {
             if born.elapsed() < ALERT_COOLDOWN {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(
-                        theme::AMBER.r(),
-                        theme::AMBER.g(),
-                        theme::AMBER.b(),
+                        theme::amber().r(),
+                        theme::amber().g(),
+                        theme::amber().b(),
                         30,
                     ))
                     .corner_radius(8)
@@ -3219,7 +3228,7 @@ impl SessionTab {
                                 alert.message
                             ))
                             .small()
-                            .color(theme::AMBER),
+                            .color(theme::amber()),
                         );
                     });
                 ui.add_space(6.0);
@@ -3241,14 +3250,14 @@ impl SessionTab {
                     }
                     _ => "límites del contenedor".to_string(),
                 };
-                egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(8).show(
+                egui::Frame::new().fill(theme::card()).corner_radius(8).inner_margin(8).show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t("CONTENEDOR")).small().color(theme::MUTED));
+                            ui.label(RichText::new(t("CONTENEDOR")).small().color(theme::muted()));
                             ui.label(RichText::new(container).strong().small());
                         });
-                        ui.label(RichText::new(detail).small().color(theme::MUTED));
+                        ui.label(RichText::new(detail).small().color(theme::muted()));
                     },
                 );
                 ui.add_space(6.0);
@@ -3331,16 +3340,16 @@ impl SessionTab {
             ui.add_space(6.0);
 
             if let Some(load) = metrics.load_average() {
-                egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+                egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(
                     ui,
                     |ui| {
-                        ui.label(RichText::new(t("CARGA MEDIA")).small().color(theme::MUTED));
+                        ui.label(RichText::new(t("CARGA MEDIA")).small().color(theme::muted()));
                         ui.horizontal(|ui| {
                             for (label, value) in
                                 [("1m", load[0]), ("5m", load[1]), ("15m", load[2])]
                             {
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(label).small().color(theme::MUTED));
+                                    ui.label(RichText::new(label).small().color(theme::muted()));
                                     ui.label(
                                         RichText::new(format!("{value:.2}")).strong().size(16.0),
                                     );
@@ -3364,14 +3373,16 @@ impl SessionTab {
                 || read_rate.is_some()
                 || write_rate.is_some();
             if has_rates || (rx_total.is_some() && tx_total.is_some()) {
-                egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+                egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t("RED")).small().color(theme::MUTED));
+                            ui.label(RichText::new(t("RED")).small().color(theme::muted()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if has_rates {
-                                    ui.label(RichText::new(t("ahora")).small().color(theme::MUTED));
+                                    ui.label(
+                                        RichText::new(t("ahora")).small().color(theme::muted()),
+                                    );
                                 }
                             });
                         });
@@ -3401,7 +3412,7 @@ impl SessionTab {
                             ui.label(
                                 RichText::new(format!("Desde el arranque: RX {rx} · TX {tx}"))
                                     .small()
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                         }
                     },
@@ -3414,17 +3425,17 @@ impl SessionTab {
                 ui.add_space(6.0);
             }
 
-            egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
+            egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t("UPTIME")).small().color(theme::MUTED));
+                        ui.label(RichText::new(t("UPTIME")).small().color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(metrics.uptime_human()).strong());
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t("MUESTRA")).small().color(theme::MUTED));
+                        ui.label(RichText::new(t("MUESTRA")).small().color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(
@@ -3435,7 +3446,7 @@ impl SessionTab {
                                         .to_string(),
                                 )
                                 .small()
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                             );
                         });
                     });
@@ -3445,29 +3456,29 @@ impl SessionTab {
             ui.add_space(10.0);
             if let Some(summary) = history_summary(&self.metrics.history) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(t("Historial")).small().color(theme::MUTED));
+                    ui.label(RichText::new(t("Historial")).small().color(theme::muted()));
                     ui.label(
                         RichText::new(format!(
                             "mín {:.0}% · med {:.0}% · máx {:.0}%",
                             summary.min, summary.avg, summary.max
                         ))
                         .small()
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 });
             }
-            ui.label(RichText::new(t("CPU (últimas muestras)")).small().color(theme::MUTED));
+            ui.label(RichText::new(t("CPU (últimas muestras)")).small().color(theme::muted()));
             sparkline(ui, &self.metrics.history, &self.metrics.history_times, accent);
         } else if self.metrics.pending {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
-                ui.label(RichText::new(t("Midiendo el servidor…")).color(theme::MUTED));
+                ui.label(RichText::new(t("Midiendo el servidor…")).color(theme::muted()));
             });
         } else {
             ui.label(
                 RichText::new(t("Aún no hay métricas. Abre una sesión activa."))
                     .small()
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         }
 
@@ -4171,7 +4182,7 @@ fn render_message(
         ChatRole::System => {
             ui.add_space(2.0);
             ui.vertical_centered(|ui| {
-                let color = if matched { theme::AMBER } else { theme::MUTED };
+                let color = if matched { theme::amber() } else { theme::muted() };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (piece, highlighted) in highlight_pieces(&message.text, 0, active_match) {
@@ -4214,7 +4225,7 @@ fn render_message(
                 frame.show(ui, |ui| {
                     ui.set_max_width((ui.available_width() * 0.72).max(160.0));
                     ui.vertical(|ui| {
-                        render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
+                        render_linked_text(ui, &message.text, theme::text(), active_match, rich);
                         ui.horizontal(|ui| {
                             if ui.small_button(t("Copiar")).clicked() {
                                 ui.ctx().copy_text(message.text.clone());
@@ -4241,7 +4252,7 @@ fn render_message(
             ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
                 theme::avatar(ui, None, ">_", Color32::from_rgb(43, 51, 64), 26.0);
                 let mut frame = egui::Frame::new()
-                    .fill(theme::CARD)
+                    .fill(theme::card())
                     .corner_radius(12)
                     .inner_margin(egui::Margin::same(10));
                 if matched {
@@ -4264,7 +4275,7 @@ fn render_message(
                                         RichText::new(command)
                                             .monospace()
                                             .small()
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
                                 }
                             });
@@ -4274,12 +4285,18 @@ fn render_message(
                             render_linked_text(
                                 ui,
                                 &collapsed_preview(&message.text),
-                                theme::TEXT,
+                                theme::text(),
                                 active_match,
                                 rich,
                             );
                         } else {
-                            render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
+                            render_linked_text(
+                                ui,
+                                &message.text,
+                                theme::text(),
+                                active_match,
+                                rich,
+                            );
                         }
                         render_inline_images(ui, &message.images, textures);
                         ui.horizontal(|ui| {
@@ -4389,12 +4406,12 @@ fn decode_inline_image(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 /// Background of the active match, translucent so the glyphs stay readable.
 fn active_match_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(theme::AMBER.r(), theme::AMBER.g(), theme::AMBER.b(), 90)
+    Color32::from_rgba_unmultiplied(theme::amber().r(), theme::amber().g(), theme::amber().b(), 90)
 }
 
 /// Outline that marks a message holding at least one match.
 fn match_outline() -> Color32 {
-    Color32::from_rgba_unmultiplied(theme::AMBER.r(), theme::AMBER.g(), theme::AMBER.b(), 130)
+    Color32::from_rgba_unmultiplied(theme::amber().r(), theme::amber().g(), theme::amber().b(), 130)
 }
 
 /// Renders monospace chat text, turning `http(s)` URLs into Ctrl+click links.
@@ -4422,12 +4439,12 @@ fn render_linked_text(
         } else if is_image_placeholder(line) {
             // Detected image protocols are never decoded: the placeholder is
             // the whole rendering, and the original bytes stay out of the chat.
-            theme::chip(ui, line.trim(), theme::MUTED);
+            theme::chip(ui, line.trim(), theme::muted());
         } else {
             let kind = if rich { classify_line(line) } else { LineKind::Plain };
             let line_color = match kind {
-                LineKind::Error => theme::RED,
-                LineKind::Warning => theme::AMBER,
+                LineKind::Error => theme::red(),
+                LineKind::Warning => theme::amber(),
                 LineKind::Path => link_color,
                 LineKind::Plain => color,
             };
@@ -4496,12 +4513,12 @@ fn human_bytes_short(bytes: u64) -> String {
 
 /// Compact per-core grid: a small labeled bar for each logical core.
 fn core_grid(ui: &mut Ui, usage: &[f32]) {
-    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+    egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("NÚCLEOS")).small().color(theme::MUTED));
+            ui.label(RichText::new(t("NÚCLEOS")).small().color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{} hilos", usage.len())).small().color(theme::MUTED),
+                    RichText::new(format!("{} hilos", usage.len())).small().color(theme::muted()),
                 );
             });
         });
@@ -4530,14 +4547,14 @@ fn core_grid_columns(available_width: f32) -> usize {
 fn core_cell(ui: &mut Ui, index: usize, usage: f32) {
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{index}")).small().color(theme::MUTED));
+            ui.label(RichText::new(format!("{index}")).small().color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("{usage:.0}%")).small().strong());
             });
         });
         let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 6.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(3), theme::TERM_BG);
+        painter.rect_filled(rect, CornerRadius::same(3), theme::term_bg());
         let ratio = (usage / 100.0).clamp(0.0, 1.0);
         if ratio > 0.0 {
             let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * ratio, rect.height()));
@@ -4547,11 +4564,11 @@ fn core_cell(ui: &mut Ui, index: usize, usage: f32) {
 }
 
 fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32) {
-    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+    egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).small().color(theme::MUTED));
+            ui.label(RichText::new(title).small().color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(hint).small().color(theme::MUTED));
+                ui.label(RichText::new(hint).small().color(theme::muted()));
             });
         });
         ui.label(RichText::new(value).strong().size(24.0).color(color));
@@ -4562,15 +4579,15 @@ fn metric_card(ui: &mut Ui, title: &str, value: &str, hint: &str, color: Color32
 /// tooltip because that number is not a bare ICMP ping.
 fn latency_card(ui: &mut Ui, milliseconds: f64) {
     let response = egui::Frame::new()
-        .fill(theme::CARD)
+        .fill(theme::card())
         .corner_radius(10)
         .inner_margin(10)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t("LATENCIA (ida y vuelta)")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("LATENCIA (ida y vuelta)")).small().color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(latency_quality(milliseconds)).small().color(theme::MUTED),
+                        RichText::new(latency_quality(milliseconds)).small().color(theme::muted()),
                     );
                 });
             });
@@ -4592,7 +4609,7 @@ fn latency_card(ui: &mut Ui, milliseconds: f64) {
 /// Compact `label` + value pair for the throughput section.
 fn rate_cell(ui: &mut Ui, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).small().color(theme::MUTED));
+        ui.label(RichText::new(label).small().color(theme::muted()));
         ui.label(RichText::new(value).strong().size(16.0));
     });
     ui.add_space(16.0);
@@ -4600,20 +4617,20 @@ fn rate_cell(ui: &mut Ui, label: &str, value: &str) {
 
 /// Busiest processes with a small CPU bar each.
 fn top_processes_card(ui: &mut Ui, processes: &[TopProcess]) {
-    egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
+    egui::Frame::new().fill(theme::card()).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("PROCESOS")).small().color(theme::MUTED));
+            ui.label(RichText::new(t("PROCESOS")).small().color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{} con más CPU", processes.len()))
                         .small()
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             });
         });
         for process in processes {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}", process.pid())).small().color(theme::MUTED));
+                ui.label(RichText::new(format!("{}", process.pid())).small().color(theme::muted()));
                 ui.label(RichText::new(process.name()).small().strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -4630,7 +4647,7 @@ fn top_processes_card(ui: &mut Ui, processes: &[TopProcess]) {
 fn process_bar(ui: &mut Ui, cpu_percent: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), theme::TERM_BG);
+    painter.rect_filled(rect, CornerRadius::same(2), theme::term_bg());
     let fraction = cpu_bar_fraction(cpu_percent);
     if fraction > 0.0 {
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * fraction, rect.height()));
@@ -4649,7 +4666,7 @@ fn sparkline(ui: &mut Ui, values: &[f32], times: &[chrono::DateTime<chrono::Utc>
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::hover());
     response.on_hover_text(sparkline_tooltip(values, times, 8));
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), theme::TERM_BG);
+    painter.rect_filled(rect, CornerRadius::same(8), theme::term_bg());
     if values.len() < 2 {
         return;
     }
@@ -4720,11 +4737,11 @@ pub fn latency_quality(milliseconds: f64) -> &'static str {
 #[must_use]
 pub fn latency_color(milliseconds: f64) -> Color32 {
     if milliseconds < 80.0 {
-        theme::GREEN
+        theme::green()
     } else if milliseconds < 200.0 {
-        theme::AMBER
+        theme::amber()
     } else {
-        theme::RED
+        theme::red()
     }
 }
 
@@ -5007,7 +5024,7 @@ mod tests {
         assert_eq!(status, TabStatus::Reconnecting);
         assert_eq!(message, "Reconectando (intento 3)…");
         assert_eq!(status.label(), "reconectando");
-        assert_eq!(status.color(), theme::AMBER);
+        assert_eq!(status.color(), theme::amber());
         assert!(status.is_active(), "una pestaña que reconecta sigue viva");
     }
 
@@ -5358,9 +5375,9 @@ mod tests {
         assert_eq!(exit_chip(Some(1)), "✗ 1");
         assert_eq!(exit_chip(None), "…");
 
-        assert_eq!(exit_chip_color(Some(0)), theme::GREEN);
-        assert_eq!(exit_chip_color(Some(2)), theme::RED);
-        assert_eq!(exit_chip_color(None), theme::AMBER);
+        assert_eq!(exit_chip_color(Some(0)), theme::green());
+        assert_eq!(exit_chip_color(Some(2)), theme::red());
+        assert_eq!(exit_chip_color(None), theme::amber());
     }
 
     #[test]
