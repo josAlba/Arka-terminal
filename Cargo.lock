@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "arka-application"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arka-domain",
  "chrono",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "arka-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "md-5",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "arka-infrastructure"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "arka-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arka-application",
  "arka-domain",

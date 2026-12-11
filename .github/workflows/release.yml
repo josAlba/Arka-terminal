@@ -106,9 +106,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Finder must see a real .app; a bare UNIX binary opens Terminal.
+          ARKA_VERSION="${VERSION#v}" bash packaging/macos-bundle.sh
           STAGE="dist/arka-terminal-${VERSION}"
           mkdir -p "$STAGE"
-          cp target/release/arka README.md LICENSE "$STAGE"/
+          cp -R "dist/Arka Terminal.app" "$STAGE"/
+          cp README.md LICENSE "$STAGE"/
           (cd dist && zip -r "${ASSET}.zip" "arka-terminal-${VERSION}")
           rm -rf "$STAGE"
 

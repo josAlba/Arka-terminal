@@ -1,3 +1,5 @@
+// On Windows release builds the GUI owns the process: no extra console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // Production code must not panic on unwrap/expect; tests keep the ergonomic version.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 

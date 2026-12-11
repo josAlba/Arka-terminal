@@ -3921,7 +3921,7 @@ impl ArkaApp {
                                             .color(self.theme.muted),
                                         );
                                         ui.add_space(6.0);
-                                        field(ui, &self.theme, "Nombre", &mut draft.name, "José Alba");
+                                        field(ui, &self.theme, "Nombre", &mut draft.name, "Tu nombre");
                                     }
                                     1 => {
                                         ui.label(
@@ -5969,7 +5969,7 @@ impl ArkaApp {
                     });
                 });
                 ui.add_space(8.0);
-                let name_field = field(ui, &self.theme, "Nombre", &mut draft.name, "José Alba");
+                let name_field = field(ui, &self.theme, "Nombre", &mut draft.name, "Tu nombre");
                 if self.profile_focus_pending {
                     name_field.request_focus();
                     self.profile_focus_pending = false;

@@ -236,7 +236,7 @@ binarios.
 
 ## Diagnóstico y privacidad
 
-Los artefactos publicados no incluyen telemetría activa: `crash_reports` y
+En macOS la release publica `Arka Terminal.app` dentro del zip: ábrelo con Finder y arrástralo a Aplicaciones. No ejecutes el binario interno desde Terminal. Los artefactos publicados no incluyen telemetría activa: `crash_reports` y
 `telemetry` están apagados por defecto y, si se activan, solo escriben en el
 directorio de datos del usuario. Los binarios de macOS/Windows siguen sin firma
 de distribución; el CI los compila, pero no los notariza.
