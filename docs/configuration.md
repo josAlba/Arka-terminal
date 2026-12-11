@@ -39,6 +39,7 @@ defecto.
 | `shell_integration` | `"auto"` | Añade OSC 7/133 a bash/zsh locales con rc generados. Apagado por defecto. |
 | `update_manifest_url` | URL | Manifiesto firmado de actualizaciones (ARK-804). |
 | `update_public_key` | base64 | Clave Ed25519 que firma el manifiesto. |
+| `voice_command` | texto | Comando externo de voz a texto; imprime la transcripción en stdout. |
 | `portable` | booleano | Guarda los datos en `./arka-data`. |
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
 | `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
@@ -277,3 +278,25 @@ compacto (mismo orden). Firma con
 
 Limitaciones: no hay instalación automática ni claves de release publicadas;
 la URL y la clave las eliges tú, así que sirve también para un servidor propio.
+
+## Voz a texto (ARK-515)
+
+Arka no graba audio ni empaqueta un modelo de reconocimiento. Si configuras
+`voice_command`, la paleta (**Ctrl+K → Dictado por voz**) ejecuta ese comando
+sin shell (programa y argumentos separados por espacios), espera hasta 60 s y
+inserta su **stdout** en el composer de la pestaña enfocada.
+
+Ejemplos:
+
+```json
+{ "voice_command": "whisper-cli --model /modelos/ggml-base.bin --output-txt -f /tmp/arka.wav" }
+```
+
+```json
+{ "voice_command": "/home/tu/bin/dictado" }
+```
+
+Limitaciones: Arka no captura micrófono; el comando debe encargarse de grabar y
+transcribir. Un comando que no termine en 60 s se descarta (el proceso puede
+seguir vivo; ciérralo tú). No se envía audio a ninguna red salvo la que use el
+propio comando.

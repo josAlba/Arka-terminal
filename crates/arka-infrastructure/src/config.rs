@@ -83,6 +83,9 @@ pub struct ArkaConfig {
     pub update_manifest_url: Option<String>,
     /// Base64 Ed25519 public key used to verify the update manifest.
     pub update_public_key: Option<String>,
+    /// External speech-to-text command (ARK-515). It must print the
+    /// transcription to stdout; Arka never records or uploads audio itself.
+    pub voice_command: Option<String>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -129,6 +132,8 @@ pub struct ResolvedConfig {
     pub update_manifest_url: Option<String>,
     /// Base64 Ed25519 public key, if configured.
     pub update_public_key: Option<String>,
+    /// External speech-to-text command, if configured.
+    pub voice_command: Option<String>,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -231,6 +236,10 @@ pub fn resolve_with(
             .filter(|value| !value.is_empty()),
         update_public_key: config
             .update_public_key
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        voice_command: config
+            .voice_command
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
         source,

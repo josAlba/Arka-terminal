@@ -72,6 +72,8 @@ pub struct ArkaApp {
     update_url: Option<String>,
     update_key: Option<String>,
     update: Option<UpdatePanel>,
+    voice_command: Option<String>,
+    voice: Option<VoiceState>,
     pending_profile_delete: Option<ProfileView>,
     profile_create_pending: bool,
     onboarding: Option<ProfileDraft>,
@@ -185,6 +187,19 @@ struct ForwardsPanel {
     target_host: String,
     target_port: String,
     error: Option<String>,
+}
+
+/// External speech-to-text request (ARK-515).
+struct VoiceState {
+    rx: Option<Receiver<Result<String, String>>>,
+    deadline: Instant,
+}
+
+/// Splits a configured transcription command into program and arguments.
+fn voice_words(command: &str) -> Option<(String, Vec<String>)> {
+    let mut words = command.split_whitespace();
+    let program = words.next()?.to_owned();
+    Some((program, words.map(str::to_owned).collect()))
 }
 
 /// Signed update check state (ARK-804).
@@ -469,6 +484,7 @@ enum PaletteAction {
     OpenChanges,
     Dashboard,
     Broadcast,
+    Voice,
 }
 
 impl PaletteAction {
@@ -489,6 +505,7 @@ impl PaletteAction {
             Self::RefreshGit => "Refrescar git".to_owned(),
             Self::OpenChanges => "Abrir cambios".to_owned(),
             Self::Dashboard => "Dashboard de hosts".to_owned(),
+            Self::Voice => "Dictado por voz".to_owned(),
             Self::Broadcast => "Broadcast a pestañas".to_owned(),
         }
     }
@@ -1464,6 +1481,8 @@ impl ArkaApp {
             update_url: runtime.config.update_manifest_url.clone(),
             update_key: runtime.config.update_public_key.clone(),
             update: None,
+            voice_command: runtime.config.voice_command.clone(),
+            voice: None,
             pending_profile_delete: None,
             profile_create_pending: false,
             onboarding,
@@ -2526,6 +2545,7 @@ impl ArkaApp {
             PaletteAction::OpenChanges,
             PaletteAction::Dashboard,
             PaletteAction::Broadcast,
+            PaletteAction::Voice,
         ]);
         actions
     }
@@ -2610,6 +2630,7 @@ impl ArkaApp {
                 }
             }
             PaletteAction::Dashboard => self.dashboard = true,
+            PaletteAction::Voice => self.start_voice(),
             PaletteAction::OpenChanges => {
                 let root = self
                     .git
@@ -4002,6 +4023,89 @@ impl ArkaApp {
         self.render_palette(ctx);
         self.render_exec_only(ctx);
         self.render_dashboard(ctx);
+    }
+
+    /// Runs the configured speech-to-text command in a worker thread and
+    /// inserts its stdout into the focused composer (ARK-515).
+    fn start_voice(&mut self) {
+        if self.voice.is_some() {
+            self.info("Ya hay un dictado en curso.");
+            return;
+        }
+        let Some(command) = self.voice_command.clone() else {
+            self.error(
+                "Configura voice_command en config.json con un comando que imprima la \
+                 transcripción en stdout.",
+            );
+            return;
+        };
+        let Some((program, args)) = voice_words(&command) else {
+            self.error("voice_command está vacío o mal formado.");
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = Command::new(&program)
+                .args(&args)
+                .output()
+                .map_err(|error| format!("no se pudo ejecutar {program}: {error}"))
+                .and_then(|output| {
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        if text.is_empty() {
+                            Err("el dictado no devolvió texto.".to_owned())
+                        } else {
+                            Ok(text)
+                        }
+                    } else {
+                        Err(format!("{program} terminó con {}", output.status))
+                    }
+                });
+            let _ = sender.send(result);
+        });
+        self.voice = Some(VoiceState {
+            rx: Some(receiver),
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        self.info("Escuchando…");
+    }
+
+    fn poll_voice(&mut self) {
+        let Some(voice) = self.voice.as_mut() else {
+            return;
+        };
+        if voice.deadline < Instant::now() {
+            self.voice = None;
+            self.error("El dictado superó el tiempo límite de 60 s.");
+            return;
+        }
+        let Some(rx) = voice.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(text)) => {
+                self.voice = None;
+                if let Some(index) = self.focused_tab() {
+                    if let Some(tab) = self.tabs.get_mut(index) {
+                        if !tab.input.is_empty() && !tab.input.ends_with(' ') {
+                            tab.input.push(' ');
+                        }
+                        tab.input.push_str(&text);
+                    }
+                }
+                self.info("Dictado insertado en el composer.");
+            }
+            Ok(Err(error)) => {
+                self.voice = None;
+                self.error(error);
+            }
+            Err(TryRecvError::Empty) => {
+                if let Some(voice) = self.voice.as_mut() {
+                    voice.rx = Some(rx);
+                }
+            }
+            Err(TryRecvError::Disconnected) => self.voice = None,
+        }
     }
 
     fn open_update_check(&mut self) {
@@ -6266,6 +6370,7 @@ impl eframe::App for ArkaApp {
         }
 
         self.poll_update();
+        self.poll_voice();
         self.sync_gravatar();
         self.drain_tab_events(&ctx);
         self.render_modals(&ctx);
@@ -8023,5 +8128,14 @@ mod tests {
         let oversized = vec![0u8; MAX_AVATAR_BYTES as usize + 1];
         let error = cropped_avatar(&oversized).unwrap_err();
         assert!(error.contains("2 MiB"), "mensaje inesperado: {error}");
+    }
+
+    #[test]
+    fn voice_command_splits_program_and_arguments() {
+        assert_eq!(
+            voice_words("whisper --model /tmp/m.bin"),
+            Some(("whisper".to_owned(), vec!["--model".to_owned(), "/tmp/m.bin".to_owned()]))
+        );
+        assert_eq!(voice_words("   "), None);
     }
 }
