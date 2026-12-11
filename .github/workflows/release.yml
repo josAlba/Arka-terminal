@@ -98,6 +98,8 @@ jobs:
           STAGE="dist/arka-terminal-${VERSION}"
           mkdir -p "$STAGE"
           cp target/release/arka README.md LICENSE "$STAGE"/
+          cp packaging/arka-terminal.desktop packaging/arka-terminal.svg \
+             packaging/install-linux.sh "$STAGE"/
           tar -czf "dist/${ASSET}.tar.gz" -C dist "arka-terminal-${VERSION}"
           rm -rf "$STAGE"
 
@@ -113,6 +115,9 @@ jobs:
           cp -R "dist/Arka Terminal.app" "$STAGE"/
           cp README.md LICENSE "$STAGE"/
           (cd dist && zip -r "${ASSET}.zip" "arka-terminal-${VERSION}")
+          ln -s /Applications "$STAGE/Aplicaciones"
+          hdiutil create -volname "Arka Terminal" -srcfolder "$STAGE" \
+            -ov -format UDZO "dist/${ASSET}.dmg"
           rm -rf "$STAGE"
 
       - name: Package (Windows)
@@ -132,21 +137,16 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          FILE=""
-          for candidate in "${ASSET}.tar.gz" "${ASSET}.zip"; do
-            if [ -f "$candidate" ]; then
-              FILE="$candidate"
-              break
-            fi
-          done
-          if [ -z "$FILE" ]; then
+          shopt -s nullglob
+          FILES=("${ASSET}".tar.gz "${ASSET}".zip "${ASSET}".dmg)
+          if [ ${#FILES[@]} -eq 0 ]; then
             echo "::error::No se encontró el artefacto de ${ASSET}."
             exit 1
           fi
           if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$FILE" > "SHA256SUMS-${OS_LABEL}.txt"
+            sha256sum "${FILES[@]}" > "SHA256SUMS-${OS_LABEL}.txt"
           else
-            shasum -a 256 "$FILE" > "SHA256SUMS-${OS_LABEL}.txt"
+            shasum -a 256 "${FILES[@]}" > "SHA256SUMS-${OS_LABEL}.txt"
           fi
           cat "SHA256SUMS-${OS_LABEL}.txt"
 
@@ -157,6 +157,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.dmg
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           retention-days: 7
@@ -188,4 +189,5 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.dmg
             dist/SHA256SUMS-*.txt

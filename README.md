@@ -55,7 +55,7 @@ resumen). Los datos viven en:
 
 ## Instalación
 
-Binarios precompilados para Linux, macOS y Windows en
+Apps precompiladas para Linux, macOS (Apple Silicon, `.app`/`.dmg`) y Windows en
 [**Releases**](https://github.com/josAlba/Arka-terminal/releases). Cada release
 incluye checksums SHA-256; el proceso de publicación y las limitaciones
 (macOS/Windows sin firmar) están en [`docs/releases.md`](docs/releases.md).

@@ -7,8 +7,9 @@ macOS y Windows tienen secciones propias más abajo.
 
 ## Binarios precompilados
 
-Si no quieres compilar, las releases publican binarios para Linux x86_64, macOS
-arm64 y Windows x86_64 con sus checksums SHA-256:
+Si no quieres compilar, las releases publican una app nativa para Linux x86_64,
+macOS arm64 (`.app` y `.dmg`) y Windows x86_64 (`.exe` sin consola) con sus
+checksums SHA-256:
 
 - Descargas: <https://github.com/josAlba/Arka-terminal/releases>
 - Procedimiento de publicación, nombres de artefacto, verificación de checksums
