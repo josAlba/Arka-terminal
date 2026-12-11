@@ -28,6 +28,7 @@ pub mod local_terminal;
 pub mod metrics;
 pub mod paths;
 pub mod port_forward;
+pub mod profile_sync;
 pub mod remote_git;
 pub mod secrets;
 pub mod sftp;

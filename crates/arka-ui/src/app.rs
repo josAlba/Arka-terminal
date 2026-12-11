@@ -24,6 +24,7 @@ use arka_domain::profile::{ProfileDocument, MAX_AVATAR_BYTES, PROFILE_DOCUMENT_V
 use arka_domain::{
     AlertThresholds, AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext,
 };
+use arka_infrastructure::profile_sync::{decrypt_profile_sync, encrypt_profile_sync};
 use arka_infrastructure::{
     AuthPromptHandle, AuthPromptRequest, HostKeyDecision, HostKeyPromptRequest, HostKeyStatus,
     Zeroizing, AUTH_PROMPT_TIMEOUT,
@@ -63,6 +64,7 @@ pub struct ArkaApp {
     profiles: Vec<ProfileView>,
     active_profile: Option<ProfileId>,
     gravatar: GravatarCache,
+    profile_sync: Option<ProfileSyncPanel>,
     pending_profile_delete: Option<ProfileView>,
     profile_create_pending: bool,
     onboarding: Option<ProfileDraft>,
@@ -175,6 +177,14 @@ struct ForwardsPanel {
     bind_port: String,
     target_host: String,
     target_port: String,
+    error: Option<String>,
+}
+
+/// File-based encrypted profile sync (ARK-407).
+#[derive(Default)]
+struct ProfileSyncPanel {
+    path: String,
+    passphrase: String,
     error: Option<String>,
 }
 
@@ -1427,6 +1437,7 @@ impl ArkaApp {
             profiles,
             active_profile,
             gravatar: GravatarCache::default(),
+            profile_sync: None,
             pending_profile_delete: None,
             profile_create_pending: false,
             onboarding,
@@ -2907,6 +2918,18 @@ impl ArkaApp {
                                 edit = true;
                                 ui.close();
                             }
+                            if ui.button("Sincronizar perfil…").clicked() {
+                                self.profile_sync = Some(ProfileSyncPanel {
+                                    path: self
+                                        .data_dir
+                                        .join("profile-sync.enc")
+                                        .display()
+                                        .to_string(),
+                                    passphrase: String::new(),
+                                    error: None,
+                                });
+                                ui.close();
+                            }
                             if ui
                                 .add_enabled(can_delete, egui::Button::new("Eliminar perfil"))
                                 .clicked()
@@ -3943,10 +3966,144 @@ impl ArkaApp {
         self.render_forwards(ctx);
         self.render_profile_import_confirm(ctx);
         self.render_profile_delete_confirm(ctx);
+        self.render_profile_sync(ctx);
         self.render_broadcast(ctx);
         self.render_palette(ctx);
         self.render_exec_only(ctx);
         self.render_dashboard(ctx);
+    }
+
+    fn export_profile_sync(&mut self, panel: &mut ProfileSyncPanel) {
+        let Some(profile) = self.profile.clone() else {
+            panel.error = Some("No hay un perfil para sincronizar.".to_owned());
+            return;
+        };
+        if panel.passphrase.trim().is_empty() {
+            panel.error = Some("La passphrase no puede estar vacía.".to_owned());
+            return;
+        }
+        let document = ProfileDocument {
+            version: PROFILE_DOCUMENT_VERSION,
+            name: profile.name.clone(),
+            email: profile.email.clone(),
+            accent: Some(profile.accent_hex.clone()),
+            avatar_local: profile.avatar_local.clone(),
+            use_gravatar: profile.use_gravatar,
+        };
+        let json = match serde_json::to_vec(&document) {
+            Ok(json) => json,
+            Err(error) => {
+                panel.error = Some(format!("No se pudo serializar el perfil: {error}"));
+                return;
+            }
+        };
+        let envelope = match encrypt_profile_sync(&json, &panel.passphrase) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                panel.error = Some(error.to_string());
+                return;
+            }
+        };
+        match write_private_atomic(Path::new(panel.path.trim()), envelope.as_bytes()) {
+            Ok(()) => {
+                panel.error = None;
+                self.info(format!("Perfil cifrado guardado en {}.", panel.path.trim()));
+            }
+            Err(error) => panel.error = Some(error),
+        }
+    }
+
+    fn import_profile_sync(&mut self, panel: &mut ProfileSyncPanel) {
+        if panel.passphrase.trim().is_empty() {
+            panel.error = Some("La passphrase no puede estar vacía.".to_owned());
+            return;
+        }
+        let envelope = match std::fs::read_to_string(panel.path.trim()) {
+            Ok(text) => text,
+            Err(error) => {
+                panel.error = Some(format!("No se pudo leer {}: {error}", panel.path.trim()));
+                return;
+            }
+        };
+        let plain = match decrypt_profile_sync(&envelope, &panel.passphrase) {
+            Ok(plain) => plain,
+            Err(error) => {
+                panel.error = Some(error.to_string());
+                return;
+            }
+        };
+        match serde_json::from_slice::<ProfileDocument>(&plain) {
+            Ok(document) => {
+                panel.error = None;
+                self.profile_sync = None;
+                if self.profile.is_some() {
+                    self.profile_import_pending = Some(document);
+                } else {
+                    self.apply_profile_document(&document);
+                }
+            }
+            Err(error) => {
+                panel.error = Some(format!("El perfil sincronizado no es válido: {error}"))
+            }
+        }
+    }
+
+    fn render_profile_sync(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.profile_sync.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut export = false;
+        let mut import = false;
+        egui::Window::new("Sincronizar perfil")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    RichText::new(
+                        "Arka no sube nada: guarda un archivo cifrado en la carpeta que ya sincronizas.",
+                    )
+                    .small()
+                    .color(self.theme.muted),
+                );
+                ui.add_space(6.0);
+                field(ui, &self.theme, "Archivo", &mut panel.path, "/ruta/al/perfil.enc");
+                ui.label(RichText::new("Passphrase").small().color(self.theme.muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut panel.passphrase)
+                        .password(true)
+                        .hint_text("frase secreta")
+                        .desired_width(f32::INFINITY),
+                );
+                if let Some(error) = &panel.error {
+                    announce_error(ui, &self.theme, error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Exportar").clicked() {
+                        export = true;
+                    }
+                    if ui.button("Importar").clicked() {
+                        import = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if export {
+            self.export_profile_sync(&mut panel);
+        }
+        if import {
+            self.import_profile_sync(&mut panel);
+        }
+        if close {
+            self.profile_sync = None;
+        } else if !import {
+            self.profile_sync = Some(panel);
+        }
     }
 
     fn render_profile_delete_confirm(&mut self, ctx: &egui::Context) {
