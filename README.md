@@ -11,7 +11,9 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
 - **Conexión rápida** sin guardar el host (sin métricas/git remoto efímeros).
 - **Un solo transporte SSH por host**: shell y métricas comparten canales, con
   keepalive y reconexión automática que reabre las pestañas.
-- **Métricas del servidor** en vivo: CPU, RAM, carga media, uptime y latencia.
+- **Métricas del servidor** en vivo: CPU por núcleo, RAM, carga, uptime,
+  latencia, disco, red, GPU NVIDIA, contenedores y top de procesos, con
+  historial, alertas por host y dashboard multi-host.
 - **Contexto git**: detecta el repo, rama y estado sucio, tanto en la sesión
   local como en el host remoto; permite ver diff, stage/unstage, commit y
   cambiar o crear ramas.
@@ -19,19 +21,35 @@ Cliente de terminal nativo escrito **100 % en Rust**. Une dos mundos:
   menú contextual.
 - **Búsqueda en el scrollback** con resaltado y navegación, historial de
   comandos por pestaña y autocompletado del composer.
+- **SFTP**, reenvíos de puertos `-L`/`-R`, jump host (ProxyJump) y
+  autenticación keyboard-interactive/2FA.
 - **Apariencia configurable**: temas oscuro, claro y alto contraste, tamaño de
-  fuente 12–24 px.
-- **Perfil con Gravatar** y onboarding por pasos en el primer arranque.
+  fuente 12–24 px e interfaz en español o inglés.
+- **Perfiles múltiples**, avatar local con recorte y caché offline de Gravatar,
+  onboarding por pasos y sincronización cifrada por archivo.
 - **Secretos en el keyring del sistema** con fallback a `secrets.json` (`0600`),
   cifrado opcional con passphrase (Argon2id + XChaCha20-Poly1305) y aviso de
   arranque si el keyring no está disponible.
 
-> Estado: **beta funcional**. Incluye terminal local y SSH (jump host, OTP/2FA),
-> chat/terminal real con búsqueda, historial, adjuntos e imágenes inline, SFTP,
-> reenvíos `-L`/`-R`, métricas con alertas/GPU, git local/remoto con worktrees y
-> submodules, perfiles múltiples, paneles divididos, temas, shell integration
-> opt-in y empaquetado Linux/macOS/Windows. Quedan tmux control, ConPTY, i18n,
-> voz, sync de perfil y auto-update firmado en el backlog de GitHub.
+> Estado: **beta funcional** con las 120 issues del backlog cerradas. Incluye
+> terminal local/SSH, chat con imágenes inline, SFTP, reenvíos, jump host,
+> OTP/2FA, métricas con GPU y alertas, git con worktrees/submodules, perfiles
+> múltiples, paneles divididos, temas, i18n, tmux control, ConPTY, shell
+> integration opt-in, sync cifrado, actualizaciones firmadas y apps nativas para
+> Linux, macOS (Apple Silicon) y Windows.
+
+## Capturas
+
+![Vista principal](docs/screenshots/main.png)
+*Chat, hosts, métricas y contexto git en la misma ventana.*
+
+| | |
+| :---: | :---: |
+| ![Paleta de comandos](docs/screenshots/command-palette.png)<br>*Paleta de comandos (Ctrl+K)* | ![Editor de host](docs/screenshots/host-editor.png)<br>*Editor de host con bastión, alertas y known_hosts* |
+| ![Paneles divididos](docs/screenshots/split-panes.png)<br>*Paneles divididos* | ![Tema claro](docs/screenshots/light-theme.png)<br>*Tema claro* |
+
+![Onboarding](docs/screenshots/onboarding.png)
+*Onboarding por pasos en el primer arranque.*
 
 ## Arranque rápido
 
