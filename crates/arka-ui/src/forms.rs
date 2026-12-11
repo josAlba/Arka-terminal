@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use std::collections::BTreeSet;
 
 use arka_application::{
@@ -121,25 +122,25 @@ impl ProfileDraft {
         match self.step {
             0 => {
                 if self.name.trim().is_empty() {
-                    self.error = Some("El nombre no puede estar vacío.".into());
+                    self.error = Some(t("El nombre no puede estar vacío.").into());
                     return false;
                 }
             }
             1 => {
                 if !self.email.trim().is_empty() && Email::parse(&self.email).is_err() {
-                    self.error = Some("Ese email no parece válido.".into());
+                    self.error = Some(t("Ese email no parece válido.").into());
                     return false;
                 }
             }
             2 => {
                 if AccentColor::parse_hex(&self.accent).is_err() {
-                    self.error = Some("Usa un color con formato #RRGGBB.".into());
+                    self.error = Some(t("Usa un color con formato #RRGGBB.").into());
                     return false;
                 }
             }
             _ => {
                 if self.name.trim().is_empty() {
-                    self.error = Some("El nombre no puede estar vacío.".into());
+                    self.error = Some(t("El nombre no puede estar vacío.").into());
                     return false;
                 }
             }
@@ -245,11 +246,11 @@ pub fn jump_chain_preview(
     jump_host_id: Option<&str>,
 ) -> String {
     if jump_host_id.is_none() {
-        return "Conexión directa, sin bastión.".to_owned();
+        return t("Conexión directa, sin bastión.").to_owned();
     }
     let own = editing_id
         .and_then(|id| hosts.iter().find(|host| host.id == id))
-        .map_or_else(|| "este host".to_owned(), |host| host.name.clone());
+        .map_or_else(|| t("este host").to_owned(), |host| host.name.clone());
     let mut parts = vec![own];
     parts.extend(jump_chain_names(hosts, jump_host_id));
     format!("Conexión: {}", parts.join(" → "))
@@ -265,7 +266,7 @@ pub fn jump_cycle_error(
     let target = editing_id?;
     let start = jump_host_id?;
     jump_chain_contains(hosts, start, target).then(|| {
-        "El bastión elegido crea un ciclo en la cadena de jump hosts; elige otro.".to_owned()
+        t("El bastión elegido crea un ciclo en la cadena de jump hosts; elige otro.").to_owned()
     })
 }
 
@@ -274,7 +275,7 @@ fn parse_jump_host(raw: Option<&str>) -> Result<Option<HostId>, String> {
         Some(raw) => raw
             .parse::<HostId>()
             .map(Some)
-            .map_err(|_| "Identificador de bastión inválido.".to_owned()),
+            .map_err(|_| t("Identificador de bastión inválido.").to_owned()),
         None => Ok(None),
     }
 }
@@ -373,7 +374,7 @@ impl HostDraft {
     #[must_use]
     pub fn known_keys_lines(&self) -> Vec<String> {
         if self.known_keys.is_empty() {
-            return vec!["sin clave registrada en known_hosts".to_owned()];
+            return vec![t("sin clave registrada en known_hosts").to_owned()];
         }
         self.known_keys
             .iter()
@@ -389,23 +390,23 @@ impl HostDraft {
     pub fn validate(&mut self) -> Result<(), String> {
         self.error = None;
         if self.name.trim().is_empty() {
-            return Err("Ponle un nombre al host.".into());
+            return Err(t("Ponle un nombre al host.").into());
         }
         if self.hostname.trim().is_empty() {
-            return Err("El hostname o IP es obligatorio.".into());
+            return Err(t("El hostname o IP es obligatorio.").into());
         }
         if self.username.trim().is_empty() {
-            return Err("El usuario SSH es obligatorio.".into());
+            return Err(t("El usuario SSH es obligatorio.").into());
         }
         let port = self.port_u16()?;
         if port == 0 {
-            return Err("El puerto debe estar entre 1 y 65535.".into());
+            return Err(t("El puerto debe estar entre 1 y 65535.").into());
         }
         if self.auth == AuthKind::PrivateKey && self.key_path.trim().is_empty() {
-            return Err("Indica la ruta de la clave privada.".into());
+            return Err(t("Indica la ruta de la clave privada.").into());
         }
         if self.auth == AuthKind::Password && !self.is_editing() && self.password.is_empty() {
-            return Err("Escribe la contraseña SSH.".into());
+            return Err(t("Escribe la contraseña SSH.").into());
         }
         Ok(())
     }
@@ -414,7 +415,7 @@ impl HostDraft {
         self.port
             .trim()
             .parse::<u16>()
-            .map_err(|_| "El puerto debe ser un número entre 1 y 65535.".to_owned())
+            .map_err(|_| t("El puerto debe ser un número entre 1 y 65535.").to_owned())
     }
 
     #[must_use]
@@ -449,7 +450,7 @@ impl HostDraft {
             .alert_load
             .trim()
             .parse::<f32>()
-            .map_err(|_| "El multiplicador de carga debe ser un número.".to_owned())?;
+            .map_err(|_| t("El multiplicador de carga debe ser un número.").to_owned())?;
         AlertThresholds::new(
             parse_percent(&self.alert_cpu, "CPU")?,
             parse_percent(&self.alert_ram, "RAM")?,
@@ -481,9 +482,9 @@ impl HostDraft {
         let id = self
             .editing
             .as_deref()
-            .ok_or_else(|| "Falta el identificador del host.".to_owned())?
+            .ok_or_else(|| t("Falta el identificador del host.").to_owned())?
             .parse::<HostId>()
-            .map_err(|_| "Identificador de host inválido.".to_owned())?;
+            .map_err(|_| t("Identificador de host inválido.").to_owned())?;
         Ok(UpdateHost {
             id,
             name: self.name.trim().to_owned(),
@@ -548,10 +549,10 @@ impl SnippetDraft {
     pub fn validate(&mut self) -> Result<(), String> {
         self.error = None;
         if self.name.trim().is_empty() {
-            return Err("Ponle un nombre al snippet.".into());
+            return Err(t("Ponle un nombre al snippet.").into());
         }
         if self.command.trim().is_empty() {
-            return Err("El comando del snippet no puede estar vacío.".into());
+            return Err(t("El comando del snippet no puede estar vacío.").into());
         }
         Ok(())
     }
@@ -570,9 +571,9 @@ impl SnippetDraft {
         let id = self
             .editing
             .as_deref()
-            .ok_or_else(|| "Falta el identificador del snippet.".to_owned())?
+            .ok_or_else(|| t("Falta el identificador del snippet.").to_owned())?
             .parse::<SnippetId>()
-            .map_err(|_| "Identificador de snippet inválido.".to_owned())?;
+            .map_err(|_| t("Identificador de snippet inválido.").to_owned())?;
         Ok(UpdateSnippet {
             id,
             name: self.name.trim().to_owned(),
@@ -622,20 +623,20 @@ impl QuickConnectDraft {
     pub fn validate(&mut self) -> Result<(), String> {
         self.error = None;
         if self.hostname.trim().is_empty() {
-            return Err("El hostname o IP es obligatorio.".into());
+            return Err(t("El hostname o IP es obligatorio.").into());
         }
         if self.username.trim().is_empty() {
-            return Err("El usuario SSH es obligatorio.".into());
+            return Err(t("El usuario SSH es obligatorio.").into());
         }
         let port = self.port_u16()?;
         if port == 0 {
-            return Err("El puerto debe estar entre 1 y 65535.".into());
+            return Err(t("El puerto debe estar entre 1 y 65535.").into());
         }
         if self.auth == AuthKind::PrivateKey && self.key_path.trim().is_empty() {
-            return Err("Indica la ruta de la clave privada.".into());
+            return Err(t("Indica la ruta de la clave privada.").into());
         }
         if self.auth == AuthKind::Password && self.password.is_empty() {
-            return Err("Escribe la contraseña SSH.".into());
+            return Err(t("Escribe la contraseña SSH.").into());
         }
         Ok(())
     }
@@ -644,7 +645,7 @@ impl QuickConnectDraft {
         self.port
             .trim()
             .parse::<u16>()
-            .map_err(|_| "El puerto debe ser un número entre 1 y 65535.".to_owned())
+            .map_err(|_| t("El puerto debe ser un número entre 1 y 65535.").to_owned())
     }
 
     #[must_use]

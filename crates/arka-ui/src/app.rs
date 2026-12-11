@@ -38,11 +38,13 @@ use egui::{
     Align, Align2, Color32, Frame, Key, Layout, Modifiers, RichText, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::i18n::t;
 use crate::{
     forms::{
         jump_candidates, jump_chain_preview, jump_cycle_error, AuthKind, HostDraft, ProfileDraft,
         QuickConnectDraft, SnippetDraft,
     },
+    i18n::{self, Lang},
     sftp_panel::SftpPanel,
     shortcuts::Shortcut,
     terminal::{
@@ -117,6 +119,7 @@ pub struct ArkaApp {
     host_metrics: HashMap<String, HostMetricsSummary>,
     /// Effective metrics interval resolved from `config.json` (ARK-306).
     metrics_interval_seconds: u64,
+    language: Lang,
     sftp: Option<SftpPanel>,
     forwards: Option<ForwardsPanel>,
     /// Metrics-only view for exec-only hosts (ARK-313).
@@ -1443,6 +1446,8 @@ impl ArkaApp {
     pub fn new(cc: &CreationContext<'_>, runtime: arka_infrastructure::ArkaRuntime) -> Self {
         let settings = theme::UiSettings::load(&runtime.data_dir).unwrap_or_default();
         let active_from_settings = settings.active_profile.clone();
+        let language = settings.language;
+        i18n::set_lang(language);
         let theme = settings.to_theme();
         theme::apply(&cc.egui_ctx, &theme);
         let startup_warnings = runtime.warnings;
@@ -1517,6 +1522,7 @@ impl ArkaApp {
             host_git: HashMap::new(),
             host_metrics: HashMap::new(),
             metrics_interval_seconds,
+            language,
             sftp: None,
             forwards: None,
             exec_only: None,
@@ -1562,8 +1568,9 @@ impl ArkaApp {
                 self.reload_profiles();
                 let _ = theme::UiSettings::from_theme(self.theme)
                     .with_active_profile(Some(id.to_string()))
+                    .with_language(self.language)
                     .save(&self.data_dir);
-                self.info("Perfil activo cambiado.");
+                self.info(t("Perfil activo cambiado."));
             }
             Err(error) => self.error(error.to_string()),
         }
@@ -1588,7 +1595,7 @@ impl ArkaApp {
     /// secrets (ARK-412).
     fn export_profile(&mut self) {
         let Some(profile) = self.profile.clone() else {
-            self.error("No hay un perfil para exportar.");
+            self.error(t("No hay un perfil para exportar."));
             return;
         };
         let document = ProfileDocument {
@@ -1652,7 +1659,7 @@ impl ArkaApp {
             return;
         }
         self.reload_profile();
-        self.info("Perfil importado.");
+        self.info(t("Perfil importado."));
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -1694,7 +1701,7 @@ impl ArkaApp {
     fn bulk_set_favorite(&mut self) {
         let hosts = self.selected_views();
         if hosts.is_empty() {
-            self.info("Selecciona al menos un host.");
+            self.info(t("Selecciona al menos un host."));
             return;
         }
         let mut changed = 0usize;
@@ -1750,7 +1757,7 @@ impl ArkaApp {
         let target = Some(group).filter(|group| !group.is_empty()).map(str::to_owned);
         let hosts = self.selected_views();
         if hosts.is_empty() {
-            self.info("Selecciona al menos un host.");
+            self.info(t("Selecciona al menos un host."));
             self.bulk_move_open = false;
             return;
         }
@@ -1818,11 +1825,11 @@ impl ArkaApp {
 
     fn append_command(&mut self, command: &str, label: &str) {
         let Some(index) = self.focused_tab() else {
-            self.info("Abre un terminal para insertar el snippet.");
+            self.info(t("Abre un terminal para insertar el snippet."));
             return;
         };
         let Some(tab) = self.tabs.get_mut(index) else {
-            self.info("Abre un terminal para insertar el snippet.");
+            self.info(t("Abre un terminal para insertar el snippet."));
             return;
         };
         append_snippet(&mut tab.input, command);
@@ -1860,7 +1867,7 @@ impl ArkaApp {
             Ok(()) => {
                 draft.avatar_local = path.display().to_string();
                 self.profile_avatar_error = None;
-                self.info("Avatar recortado. Guarda el perfil para aplicarlo.");
+                self.info(t("Avatar recortado. Guarda el perfil para aplicarlo."));
             }
             Err(error) => self.profile_avatar_error = Some(error),
         }
@@ -1875,7 +1882,7 @@ impl ArkaApp {
                     match write_private_atomic(&path, &bytes) {
                         Ok(()) => {
                             self.reload_profile();
-                            self.info("Avatar de Gravatar guardado en caché.");
+                            self.info(t("Avatar de Gravatar guardado en caché."));
                         }
                         Err(error) => self.error(error),
                     }
@@ -1988,7 +1995,7 @@ impl ArkaApp {
     fn open_tmux(&mut self) {
         #[cfg(not(unix))]
         {
-            self.error("El modo control de tmux solo está soportado en Linux y macOS.");
+            self.error(t("El modo control de tmux solo está soportado en Linux y macOS."));
         }
         #[cfg(unix)]
         {
@@ -2070,7 +2077,7 @@ impl ArkaApp {
     /// Opens the metrics-only view for an exec-only host (ARK-313).
     fn open_exec_only(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
-            self.error("Identificador de host inválido.");
+            self.error(t("Identificador de host inválido."));
             return;
         };
         let (metrics, error) =
@@ -2096,7 +2103,7 @@ impl ArkaApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Este host no abre shell; se muestran métricas y utilidades.")
+                    RichText::new(t("Este host no abre shell; se muestran métricas y utilidades."))
                         .small()
                         .color(self.theme.muted),
                 );
@@ -2116,21 +2123,21 @@ impl ArkaApp {
                     ui.label(RichText::new(error).small().color(self.theme.red));
                 } else {
                     ui.label(
-                        RichText::new("sin datos de métricas").small().color(self.theme.muted),
+                        RichText::new(t("sin datos de métricas")).small().color(self.theme.muted),
                     );
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Refrescar").clicked() {
+                    if ui.button(t("Refrescar")).clicked() {
                         refresh = true;
                     }
-                    if ui.button("Archivos").clicked() {
+                    if ui.button(t("Archivos")).clicked() {
                         open_files = true;
                     }
-                    if ui.button("Reenvíos").clicked() {
+                    if ui.button(t("Reenvíos")).clicked() {
                         open_forwards = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -2164,7 +2171,7 @@ impl ArkaApp {
         }
         let mut close = false;
         let mut open: Option<HostView> = None;
-        egui::Window::new("Dashboard de hosts")
+        egui::Window::new(t("Dashboard de hosts"))
             .collapsible(false)
             .resizable(true)
             .default_width(520.0)
@@ -2173,7 +2180,7 @@ impl ArkaApp {
                 let rows = dashboard_rows(&self.hosts, &self.host_metrics);
                 if rows.is_empty() {
                     ui.label(
-                        RichText::new("Aún no hay hosts guardados.")
+                        RichText::new(t("Aún no hay hosts guardados."))
                             .small()
                             .color(self.theme.muted),
                     );
@@ -2190,7 +2197,7 @@ impl ArkaApp {
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Abrir").clicked() {
+                            if ui.small_button(t("Abrir")).clicked() {
                                 open = Some(host.clone());
                             }
                             match summary {
@@ -2208,7 +2215,9 @@ impl ArkaApp {
                                 }
                                 None => {
                                     ui.label(
-                                        RichText::new("sin datos").small().color(self.theme.muted),
+                                        RichText::new(t("sin datos"))
+                                            .small()
+                                            .color(self.theme.muted),
                                     );
                                 }
                             }
@@ -2217,7 +2226,7 @@ impl ArkaApp {
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -2232,7 +2241,7 @@ impl ArkaApp {
 
     fn connect_host(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
-            self.error("Identificador de host inválido.");
+            self.error(t("Identificador de host inválido."));
             return;
         };
         if !host.shell_enabled {
@@ -2338,7 +2347,7 @@ impl ArkaApp {
             return;
         }
         let Some(active) = self.active else {
-            self.info("Abre un terminal para dividir el área.");
+            self.info(t("Abre un terminal para dividir el área."));
             return;
         };
         let candidate = (0..self.tabs.len()).find(|index| *index != active);
@@ -2349,7 +2358,7 @@ impl ArkaApp {
                 self.pane = layout;
                 self.focus = PaneFocus::Primary;
             }
-            None => self.info("Abre otra pestaña para dividir el área."),
+            None => self.info(t("Abre otra pestaña para dividir el área.")),
         }
     }
 
@@ -2445,7 +2454,7 @@ impl ArkaApp {
     /// Opens the search panel on the tab that owns input (ARK-209).
     fn open_search(&mut self) {
         let Some(index) = self.focused_tab() else {
-            self.info("Abre un terminal para buscar.");
+            self.info(t("Abre un terminal para buscar."));
             return;
         };
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -2461,7 +2470,7 @@ impl ArkaApp {
     /// Opens the broadcast composer with no tab selected (ARK-223).
     fn open_broadcast(&mut self) {
         if self.tabs.is_empty() {
-            self.info("Abre al menos una pestaña para usar broadcast.");
+            self.info(t("Abre al menos una pestaña para usar broadcast."));
             return;
         }
         self.broadcast = Some(BroadcastState::default());
@@ -2472,7 +2481,7 @@ impl ArkaApp {
     /// being written to with a channel that cannot accept input.
     fn send_broadcast(&mut self, broadcast: &BroadcastState) {
         let Some(payload) = broadcast_payload(&broadcast.command) else {
-            self.error("Escribe un comando para enviar.");
+            self.error(t("Escribe un comando para enviar."));
             return;
         };
         let (targets, warnings) = broadcast_targets(&self.tabs, &broadcast.selected);
@@ -2550,8 +2559,8 @@ impl ArkaApp {
             return;
         }
         match self.append_to_composer(&insertion) {
-            Some(_) => self.info("Ruta insertada en el composer. Los archivos no se suben."),
-            None => self.info("Abre una pestaña para insertar la ruta adjunta."),
+            Some(_) => self.info(t("Ruta insertada en el composer. Los archivos no se suben.")),
+            None => self.info(t("Abre una pestaña para insertar la ruta adjunta.")),
         }
     }
 
@@ -2623,7 +2632,7 @@ impl ArkaApp {
                     });
                 match host {
                     Some(host) => self.open_sftp(&host),
-                    None => self.info("Abre una pestaña SSH guardada para ver sus archivos."),
+                    None => self.info(t("Abre una pestaña SSH guardada para ver sus archivos.")),
                 }
             }
             PaletteAction::OpenFilesFor { id, label } => {
@@ -2645,7 +2654,7 @@ impl ArkaApp {
                     });
                 match host {
                     Some(host) => self.open_forwards(&host),
-                    None => self.info("Abre una pestaña SSH guardada para ver sus reenvíos."),
+                    None => self.info(t("Abre una pestaña SSH guardada para ver sus reenvíos.")),
                 }
             }
             PaletteAction::ForwardsFor { id, label } => {
@@ -2658,25 +2667,25 @@ impl ArkaApp {
             PaletteAction::SplitDown => self.split_pane(SplitKind::Down),
             PaletteAction::CloseTab => match self.active {
                 Some(active) => self.close_tab(active),
-                None => self.info("No hay pestaña que cerrar."),
+                None => self.info(t("No hay pestaña que cerrar.")),
             },
             PaletteAction::Profile => match self.profile.clone() {
                 Some(_) => self.open_profile_editor(),
-                None => self.info("Crea tu perfil para editarlo."),
+                None => self.info(t("Crea tu perfil para editarlo.")),
             },
             PaletteAction::Appearance => {
                 if self.profile.is_some() {
                     self.open_profile_editor();
-                    self.info("La apariencia está en «Tu perfil».");
+                    self.info(t("La apariencia está en «Tu perfil»."));
                 } else {
-                    self.info("Completa el onboarding para cambiar la apariencia.");
+                    self.info(t("Completa el onboarding para cambiar la apariencia."));
                 }
             }
             PaletteAction::RefreshGit => {
                 if let Some(target) = self.active_git_target() {
                     self.git.refresh(&self.application, target, true);
                 } else {
-                    self.info("No hay un destino git para refrescar.");
+                    self.info(t("No hay un destino git para refrescar."));
                 }
             }
             PaletteAction::Dashboard => self.dashboard = true,
@@ -2691,7 +2700,7 @@ impl ArkaApp {
                     .map(|git| git.root().to_owned());
                 match root {
                     Some(root) => self.open_changes(&root),
-                    None => self.info("No hay repositorio git para abrir cambios."),
+                    None => self.info(t("No hay repositorio git para abrir cambios.")),
                 }
             }
             PaletteAction::Broadcast => self.open_broadcast(),
@@ -2743,19 +2752,19 @@ impl ArkaApp {
         };
         let mut close = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         let mut send = false;
-        egui::Window::new("Broadcast a pestañas")
+        egui::Window::new(t("Broadcast a pestañas"))
             .collapsible(false)
             .resizable(false)
             .default_width(540.0)
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Envía el mismo comando a las pestañas seleccionadas.")
+                    RichText::new(t("Envía el mismo comando a las pestañas seleccionadas."))
                         .small()
                         .color(self.theme.muted),
                 );
                 if self.tabs.is_empty() {
-                    ui.label("No hay pestañas abiertas.");
+                    ui.label(t("No hay pestañas abiertas."));
                 } else {
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         for (index, tab) in self.tabs.iter().enumerate() {
@@ -2793,7 +2802,7 @@ impl ArkaApp {
                     {
                         send = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -2825,7 +2834,7 @@ impl ArkaApp {
 
         let mut close = escape;
         let mut run = None;
-        egui::Window::new("Paleta de comandos")
+        egui::Window::new(t("Paleta de comandos"))
             .collapsible(false)
             .resizable(false)
             .default_width(520.0)
@@ -2844,7 +2853,7 @@ impl ArkaApp {
                     palette.selected = 0;
                 }
                 ui.label(
-                    RichText::new("↑↓ mover · Enter ejecutar · Esc cerrar")
+                    RichText::new(t("↑↓ mover · Enter ejecutar · Esc cerrar"))
                         .small()
                         .color(self.theme.muted),
                 );
@@ -2868,7 +2877,7 @@ impl ArkaApp {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     if filtered.is_empty() {
                         ui.label(
-                            RichText::new("Sin coincidencias.").small().color(self.theme.muted),
+                            RichText::new(t("Sin coincidencias.")).small().color(self.theme.muted),
                         );
                     }
                     for (index, action) in filtered.iter().enumerate() {
@@ -2914,11 +2923,12 @@ impl ArkaApp {
                 self.reload_profiles();
                 let _ = theme::UiSettings::from_theme(self.theme)
                     .with_active_profile(Some(id.to_string()))
+                    .with_language(self.language)
                     .save(&self.data_dir);
                 self.onboarding = None;
                 self.reload_hosts();
                 self.open_local();
-                self.info("Perfil creado. ¡Bienvenido a Arka!");
+                self.info(t("Perfil creado. ¡Bienvenido a Arka!"));
             }
             Err(error) => {
                 if let Some(draft) = self.onboarding.as_mut() {
@@ -2947,16 +2957,16 @@ impl ArkaApp {
     fn render_topbar(&mut self, ui: &mut Ui) {
         let accent = self.accent();
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("ARKA").size(22.0).strong().color(accent));
-            ui.label(RichText::new("terminal").small().color(self.theme.muted));
+            ui.label(RichText::new(t("ARKA")).size(22.0).strong().color(accent));
+            ui.label(RichText::new(t("terminal")).small().color(self.theme.muted));
             ui.add_space(12.0);
-            if ui.button("Abrir terminal local").clicked() {
+            if ui.button(t("Abrir terminal local")).clicked() {
                 self.open_local();
             }
-            if ui.button("+ Host").clicked() {
+            if ui.button(t("+ Host")).clicked() {
                 self.draft = Some(HostDraft::new());
             }
-            if ui.button("Conexión rápida").clicked() {
+            if ui.button(t("Conexión rápida")).clicked() {
                 self.quick = Some(QuickConnectDraft::new());
             }
             if ui
@@ -2972,7 +2982,7 @@ impl ArkaApp {
             }
             if ui
                 .button("Broadcast")
-                .on_hover_text("Enviar un comando a varias pestañas")
+                .on_hover_text(t("Enviar un comando a varias pestañas"))
                 .clicked()
             {
                 self.open_broadcast();
@@ -3008,19 +3018,19 @@ impl ArkaApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("Nuevo perfil").clicked() {
+                            if ui.button(t("Nuevo perfil")).clicked() {
                                 create = true;
                                 ui.close();
                             }
-                            if ui.button("Editar perfil").clicked() {
+                            if ui.button(t("Editar perfil")).clicked() {
                                 edit = true;
                                 ui.close();
                             }
-                            if ui.button("Buscar actualizaciones…").clicked() {
+                            if ui.button(t("Buscar actualizaciones…")).clicked() {
                                 self.open_update_check();
                                 ui.close();
                             }
-                            if ui.button("Sincronizar perfil…").clicked() {
+                            if ui.button(t("Sincronizar perfil…")).clicked() {
                                 self.profile_sync = Some(ProfileSyncPanel {
                                     path: self
                                         .data_dir
@@ -3033,7 +3043,7 @@ impl ArkaApp {
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(can_delete, egui::Button::new("Eliminar perfil"))
+                                .add_enabled(can_delete, egui::Button::new(t("Eliminar perfil")))
                                 .clicked()
                             {
                                 delete = true;
@@ -3061,7 +3071,7 @@ impl ArkaApp {
                         30.0,
                     );
                 }
-                ui.label(RichText::new("SSH · PTY · métricas").small().color(self.theme.muted));
+                ui.label(RichText::new(t("SSH · PTY · métricas")).small().color(self.theme.muted));
             });
         });
     }
@@ -3096,7 +3106,7 @@ impl ArkaApp {
         }
 
         if ui
-            .add_sized([ui.available_width(), 36.0], egui::Button::new("Abrir terminal local"))
+            .add_sized([ui.available_width(), 36.0], egui::Button::new(t("Abrir terminal local")))
             .clicked()
         {
             self.open_local();
@@ -3113,7 +3123,9 @@ impl ArkaApp {
             }
             if ui
                 .small_button("Importar vault")
-                .on_hover_text("Importa vault-export.json y omite hosts y snippets que ya existan")
+                .on_hover_text(t(
+                    "Importa vault-export.json y omite hosts y snippets que ya existan",
+                ))
                 .clicked()
             {
                 self.import_vault();
@@ -3122,14 +3134,14 @@ impl ArkaApp {
         ui.add_space(12.0);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("HOSTS").small().color(self.theme.muted));
+            ui.label(RichText::new(t("HOSTS")).small().color(self.theme.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("+ Añadir").clicked() {
+                if ui.small_button(t("+ Añadir")).clicked() {
                     self.draft = Some(HostDraft::new());
                 }
                 if ui
                     .small_button("Importar SSH config")
-                    .on_hover_text("Añade los hosts de ~/.ssh/config que aún no estén guardados")
+                    .on_hover_text(t("Añade los hosts de ~/.ssh/config que aún no estén guardados"))
                     .clicked()
                 {
                     self.import_ssh_config();
@@ -3137,7 +3149,7 @@ impl ArkaApp {
                 let toggle = if self.selecting { "Cancelar" } else { "Seleccionar" };
                 if ui
                     .small_button(toggle)
-                    .on_hover_text("Marca varios hosts para actuar en bloque")
+                    .on_hover_text(t("Marca varios hosts para actuar en bloque"))
                     .clicked()
                 {
                     self.selecting = !self.selecting;
@@ -3167,7 +3179,7 @@ impl ArkaApp {
                         );
                     }
                 });
-            if self.host_group_filter != GroupFilter::All && ui.small_button("×").clicked() {
+            if self.host_group_filter != GroupFilter::All && ui.small_button(t("×")).clicked() {
                 self.host_group_filter = GroupFilter::All;
             }
         });
@@ -3183,22 +3195,22 @@ impl ArkaApp {
                             .color(self.theme.muted),
                     );
                     if ui
-                        .add_enabled(count > 0, egui::Button::new("Favorito").small())
-                        .on_hover_text("Marcar los hosts seleccionados como favoritos")
+                        .add_enabled(count > 0, egui::Button::new(t("Favorito")).small())
+                        .on_hover_text(t("Marcar los hosts seleccionados como favoritos"))
                         .clicked()
                     {
                         bulk_action = Some(BulkAction::Favorite);
                     }
                     if ui
-                        .add_enabled(count > 0, egui::Button::new("Mover a grupo…").small())
-                        .on_hover_text("Cambiar el grupo de los hosts seleccionados")
+                        .add_enabled(count > 0, egui::Button::new(t("Mover a grupo…")).small())
+                        .on_hover_text(t("Cambiar el grupo de los hosts seleccionados"))
                         .clicked()
                     {
                         bulk_action = Some(BulkAction::Move);
                     }
                     if ui
-                        .add_enabled(count > 0, egui::Button::new("Eliminar").small())
-                        .on_hover_text("Eliminar los hosts seleccionados")
+                        .add_enabled(count > 0, egui::Button::new(t("Eliminar")).small())
+                        .on_hover_text(t("Eliminar los hosts seleccionados"))
                         .clicked()
                     {
                         bulk_action = Some(BulkAction::Delete);
@@ -3241,7 +3253,8 @@ impl ArkaApp {
                             .small()
                             .color(self.theme.muted),
                         );
-                        if self.hosts.is_empty() && ui.button("Añadir tu primer host").clicked() {
+                        if self.hosts.is_empty() && ui.button(t("Añadir tu primer host")).clicked()
+                        {
                             action = Some(HostAction::Add);
                         }
                     });
@@ -3278,22 +3291,22 @@ impl ArkaApp {
                 }
                 ui.add_space(12.0);
                 ui.separator();
-                ui.label(RichText::new("LOCAL").small().color(self.theme.muted));
+                ui.label(RichText::new(t("LOCAL")).small().color(self.theme.muted));
                 Frame::new().fill(self.theme.card).corner_radius(10).inner_margin(10).show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
                             theme::avatar(ui, None, ">_", self.theme.muted, 30.0);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Esta máquina").strong());
+                                ui.label(RichText::new(t("Esta máquina")).strong());
                                 ui.label(
-                                    RichText::new("shell local con PTY")
+                                    RichText::new(t("shell local con PTY"))
                                         .small()
                                         .color(self.theme.muted),
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Abrir").clicked() {
+                                if ui.small_button(t("Abrir")).clicked() {
                                     action = Some(HostAction::Local);
                                 }
                             });
@@ -3304,11 +3317,11 @@ impl ArkaApp {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("SNIPPETS").small().color(self.theme.muted));
+                    ui.label(RichText::new(t("SNIPPETS")).small().color(self.theme.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .small_button("+ Añadir")
-                            .on_hover_text("Guardar un comando reutilizable")
+                            .on_hover_text(t("Guardar un comando reutilizable"))
                             .clicked()
                         {
                             snippet_action = Some(SnippetAction::Add);
@@ -3318,7 +3331,7 @@ impl ArkaApp {
                 if self.snippets.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Aún no tienes snippets. Guarda comandos frecuentes.")
+                        RichText::new(t("Aún no tienes snippets. Guarda comandos frecuentes."))
                             .small()
                             .color(self.theme.muted),
                     );
@@ -3344,12 +3357,12 @@ impl ArkaApp {
                     match self.application.dispatch(DuplicateHost { id, name }) {
                         Ok(_) => {
                             self.reload_hosts();
-                            self.info("Host duplicado.");
+                            self.info(t("Host duplicado."));
                         }
                         Err(error) => self.error(error.to_string()),
                     }
                 }
-                Err(_) => self.error("Identificador de host inválido."),
+                Err(_) => self.error(t("Identificador de host inválido.")),
             },
             Some(HostAction::Delete(host)) => self.pending_delete = Some(host),
             Some(HostAction::SetFavorite(host)) => {
@@ -3366,7 +3379,7 @@ impl ArkaApp {
                         }
                         Err(error) => self.error(error.to_string()),
                     },
-                    Err(_) => self.error("Identificador de host inválido."),
+                    Err(_) => self.error(t("Identificador de host inválido.")),
                 }
             }
             Some(HostAction::Add) => self.draft = Some(HostDraft::new()),
@@ -3439,11 +3452,12 @@ impl ArkaApp {
                             }
                             if tab.bell {
                                 ui.label(
-                                    RichText::new("!").small().strong().color(self.theme.amber),
+                                    RichText::new(t("!")).small().strong().color(self.theme.amber),
                                 )
-                                .on_hover_text("Este terminal pide atención");
+                                .on_hover_text(t("Este terminal pide atención"));
                             }
-                            if ui.small_button("×").on_hover_text("Cerrar pestaña").clicked() {
+                            if ui.small_button(t("×")).on_hover_text(t("Cerrar pestaña")).clicked()
+                            {
                                 close = Some(index);
                             }
                         });
@@ -3456,7 +3470,7 @@ impl ArkaApp {
                 }
                 response.context_menu(|ui| {
                     if ui
-                        .add_enabled(index > 0, egui::Button::new("Mover a la izquierda"))
+                        .add_enabled(index > 0, egui::Button::new(t("Mover a la izquierda")))
                         .clicked()
                     {
                         reorder = Some((index, index - 1));
@@ -3464,7 +3478,7 @@ impl ArkaApp {
                     if ui
                         .add_enabled(
                             index + 1 < self.tabs.len(),
-                            egui::Button::new("Mover a la derecha"),
+                            egui::Button::new(t("Mover a la derecha")),
                         )
                         .clicked()
                     {
@@ -3477,7 +3491,7 @@ impl ArkaApp {
             if self.pane.secondary().is_some() {
                 if ui
                     .small_button("Cerrar panel")
-                    .on_hover_text("Cerrar el panel secundario (Ctrl+Shift+W)")
+                    .on_hover_text(t("Cerrar el panel secundario (Ctrl+Shift+W)"))
                     .clicked()
                 {
                     collapse = true;
@@ -3637,7 +3651,7 @@ impl ArkaApp {
     ) {
         let mut chosen_apply = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("PANEL SECUNDARIO").small().color(self.theme.muted));
+            ui.label(RichText::new(t("PANEL SECUNDARIO")).small().color(self.theme.muted));
             let title = self.tabs.get(secondary).map(|tab| tab.title.clone()).unwrap_or_default();
             let mut chosen = Some(secondary);
             egui::ComboBox::from_id_salt("pane-secondary-picker").selected_text(title).show_ui(
@@ -3680,28 +3694,30 @@ impl ArkaApp {
         let accent = self.accent();
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.17).max(24.0));
-            ui.label(RichText::new("ARKA").size(36.0).strong().color(accent));
+            ui.label(RichText::new(t("ARKA")).size(36.0).strong().color(accent));
             ui.label(
-                RichText::new("Terminal con conversación, SSH y salud del servidor.")
+                RichText::new(t("Terminal con conversación, SSH y salud del servidor."))
                     .color(self.theme.muted),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Local o remoto. Chat para el día a día, terminal real para TUIs.")
-                    .small()
-                    .color(self.theme.muted),
+                RichText::new(t(
+                    "Local o remoto. Chat para el día a día, terminal real para TUIs.",
+                ))
+                .small()
+                .color(self.theme.muted),
             );
             ui.add_space(22.0);
-            if ui.add_sized([260.0, 40.0], egui::Button::new("Abrir terminal local")).clicked() {
+            if ui.add_sized([260.0, 40.0], egui::Button::new(t("Abrir terminal local"))).clicked() {
                 self.open_local();
             }
-            if ui.add_sized([260.0, 40.0], egui::Button::new("Añadir un host SSH")).clicked() {
+            if ui.add_sized([260.0, 40.0], egui::Button::new(t("Añadir un host SSH"))).clicked() {
                 self.draft = Some(HostDraft::new());
             }
             if !self.hosts.is_empty() {
                 ui.add_space(14.0);
                 ui.label(
-                    RichText::new("También puedes conectar desde la lista de hosts.")
+                    RichText::new(t("También puedes conectar desde la lista de hosts."))
                         .small()
                         .color(self.theme.muted),
                 );
@@ -3719,12 +3735,12 @@ impl ArkaApp {
                     .small()
                     .color(self.theme.muted),
             )
-            .on_hover_text("Intervalo de sondeo configurado en config.json (1–300 s).");
+            .on_hover_text(t("Intervalo de sondeo configurado en config.json (1–300 s)."));
         let Some(index) = self.active else {
             ui.add_space(12.0);
-            ui.label(RichText::new("MÉTRICAS").small().color(self.theme.muted));
+            ui.label(RichText::new(t("MÉTRICAS")).small().color(self.theme.muted));
             ui.label(
-                RichText::new("Abre o selecciona una sesión para ver CPU, RAM y latencia.")
+                RichText::new(t("Abre o selecciona una sesión para ver CPU, RAM y latencia."))
                     .small()
                     .color(self.theme.muted),
             );
@@ -3738,7 +3754,7 @@ impl ArkaApp {
 
     fn render_statusbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("datos").small().color(self.theme.muted));
+            ui.label(RichText::new(t("datos")).small().color(self.theme.muted));
             ui.label(
                 RichText::new(self.data_dir.display().to_string()).small().color(self.theme.muted),
             );
@@ -3777,7 +3793,7 @@ impl ArkaApp {
         if self.git.pending {
             ui.add(egui::Spinner::new().size(12.0));
             if self.git.context.is_none() {
-                ui.label(RichText::new("leyendo git…").small().color(self.theme.muted));
+                ui.label(RichText::new(t("leyendo git…")).small().color(self.theme.muted));
             }
         }
 
@@ -3801,14 +3817,14 @@ impl ArkaApp {
                     if !remote {
                         if ui
                             .small_button("Cambios")
-                            .on_hover_text("Ver diff, stage/unstage y commit")
+                            .on_hover_text(t("Ver diff, stage/unstage y commit"))
                             .clicked()
                         {
                             open_changes = Some(git.root().to_owned());
                         }
                         if ui
                             .small_button("Abrir editor")
-                            .on_hover_text("Abre el repo con $VISUAL, $EDITOR o code")
+                            .on_hover_text(t("Abre el repo con $VISUAL, $EDITOR o code"))
                             .clicked()
                         {
                             open_root = Some(git.root().to_owned());
@@ -3816,13 +3832,15 @@ impl ArkaApp {
                     }
                 }
                 None => {
-                    ui.label(RichText::new("sin repositorio git").small().color(self.theme.muted));
+                    ui.label(
+                        RichText::new(t("sin repositorio git")).small().color(self.theme.muted),
+                    );
                 }
             }
         } else if let Some(error) = &self.git.error {
             ui.label(RichText::new(error).small().color(self.theme.red));
         } else if !self.git.pending {
-            ui.label(RichText::new("detectando git…").small().color(self.theme.muted));
+            ui.label(RichText::new(t("detectando git…")).small().color(self.theme.muted));
         }
 
         if let Some(root) = open_root {
@@ -3832,7 +3850,7 @@ impl ArkaApp {
             self.open_changes(&root);
         }
 
-        if ui.small_button("↻").on_hover_text("Volver a detectar rama y estado").clicked() {
+        if ui.small_button(t("↻")).on_hover_text(t("Volver a detectar rama y estado")).clicked() {
             if let Some(target) = target {
                 self.git.refresh(&self.application, target, true);
             }
@@ -3849,9 +3867,9 @@ impl ArkaApp {
             accent = theme::accent_from_hex(&draft.accent);
             ui.vertical_centered(|ui| {
                 ui.add_space(34.0);
-                ui.label(RichText::new("ARKA").size(34.0).strong().color(accent));
+                ui.label(RichText::new(t("ARKA")).size(34.0).strong().color(accent));
                 ui.label(
-                    RichText::new("Tu terminal SSH, con conversación y métricas.")
+                    RichText::new(t("Tu terminal SSH, con conversación y métricas."))
                         .color(self.theme.muted),
                 );
                 ui.add_space(18.0);
@@ -3875,7 +3893,7 @@ impl ArkaApp {
                                         );
                                         if step + 1 < ProfileDraft::STEP_COUNT {
                                             ui.label(
-                                                RichText::new("—")
+                                                RichText::new(t("—"))
                                                     .color(if active {
                                                         accent
                                                     } else {
@@ -3934,7 +3952,7 @@ impl ArkaApp {
                                     }
                                     2 => {
                                         ui.label(
-                                            RichText::new("Se usa en acentos, burbujas y botones.")
+                                            RichText::new(t("Se usa en acentos, burbujas y botones."))
                                                 .small()
                                                 .color(self.theme.muted),
                                         );
@@ -4024,17 +4042,17 @@ impl ArkaApp {
 
                                 ui.add_space(14.0);
                                 ui.horizontal(|ui| {
-                                    if draft.step > 0 && ui.button("Atrás").clicked() {
+                                    if draft.step > 0 && ui.button(t("Atrás")).clicked() {
                                         draft.back();
                                     }
                                     ui.with_layout(
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
                                             if draft.step + 1 < ProfileDraft::STEP_COUNT {
-                                                if ui.button("Continuar").clicked() {
+                                                if ui.button(t("Continuar")).clicked() {
                                                     draft.next();
                                                 }
-                                            } else if ui.button("Empezar").clicked() {
+                                            } else if ui.button(t("Empezar")).clicked() {
                                                 save = true;
                                             }
                                         },
@@ -4080,7 +4098,7 @@ impl ArkaApp {
     /// inserts its stdout into the focused composer (ARK-515).
     fn start_voice(&mut self) {
         if self.voice.is_some() {
-            self.info("Ya hay un dictado en curso.");
+            self.info(t("Ya hay un dictado en curso."));
             return;
         }
         let Some(command) = self.voice_command.clone() else {
@@ -4091,7 +4109,7 @@ impl ArkaApp {
             return;
         };
         let Some((program, args)) = voice_words(&command) else {
-            self.error("voice_command está vacío o mal formado.");
+            self.error(t("voice_command está vacío o mal formado."));
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -4118,7 +4136,7 @@ impl ArkaApp {
             rx: Some(receiver),
             deadline: Instant::now() + Duration::from_secs(60),
         });
-        self.info("Escuchando…");
+        self.info(t("Escuchando…"));
     }
 
     fn poll_voice(&mut self) {
@@ -4127,7 +4145,7 @@ impl ArkaApp {
         };
         if voice.deadline < Instant::now() {
             self.voice = None;
-            self.error("El dictado superó el tiempo límite de 60 s.");
+            self.error(t("El dictado superó el tiempo límite de 60 s."));
             return;
         }
         let Some(rx) = voice.rx.take() else {
@@ -4144,7 +4162,7 @@ impl ArkaApp {
                         tab.input.push_str(&text);
                     }
                 }
-                self.info("Dictado insertado en el composer.");
+                self.info(t("Dictado insertado en el composer."));
             }
             Ok(Err(error)) => {
                 self.voice = None;
@@ -4236,7 +4254,7 @@ impl ArkaApp {
         };
         let mut close = false;
         let mut download = false;
-        egui::Window::new("Actualizaciones")
+        egui::Window::new(t("Actualizaciones"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4264,11 +4282,11 @@ impl ArkaApp {
                 ui.horizontal(|ui| {
                     if panel.artifact.is_some()
                         && panel.downloaded.is_none()
-                        && ui.button("Descargar").clicked()
+                        && ui.button(t("Descargar")).clicked()
                     {
                         download = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -4363,7 +4381,7 @@ impl ArkaApp {
         let mut close = false;
         let mut export = false;
         let mut import = false;
-        egui::Window::new("Sincronizar perfil")
+        egui::Window::new(t("Sincronizar perfil"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4378,7 +4396,7 @@ impl ArkaApp {
                 );
                 ui.add_space(6.0);
                 field(ui, &self.theme, "Archivo", &mut panel.path, "/ruta/al/perfil.enc");
-                ui.label(RichText::new("Passphrase").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Passphrase")).small().color(self.theme.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut panel.passphrase)
                         .password(true)
@@ -4390,13 +4408,13 @@ impl ArkaApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Exportar").clicked() {
+                    if ui.button(t("Exportar")).clicked() {
                         export = true;
                     }
-                    if ui.button("Importar").clicked() {
+                    if ui.button(t("Importar")).clicked() {
                         import = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -4420,23 +4438,23 @@ impl ArkaApp {
         };
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Eliminar perfil")
+        egui::Window::new(t("Eliminar perfil"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(format!("¿Eliminar el perfil «{}»?", profile.name));
                 ui.label(
-                    RichText::new("Los hosts, snippets y contraseñas no se borran.")
+                    RichText::new(t("Los hosts, snippets y contraseñas no se borran."))
                         .small()
                         .color(self.theme.muted),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Eliminar").clicked() {
+                    if ui.button(t("Eliminar")).clicked() {
                         confirm = true;
                     }
                 });
@@ -4449,9 +4467,10 @@ impl ArkaApp {
                         if let Some(active) = self.active_profile {
                             let _ = theme::UiSettings::from_theme(self.theme)
                                 .with_active_profile(Some(active.to_string()))
+                                .with_language(self.language)
                                 .save(&self.data_dir);
                         }
-                        self.info("Perfil eliminado.");
+                        self.info(t("Perfil eliminado."));
                     }
                     Err(error) => self.error(error.to_string()),
                 }
@@ -4470,23 +4489,23 @@ impl ArkaApp {
         };
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Importar perfil")
+        egui::Window::new(t("Importar perfil"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(format!("¿Reemplazar el perfil actual por «{}»?", document.name));
                 ui.label(
-                    RichText::new("Tus hosts, snippets y contraseñas se conservan.")
+                    RichText::new(t("Tus hosts, snippets y contraseñas se conservan."))
                         .small()
                         .color(self.theme.muted),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Reemplazar").clicked() {
+                    if ui.button(t("Reemplazar")).clicked() {
                         confirm = true;
                     }
                 });
@@ -4503,7 +4522,7 @@ impl ArkaApp {
     /// offered because they have no persisted host to resolve credentials.
     fn open_sftp(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
-            self.error("Identificador de host inválido.");
+            self.error(t("Identificador de host inválido."));
             return;
         };
         self.sftp =
@@ -4533,7 +4552,7 @@ impl ArkaApp {
     /// Opens the TCP forwarding manager for a saved host (ARK-110).
     fn open_forwards(&mut self, host: &HostView) {
         let Ok(host_id) = host.id.parse::<HostId>() else {
-            self.error("Identificador de host inválido.");
+            self.error(t("Identificador de host inválido."));
             return;
         };
         let mut panel = ForwardsPanel {
@@ -4582,7 +4601,7 @@ impl ArkaApp {
                 panel.target_host.clear();
                 panel.target_port.clear();
                 self.reload_forwards(panel);
-                self.info("Reenvío iniciado.");
+                self.info(t("Reenvío iniciado."));
             }
             Err(error) => panel.error = Some(forward_error_text(&error.to_string())),
         }
@@ -4594,7 +4613,7 @@ impl ArkaApp {
             Ok(()) => {
                 panel.error = None;
                 self.reload_forwards(panel);
-                self.info("Reenvío detenido.");
+                self.info(t("Reenvío detenido."));
             }
             Err(error) => panel.error = Some(forward_error_text(&error.to_string())),
         }
@@ -4609,7 +4628,7 @@ impl ArkaApp {
         let mut start = false;
         let mut stop: Option<ForwardHandle> = None;
 
-        egui::Window::new("Reenvíos de puertos")
+        egui::Window::new(t("Reenvíos de puertos"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4617,15 +4636,17 @@ impl ArkaApp {
                 ui.set_width(520.0);
                 ui.label(RichText::new(&panel.host_name).strong().size(16.0));
                 ui.label(
-                    RichText::new("Los reenvíos usan la conexión SSH de este host.")
+                    RichText::new(t("Los reenvíos usan la conexión SSH de este host."))
                         .small()
                         .color(self.theme.muted),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Reglas activas").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Reglas activas")).small().color(self.theme.muted));
                 if panel.rules.is_empty() {
                     ui.label(
-                        RichText::new("No hay reenvíos activos.").small().color(self.theme.muted),
+                        RichText::new(t("No hay reenvíos activos."))
+                            .small()
+                            .color(self.theme.muted),
                     );
                 } else {
                     for active in &panel.rules {
@@ -4647,7 +4668,7 @@ impl ArkaApp {
                                 .color(self.theme.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Detener").clicked() {
+                                if ui.small_button(t("Detener")).clicked() {
                                     stop = Some(active.handle);
                                 }
                             });
@@ -4657,17 +4678,17 @@ impl ArkaApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
-                ui.label(RichText::new("Nueva regla").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Nueva regla")).small().color(self.theme.muted));
                 ui.horizontal(|ui| {
                     let mut remote = panel.remote;
-                    ui.selectable_value(&mut remote, false, "Local (-L)");
-                    ui.selectable_value(&mut remote, true, "Remoto (-R)");
+                    ui.selectable_value(&mut remote, false, t("Local (-L)"));
+                    ui.selectable_value(&mut remote, true, t("Remoto (-R)"));
                     panel.remote = remote;
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Puerto local").small().color(self.theme.muted));
+                        ui.label(RichText::new(t("Puerto local")).small().color(self.theme.muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut panel.bind_port)
                                 .hint_text("8080")
@@ -4675,7 +4696,7 @@ impl ArkaApp {
                         );
                     });
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Host destino").small().color(self.theme.muted));
+                        ui.label(RichText::new(t("Host destino")).small().color(self.theme.muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut panel.target_host)
                                 .hint_text("db.internal")
@@ -4683,7 +4704,9 @@ impl ArkaApp {
                         );
                     });
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Puerto destino").small().color(self.theme.muted));
+                        ui.label(
+                            RichText::new(t("Puerto destino")).small().color(self.theme.muted),
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut panel.target_port)
                                 .hint_text("5432")
@@ -4706,10 +4729,10 @@ impl ArkaApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Iniciar").clicked() {
+                    if ui.button(t("Iniciar")).clicked() {
                         start = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -4835,7 +4858,7 @@ impl ArkaApp {
         let mut cancel_remove = false;
         let mut update_submodules = false;
 
-        egui::Window::new("Cambios")
+        egui::Window::new(t("Cambios"))
             .collapsible(false)
             .resizable(true)
             .default_width(860.0)
@@ -4844,15 +4867,15 @@ impl ArkaApp {
                 ui.label(RichText::new(&panel.root).small().monospace().color(self.theme.muted));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut panel.tab, ChangesTab::Files, "Cambios");
-                    ui.selectable_value(&mut panel.tab, ChangesTab::Worktrees, "Worktrees");
-                    ui.selectable_value(&mut panel.tab, ChangesTab::Submodules, "Submodules");
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Files, t("Cambios"));
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Worktrees, t("Worktrees"));
+                    ui.selectable_value(&mut panel.tab, ChangesTab::Submodules, t("Submodules"));
                 });
                 ui.separator();
                 match panel.tab {
                     ChangesTab::Files => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Rama").small().color(self.theme.muted));
+                            ui.label(RichText::new(t("Rama")).small().color(self.theme.muted));
                             egui::ComboBox::from_id_salt("changes-branch")
                                 .selected_text(
                                     panel.selected_branch.clone().unwrap_or_else(|| "—".to_owned()),
@@ -4866,7 +4889,7 @@ impl ArkaApp {
                                         );
                                     }
                                 });
-                            if ui.button("Cambiar").clicked() {
+                            if ui.button(t("Cambiar")).clicked() {
                                 if let Some(branch) = panel.selected_branch.clone() {
                                     checkout = Some((branch, false));
                                 }
@@ -4877,7 +4900,7 @@ impl ArkaApp {
                                     .hint_text("nueva-rama")
                                     .desired_width(140.0),
                             );
-                            if ui.button("Crear y cambiar").clicked() {
+                            if ui.button(t("Crear y cambiar")).clicked() {
                                 let branch = panel.new_branch.trim();
                                 if !branch.is_empty() {
                                     checkout = Some((branch.to_owned(), true));
@@ -4896,7 +4919,7 @@ impl ArkaApp {
                                         .show(ui, |ui| {
                                             if panel.files.is_empty() {
                                                 ui.label(
-                                                    RichText::new("sin cambios")
+                                                    RichText::new(t("sin cambios"))
                                                         .small()
                                                         .color(self.theme.muted),
                                                 );
@@ -4947,7 +4970,7 @@ impl ArkaApp {
                         });
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Mensaje de commit").small().color(self.theme.muted),
+                            RichText::new(t("Mensaje de commit")).small().color(self.theme.muted),
                         );
                         ui.add(
                             egui::TextEdit::multiline(&mut panel.message)
@@ -4958,21 +4981,21 @@ impl ArkaApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if let Some(path) = &panel.selected {
-                                if ui.button("Stage").clicked() {
+                                if ui.button(t("Stage")).clicked() {
                                     stage = Some(path.clone());
                                 }
-                                if ui.button("Unstage").clicked() {
+                                if ui.button(t("Unstage")).clicked() {
                                     unstage = Some(path.clone());
                                 }
                             }
-                            if ui.button("Commit").clicked() {
+                            if ui.button(t("Commit")).clicked() {
                                 commit = true;
                             }
                         });
                     }
                     ChangesTab::Worktrees => {
                         ui.label(
-                            RichText::new("Worktrees del repositorio")
+                            RichText::new(t("Worktrees del repositorio"))
                                 .small()
                                 .color(self.theme.muted),
                         );
@@ -4983,7 +5006,7 @@ impl ArkaApp {
                             .show(ui, |ui| {
                                 if panel.worktrees.is_empty() {
                                     ui.label(
-                                        RichText::new("sin worktrees")
+                                        RichText::new(t("sin worktrees"))
                                             .small()
                                             .color(self.theme.muted),
                                     );
@@ -4996,7 +5019,7 @@ impl ArkaApp {
                                                 .monospace(),
                                         );
                                         if !worktree.is_main
-                                            && ui.small_button("Eliminar").clicked()
+                                            && ui.small_button(t("Eliminar")).clicked()
                                         {
                                             panel.remove_candidate = Some(worktree.path.clone());
                                             panel.remove_force = false;
@@ -5016,16 +5039,18 @@ impl ArkaApp {
                                     &mut panel.remove_force,
                                     "Forzar (descarta cambios sin commitear)",
                                 );
-                                if ui.button("Confirmar").clicked() {
+                                if ui.button(t("Confirmar")).clicked() {
                                     remove_worktree = Some(candidate.clone());
                                 }
-                                if ui.button("Cancelar").clicked() {
+                                if ui.button(t("Cancelar")).clicked() {
                                     cancel_remove = true;
                                 }
                             });
                         }
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Añadir worktree").small().color(self.theme.muted));
+                        ui.label(
+                            RichText::new(t("Añadir worktree")).small().color(self.theme.muted),
+                        );
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut panel.add_path)
@@ -5037,19 +5062,19 @@ impl ArkaApp {
                                     .hint_text("rama (opcional)")
                                     .desired_width(150.0),
                             );
-                            ui.checkbox(&mut panel.add_create, "Crear rama");
-                            if ui.button("Añadir").clicked() {
+                            ui.checkbox(&mut panel.add_create, t("Crear rama"));
+                            if ui.button(t("Añadir")).clicked() {
                                 add_worktree = true;
                             }
                         });
                     }
                     ChangesTab::Submodules => {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut panel.submodule_init, "Inicializar");
-                            ui.checkbox(&mut panel.submodule_recursive, "Recursivo");
+                            ui.checkbox(&mut panel.submodule_init, t("Inicializar"));
+                            ui.checkbox(&mut panel.submodule_recursive, t("Recursivo"));
                             if ui
                                 .button("Actualizar")
-                                .on_hover_text("git submodule update")
+                                .on_hover_text(t("git submodule update"))
                                 .clicked()
                             {
                                 update_submodules = true;
@@ -5063,7 +5088,7 @@ impl ArkaApp {
                             .show(ui, |ui| {
                                 if panel.submodules.is_empty() {
                                     ui.label(
-                                        RichText::new("sin submódulos")
+                                        RichText::new(t("sin submódulos"))
                                             .small()
                                             .color(self.theme.muted),
                                     );
@@ -5094,10 +5119,10 @@ impl ArkaApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Refrescar").clicked() {
+                    if ui.button(t("Refrescar")).clicked() {
                         refresh = true;
                     }
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(t("Cerrar")).clicked() {
                         close = true;
                     }
                 });
@@ -5152,7 +5177,7 @@ impl ArkaApp {
                     Ok(_) => {
                         panel.message.clear();
                         self.reload_changes(&mut panel, true);
-                        self.info("Commit creado.");
+                        self.info(t("Commit creado."));
                     }
                     Err(error) => panel.error = Some(error.to_string()),
                 }
@@ -5205,7 +5230,7 @@ impl ArkaApp {
             }) {
                 Ok(()) => {
                     self.reload_git_extras(&mut panel);
-                    self.info("Submódulos actualizados.");
+                    self.info(t("Submódulos actualizados."));
                 }
                 Err(error) => panel.error = Some(error.to_string()),
             }
@@ -5224,14 +5249,14 @@ impl ArkaApp {
         let mut save = false;
         let mut cancel = false;
 
-        egui::Window::new("Conexión rápida")
+        egui::Window::new(t("Conexión rápida"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(470.0);
                 ui.label(
-                    RichText::new("Conecta sin guardar el host en el vault.")
+                    RichText::new(t("Conecta sin guardar el host en el vault."))
                         .small()
                         .color(self.theme.muted),
                 );
@@ -5245,16 +5270,16 @@ impl ArkaApp {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("Autenticación").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Autenticación")).small().color(self.theme.muted));
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, "Agente SSH");
-                    ui.selectable_value(&mut draft.auth, AuthKind::Password, "Contraseña");
-                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, "Clave privada");
+                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, t("Agente SSH"));
+                    ui.selectable_value(&mut draft.auth, AuthKind::Password, t("Contraseña"));
+                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, t("Clave privada"));
                 });
                 match draft.auth {
                     AuthKind::Agent => {
                         ui.label(
-                            RichText::new("Usa SSH_AUTH_SOCK.").small().color(self.theme.muted),
+                            RichText::new(t("Usa SSH_AUTH_SOCK.")).small().color(self.theme.muted),
                         );
                     }
                     AuthKind::Password => {
@@ -5276,11 +5301,11 @@ impl ArkaApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         cancel = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Conectar").clicked() {
+                        if ui.button(t("Conectar")).clicked() {
                             save = true;
                         }
                     });
@@ -5302,7 +5327,7 @@ impl ArkaApp {
                         );
                         self.tabs.push(tab);
                         self.active = Some(self.tabs.len() - 1);
-                        self.info("Conexión rápida abierta.");
+                        self.info(t("Conexión rápida abierta."));
                     }
                     Err(error) => {
                         draft.error = Some(error.to_string());
@@ -5326,7 +5351,7 @@ impl ArkaApp {
         let mut insert = false;
         let mut cancel = false;
 
-        egui::Window::new("Completar snippet")
+        egui::Window::new(t("Completar snippet"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5340,11 +5365,11 @@ impl ArkaApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         cancel = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Insertar").clicked() {
+                        if ui.button(t("Insertar")).clicked() {
                             insert = true;
                         }
                     });
@@ -5375,7 +5400,7 @@ impl ArkaApp {
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 field(ui, &self.theme, "Nombre", &mut draft.name, "Desplegar api");
-                ui.label(RichText::new("Comando").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Comando")).small().color(self.theme.muted));
                 ui.add(
                     egui::TextEdit::multiline(&mut draft.command)
                         .hint_text("kubectl rollout restart deploy/api")
@@ -5390,14 +5415,14 @@ impl ArkaApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         action = Some(SnippetEditorAction::Cancel);
                     }
-                    if draft.is_editing() && ui.button("Eliminar").clicked() {
+                    if draft.is_editing() && ui.button(t("Eliminar")).clicked() {
                         action = Some(SnippetEditorAction::Delete);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Guardar").clicked() {
+                        if ui.button(t("Guardar")).clicked() {
                             action = Some(SnippetEditorAction::Save);
                         }
                     });
@@ -5430,7 +5455,7 @@ impl ArkaApp {
                 match result {
                     Ok(()) => {
                         self.reload_snippets();
-                        self.info("Snippet guardado.");
+                        self.info(t("Snippet guardado."));
                     }
                     Err(error) => {
                         draft.error = Some(error);
@@ -5447,7 +5472,7 @@ impl ArkaApp {
         };
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Eliminar snippet")
+        egui::Window::new(t("Eliminar snippet"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5456,10 +5481,10 @@ impl ArkaApp {
                 ui.label(RichText::new(format!("¿Eliminar el snippet «{}»?", snippet.name)));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Eliminar").clicked() {
+                    if ui.button(t("Eliminar")).clicked() {
                         confirm = true;
                     }
                 });
@@ -5470,11 +5495,11 @@ impl ArkaApp {
                 Ok(id) => match self.application.dispatch(DeleteSnippet { id }) {
                     Ok(()) => {
                         self.reload_snippets();
-                        self.info("Snippet eliminado.");
+                        self.info(t("Snippet eliminado."));
                     }
                     Err(error) => self.error(error.to_string()),
                 },
-                Err(_) => self.error("Identificador de snippet inválido."),
+                Err(_) => self.error(t("Identificador de snippet inválido.")),
             }
             self.pending_snippet_delete = None;
             self.snippet_draft = None;
@@ -5521,7 +5546,7 @@ impl ArkaApp {
         };
         let mut decision = None;
 
-        egui::Window::new("Verificación de host key")
+        egui::Window::new(t("Verificación de host key"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5534,14 +5559,14 @@ impl ArkaApp {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Estado").small().color(self.theme.muted));
+                    ui.label(RichText::new(t("Estado")).small().color(self.theme.muted));
                     theme::chip(ui, status, self.theme.amber);
                 });
                 ui.add_space(6.0);
-                ui.label(RichText::new("Huella SHA-256").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Huella SHA-256")).small().color(self.theme.muted));
                 ui.label(RichText::new(&challenge.fingerprint).monospace().color(self.theme.text));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Archivo").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Archivo")).small().color(self.theme.muted));
                 ui.label(
                     RichText::new(&challenge.known_hosts_path)
                         .small()
@@ -5552,10 +5577,10 @@ impl ArkaApp {
                 ui.label(RichText::new(warning).small().color(self.theme.amber));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Confiar y guardar").clicked() {
+                    if ui.button(t("Confiar y guardar")).clicked() {
                         decision = Some(HostKeyDecision::Accept);
                     }
-                    if ui.button("Rechazar").clicked() {
+                    if ui.button(t("Rechazar")).clicked() {
                         decision = Some(HostKeyDecision::Reject);
                     }
                 });
@@ -5596,14 +5621,14 @@ impl ArkaApp {
 
         if state.expired(Instant::now()) {
             self.auth_prompt_handle.cancel(state.id());
-            self.error("El servidor dejó de esperar la respuesta de autenticación.");
+            self.error(t("El servidor dejó de esperar la respuesta de autenticación."));
             return;
         }
 
         let mut submit = false;
         let mut cancel = false;
 
-        egui::Window::new("Autenticación interactiva")
+        egui::Window::new(t("Autenticación interactiva"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5629,16 +5654,16 @@ impl ArkaApp {
                 }
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Las respuestas no se guardan ni se registran.")
+                    RichText::new(t("Las respuestas no se guardan ni se registran."))
                         .small()
                         .color(self.theme.muted),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Enviar").clicked() {
+                    if ui.button(t("Enviar")).clicked() {
                         submit = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         cancel = true;
                     }
                 });
@@ -5651,13 +5676,13 @@ impl ArkaApp {
         if submit {
             let answers = state.take_answers();
             if !self.auth_prompt_handle.respond(state.id(), answers) {
-                self.error("La solicitud de autenticación ya no estaba activa.");
+                self.error(t("La solicitud de autenticación ya no estaba activa."));
             }
             return;
         }
         if cancel {
             self.auth_prompt_handle.cancel(state.id());
-            self.info("Autenticación cancelada.");
+            self.info(t("Autenticación cancelada."));
             return;
         }
         self.pending_auth = Some(state);
@@ -5678,7 +5703,7 @@ impl ArkaApp {
             .show(ctx, |ui| {
                 ui.set_width(470.0);
                 ui.label(
-                    RichText::new("Los secretos se guardan aparte, nunca en la base de datos.")
+                    RichText::new(t("Los secretos se guardan aparte, nunca en la base de datos."))
                         .small()
                         .color(self.theme.muted),
                 );
@@ -5694,16 +5719,16 @@ impl ArkaApp {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("Autenticación").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Autenticación")).small().color(self.theme.muted));
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, "Agente SSH");
-                    ui.selectable_value(&mut draft.auth, AuthKind::Password, "Contraseña");
-                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, "Clave privada");
+                    ui.selectable_value(&mut draft.auth, AuthKind::Agent, t("Agente SSH"));
+                    ui.selectable_value(&mut draft.auth, AuthKind::Password, t("Contraseña"));
+                    ui.selectable_value(&mut draft.auth, AuthKind::PrivateKey, t("Clave privada"));
                 });
                 match draft.auth {
                     AuthKind::Agent => {
                         ui.label(
-                            RichText::new("Usa SSH_AUTH_SOCK (soporte de agente en curso).")
+                            RichText::new(t("Usa SSH_AUTH_SOCK (soporte de agente en curso)."))
                                 .small()
                                 .color(self.theme.muted),
                         );
@@ -5735,7 +5760,7 @@ impl ArkaApp {
                 field(ui, &self.theme, "Tags (separados por coma)", &mut draft.tags, "prod, web");
 
                 ui.add_space(4.0);
-                ui.label(RichText::new("Bastión (ProxyJump)").small().color(self.theme.muted));
+                ui.label(RichText::new(t("Bastión (ProxyJump)")).small().color(self.theme.muted));
                 let selected_jump = draft
                     .jump_host_id
                     .as_deref()
@@ -5744,7 +5769,8 @@ impl ArkaApp {
                 egui::ComboBox::from_id_salt("host-jump-host")
                     .selected_text(selected_jump)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(draft.jump_host_id.is_none(), "Ninguno").clicked() {
+                        if ui.selectable_label(draft.jump_host_id.is_none(), t("Ninguno")).clicked()
+                        {
                             draft.jump_host_id = None;
                         }
                         for candidate in &candidates {
@@ -5778,14 +5804,15 @@ impl ArkaApp {
                     ui.label(RichText::new(error).small().color(self.theme.red));
                 }
                 ui.add_space(6.0);
-                ui.checkbox(&mut draft.shell_enabled, "Solo ejecución (sin shell)").on_hover_text(
-                    "Conecta para métricas, git, SFTP y reenvíos sin abrir una terminal.",
-                );
+                ui.checkbox(&mut draft.shell_enabled, t("Solo ejecución (sin shell)"))
+                    .on_hover_text(
+                        "Conecta para métricas, git, SFTP y reenvíos sin abrir una terminal.",
+                    );
 
                 if draft.is_editing() {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Claves conocidas en known_hosts")
+                        RichText::new(t("Claves conocidas en known_hosts"))
                             .small()
                             .color(self.theme.muted),
                     );
@@ -5804,15 +5831,17 @@ impl ArkaApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         action = Some(HostEditorAction::Cancel);
                     }
-                    if draft.is_editing() && ui.button("Eliminar").clicked() {
+                    if draft.is_editing() && ui.button(t("Eliminar")).clicked() {
                         action = Some(HostEditorAction::Delete);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(egui::Button::new(RichText::new("Guardar").color(Color32::BLACK)))
+                            .add(egui::Button::new(
+                                RichText::new(t("Guardar")).color(Color32::BLACK),
+                            ))
                             .clicked()
                         {
                             action = Some(HostEditorAction::Save);
@@ -5860,7 +5889,7 @@ impl ArkaApp {
                 match result {
                     Ok(()) => {
                         self.reload_hosts();
-                        self.info("Host guardado.");
+                        self.info(t("Host guardado."));
                     }
                     Err(error) => {
                         draft.error = Some(error);
@@ -5884,17 +5913,18 @@ impl ArkaApp {
         };
         let mut kind = self.theme.kind;
         let mut size = self.theme.font_size;
+        let mut language = self.language;
         let mut action = None;
         let mut crop_requested = false;
         let mut reset_requested = false;
-        egui::Window::new("Tu perfil")
+        egui::Window::new(t("Tu perfil"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = ui.add(egui::Button::new("✕").frame(false));
+                    let close = ui.add(egui::Button::new(t("✕")).frame(false));
                     close.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
@@ -5902,7 +5932,7 @@ impl ArkaApp {
                             "Cerrar el editor de perfil",
                         )
                     });
-                    if close.on_hover_text("Cerrar").clicked() {
+                    if close.on_hover_text(t("Cerrar")).clicked() {
                         action = Some(false);
                     }
                 });
@@ -5963,26 +5993,26 @@ impl ArkaApp {
                     "/home/tu/foto.png",
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Quitar avatar").on_hover_text("Volver a iniciales o Gravatar").clicked()
+                    if ui.button(t("Quitar avatar")).on_hover_text(t("Volver a iniciales o Gravatar")).clicked()
                     {
                         draft.avatar_local.clear();
                     }
                     if ui
                         .button("Recortar cuadrado")
-                        .on_hover_text("Recorta al centro y guarda 256×256")
+                        .on_hover_text(t("Recorta al centro y guarda 256×256"))
                         .clicked()
                     {
                         crop_requested = true;
                     }
                     ui.label(
-                        RichText::new("png, jpg, webp o gif · máx. 2 MiB")
+                        RichText::new(t("png, jpg, webp o gif · máx. 2 MiB"))
                             .small()
                             .color(self.theme.muted),
                     );
                 });
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label(RichText::new("Apariencia").strong());
+                ui.label(RichText::new(t("Apariencia")).strong());
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("appearance-theme")
                         .selected_text(kind.label())
@@ -5998,6 +6028,13 @@ impl ArkaApp {
                                 ui.selectable_value(&mut size, option, format!("{option} px"));
                             }
                         });
+                    egui::ComboBox::from_id_salt("appearance-language")
+                        .selected_text(language.label())
+                        .show_ui(ui, |ui| {
+                            for option in Lang::ALL {
+                                ui.selectable_value(&mut language, option, option.label());
+                            }
+                        });
                 });
                 ui.label(
                     RichText::new(
@@ -6011,14 +6048,14 @@ impl ArkaApp {
                     theme::chip(ui, &draft.accent, hover);
                     if ui
                         .button("Exportar perfil")
-                        .on_hover_text("Escribe profile-export.json en el directorio de datos")
+                        .on_hover_text(t("Escribe profile-export.json en el directorio de datos"))
                         .clicked()
                     {
                         self.export_profile();
                     }
                     if ui
                         .button("Importar perfil")
-                        .on_hover_text("Lee profile-export.json del directorio de datos")
+                        .on_hover_text(t("Lee profile-export.json del directorio de datos"))
                         .clicked()
                     {
                         self.import_profile();
@@ -6031,12 +6068,12 @@ impl ArkaApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         action = Some(false);
                     }
                     if ui
                         .button("Repetir onboarding")
-                        .on_hover_text("Vuelve a ver el asistente sin borrar tu perfil")
+                        .on_hover_text(t("Vuelve a ver el asistente sin borrar tu perfil"))
                         .clicked()
                     {
                         reset_requested = true;
@@ -6054,15 +6091,22 @@ impl ArkaApp {
             self.crop_local_avatar(&mut draft);
         }
 
-        if kind != self.theme.kind || size != self.theme.font_size {
+        let language_changed = language != self.language;
+        if language_changed {
+            self.language = language;
+            i18n::set_lang(language);
+        }
+
+        if kind != self.theme.kind || size != self.theme.font_size || language_changed {
             self.theme.set_kind(kind);
             self.theme.set_font_size(size);
             theme::apply(ctx, &self.theme);
             match theme::UiSettings::from_theme(self.theme)
                 .with_active_profile(self.active_profile.map(|id| id.to_string()))
+                .with_language(self.language)
                 .save(&self.data_dir)
             {
-                Ok(()) => self.info("Apariencia actualizada."),
+                Ok(()) => self.info(t("Apariencia actualizada.")),
                 Err(error) => self.error(format!("No se pudo guardar la apariencia: {error}")),
             }
         }
@@ -6077,7 +6121,7 @@ impl ArkaApp {
                 self.onboarding = Some(OnboardingReset::reopen(&profile));
                 self.profile_editor = None;
                 self.profile_avatar_error = None;
-                self.info("Onboarding reabierto; tu perfil sigue guardado.");
+                self.info(t("Onboarding reabierto; tu perfil sigue guardado."));
             }
             return;
         }
@@ -6116,6 +6160,7 @@ impl ArkaApp {
                     self.reload_profiles();
                     let _ = theme::UiSettings::from_theme(self.theme)
                         .with_active_profile(Some(id.to_string()))
+                        .with_language(self.language)
                         .save(&self.data_dir);
                 }
             }
@@ -6156,7 +6201,7 @@ impl ArkaApp {
             Ok(()) => {
                 self.profile_avatar_error = None;
                 self.reload_profile();
-                self.info("Perfil actualizado.");
+                self.info(t("Perfil actualizado."));
             }
             Err(error) => {
                 draft.error = Some(error.to_string());
@@ -6171,7 +6216,7 @@ impl ArkaApp {
         };
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Eliminar host")
+        egui::Window::new(t("Eliminar host"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6186,10 +6231,10 @@ impl ArkaApp {
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Eliminar").clicked() {
+                    if ui.button(t("Eliminar")).clicked() {
                         confirm = true;
                     }
                 });
@@ -6201,10 +6246,10 @@ impl ArkaApp {
                     if let Err(error) = self.application.dispatch(DeleteHost { id }) {
                         self.error(error.to_string());
                     } else {
-                        self.info("Host eliminado.");
+                        self.info(t("Host eliminado."));
                     }
                 }
-                Err(_) => self.error("Identificador de host inválido."),
+                Err(_) => self.error(t("Identificador de host inválido.")),
             }
             self.pending_delete = None;
             self.draft = None;
@@ -6226,7 +6271,7 @@ impl ArkaApp {
         }
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Eliminar hosts")
+        egui::Window::new(t("Eliminar hosts"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6256,10 +6301,10 @@ impl ArkaApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Eliminar").clicked() {
+                    if ui.button(t("Eliminar")).clicked() {
                         confirm = true;
                     }
                 });
@@ -6281,7 +6326,7 @@ impl ArkaApp {
         let palette = self.theme;
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new("Mover a grupo")
+        egui::Window::new(t("Mover a grupo"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6298,16 +6343,16 @@ impl ArkaApp {
                 ui.add_space(6.0);
                 field(ui, &palette, "Grupo", &mut self.bulk_group, "AWS/producción");
                 ui.label(
-                    RichText::new("Vacío quita el grupo y los deja en «Sin grupo».")
+                    RichText::new(t("Vacío quita el grupo y los deja en «Sin grupo»."))
                         .small()
                         .color(palette.muted),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(t("Cancelar")).clicked() {
                         close = true;
                     }
-                    if ui.button("Mover").clicked() {
+                    if ui.button(t("Mover")).clicked() {
                         confirm = true;
                     }
                 });
@@ -6323,7 +6368,7 @@ impl ArkaApp {
     fn render_startup_warning(&mut self, ui: &mut Ui) {
         if let Some(path) = startup_warning_banner(ui, &self.theme, &mut self.startup_warnings) {
             ui.ctx().copy_text(path);
-            self.info("Ruta del respaldo copiada al portapapeles.");
+            self.info(t("Ruta del respaldo copiada al portapapeles."));
         }
     }
 
@@ -6600,7 +6645,7 @@ fn snippet_card(
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Insertar").clicked() {
+                if ui.small_button(t("Insertar")).clicked() {
                     action = Some(SnippetAction::Insert(snippet.clone()));
                 }
             });
@@ -6615,13 +6660,13 @@ fn snippet_card(
     });
 
     card.response.context_menu(|ui| {
-        if ui.button("Insertar").clicked() {
+        if ui.button(t("Insertar")).clicked() {
             action = Some(SnippetAction::Insert(snippet.clone()));
         }
-        if ui.button("Editar").clicked() {
+        if ui.button(t("Editar")).clicked() {
             action = Some(SnippetAction::Edit(snippet.clone()));
         }
-        if ui.button("Eliminar").clicked() {
+        if ui.button(t("Eliminar")).clicked() {
             action = Some(SnippetAction::Delete(snippet.clone()));
         }
     });
@@ -6645,7 +6690,7 @@ fn host_card(
         ui.horizontal(|ui| {
             if selecting {
                 let mut checked = selected;
-                if ui.checkbox(&mut checked, "").changed() {
+                if ui.checkbox(&mut checked, t("")).changed() {
                     action = Some(HostAction::ToggleSelect(host.id.clone()));
                 }
             }
@@ -6662,7 +6707,7 @@ fn host_card(
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !selecting && ui.small_button("Conectar").clicked() {
+                if !selecting && ui.small_button(t("Conectar")).clicked() {
                     action = Some(HostAction::Connect(host.clone()));
                 }
                 let (star, hint) = if host.favorite {
@@ -6715,26 +6760,26 @@ fn host_card(
         action = Some(HostAction::Connect(host.clone()));
     }
     card.response.context_menu(|ui| {
-        if ui.button("Conectar").clicked() {
+        if ui.button(t("Conectar")).clicked() {
             action = Some(HostAction::Connect(host.clone()));
         }
         let favorite_label = if host.favorite { "Quitar favorito" } else { "Favorito" };
         if ui.button(favorite_label).clicked() {
             action = Some(HostAction::SetFavorite(host.clone()));
         }
-        if ui.button("Archivos").clicked() {
+        if ui.button(t("Archivos")).clicked() {
             action = Some(HostAction::OpenFiles(host.clone()));
         }
-        if ui.button("Reenvíos").clicked() {
+        if ui.button(t("Reenvíos")).clicked() {
             action = Some(HostAction::Forwards(host.clone()));
         }
-        if ui.button("Editar").clicked() {
+        if ui.button(t("Editar")).clicked() {
             action = Some(HostAction::Edit(host.clone()));
         }
-        if ui.button("Duplicar").clicked() {
+        if ui.button(t("Duplicar")).clicked() {
             action = Some(HostAction::Duplicate(host.clone()));
         }
-        if ui.button("Eliminar").clicked() {
+        if ui.button(t("Eliminar")).clicked() {
             action = Some(HostAction::Delete(host.clone()));
         }
     });
@@ -6946,16 +6991,16 @@ fn startup_warning_banner(
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Aviso").small().strong().color(palette.amber));
+                    ui.label(RichText::new(t("Aviso")).small().strong().color(palette.amber));
                     ui.label(RichText::new(&warning).small().color(palette.text));
                     if let Some(path) = &path {
                         ui.label(RichText::new(path).small().monospace().color(palette.muted));
-                        if ui.small_button("Ver copia").clicked() {
+                        if ui.small_button(t("Ver copia")).clicked() {
                             copy = Some(path.clone());
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Entendido").clicked() {
+                        if ui.small_button(t("Entendido")).clicked() {
                             dismiss = true;
                         }
                     });

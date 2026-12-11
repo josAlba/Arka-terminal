@@ -23,6 +23,7 @@ use egui::{
 };
 use vt100::{Color as VtColor, Parser};
 
+use crate::i18n::t;
 use crate::{
     ansi,
     chat_filter::ChatFilter,
@@ -1773,7 +1774,7 @@ impl SessionTab {
             (control.model().exited(), !control.model().windows().is_empty())
         });
         if exited {
-            self.push_system("tmux terminó.");
+            self.push_system(t("tmux terminó."));
         } else if !has_windows {
             self.push_system(
                 "No se pudo iniciar tmux. Comprueba que está instalado y disponible en PATH.",
@@ -2043,7 +2044,7 @@ impl SessionTab {
         let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         self.pending_export =
             Some(ChatExport { suggested_name: export_file_name(&self.title, &timestamp), content });
-        self.push_system("Conversación exportada en Markdown y copiada al portapapeles.");
+        self.push_system(t("Conversación exportada en Markdown y copiada al portapapeles."));
     }
 
     /// Copies the OSC 7 / OSC 133 snippet for the selected shell.
@@ -2286,16 +2287,16 @@ impl SessionTab {
         let mut select = None;
         let mut command = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("tmux").small().strong().color(theme::AMBER));
+            ui.label(RichText::new(t("tmux")).small().strong().color(theme::AMBER));
             if exited {
-                ui.label(RichText::new("cliente terminado").small().color(theme::MUTED));
+                ui.label(RichText::new(t("cliente terminado")).small().color(theme::MUTED));
             } else if windows.is_empty() {
-                ui.label(RichText::new("iniciando…").small().color(theme::MUTED));
+                ui.label(RichText::new(t("iniciando…")).small().color(theme::MUTED));
             }
             for (id, name) in &windows {
                 if ui
                     .selectable_label(active == Some(*id), format!("{name} @{id}"))
-                    .on_hover_text("Cambiar a esta ventana (select-window)")
+                    .on_hover_text(t("Cambiar a esta ventana (select-window)"))
                     .clicked()
                     && active != Some(*id)
                 {
@@ -2303,19 +2304,20 @@ impl SessionTab {
                 }
             }
             if !exited {
-                if ui.small_button("+").on_hover_text("Nueva ventana (new-window)").clicked() {
+                if ui.small_button(t("+")).on_hover_text(t("Nueva ventana (new-window)")).clicked()
+                {
                     command = Some(tmux::NEW_WINDOW_COMMAND.to_owned());
                 }
                 if ui
                     .small_button("x")
-                    .on_hover_text("Cerrar la ventana activa (kill-window)")
+                    .on_hover_text(t("Cerrar la ventana activa (kill-window)"))
                     .clicked()
                 {
                     command = Some(tmux::KILL_WINDOW_COMMAND.to_owned());
                 }
             }
             ui.label(
-                RichText::new("el teclado no se reenvía al panel").small().color(theme::MUTED),
+                RichText::new(t("el teclado no se reenvía al panel")).small().color(theme::MUTED),
             );
         });
         if let Some(id) = select {
@@ -2336,7 +2338,7 @@ impl SessionTab {
 
     fn render_toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("●").size(10.0).color(self.status.color()));
+            ui.label(RichText::new(t("●")).size(10.0).color(self.status.color()));
             ui.label(RichText::new(&self.title).strong());
             ui.label(RichText::new(&self.subtitle).small().color(theme::MUTED));
             if let Some(cwd) = &self.cwd {
@@ -2359,10 +2361,10 @@ impl SessionTab {
                 if scrollback != self.scrollback {
                     self.set_scrollback(scrollback);
                 }
-                if ui.selectable_label(self.raw_mode, "Terminal").clicked() {
+                if ui.selectable_label(self.raw_mode, t("Terminal")).clicked() {
                     self.raw_mode = true;
                 }
-                if ui.selectable_label(!self.raw_mode, "Chat").clicked() {
+                if ui.selectable_label(!self.raw_mode, t("Chat")).clicked() {
                     self.raw_mode = false;
                 }
                 if !self.raw_mode
@@ -2375,20 +2377,20 @@ impl SessionTab {
                 {
                     self.rich_render = !self.rich_render;
                 }
-                if !self.raw_mode && ui.small_button("Copiar todo").clicked() {
+                if !self.raw_mode && ui.small_button(t("Copiar todo")).clicked() {
                     ui.ctx().copy_text(transcript(&self.chat));
                 }
                 if !self.raw_mode
                     && ui
                         .small_button("Exportar")
-                        .on_hover_text("Copiar la conversación en Markdown")
+                        .on_hover_text(t("Copiar la conversación en Markdown"))
                         .clicked()
                 {
                     self.export_to_clipboard(ui.ctx());
                 }
                 if ui
                     .selectable_label(self.search_open, "Buscar")
-                    .on_hover_text("Buscar en la conversación (Ctrl+F)")
+                    .on_hover_text(t("Buscar en la conversación (Ctrl+F)"))
                     .clicked()
                 {
                     if self.search_open {
@@ -2598,7 +2600,7 @@ impl SessionTab {
                         let page = range.start.min(CHAT_WINDOW_MESSAGES);
                         if ui
                             .small_button(format!("Cargar {page} anteriores"))
-                            .on_hover_text("Muestra la página anterior del historial")
+                            .on_hover_text(t("Muestra la página anterior del historial"))
                             .clicked()
                         {
                             load_older = true;
@@ -2712,7 +2714,7 @@ impl SessionTab {
                     }
                 }
             }
-            let submit = ui.add_sized([76.0, 30.0], egui::Button::new("Enviar")).clicked();
+            let submit = ui.add_sized([76.0, 30.0], egui::Button::new(t("Enviar"))).clicked();
             let enter = response.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             if submit || enter {
                 if let Err(error) = self.submit(app) {
@@ -2746,11 +2748,11 @@ impl SessionTab {
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Sugerencias").small().color(theme::MUTED));
+                    ui.label(RichText::new(t("Sugerencias")).small().color(theme::MUTED));
                     for suggestion in &suggestions {
                         if ui
                             .small_button(RichText::new(suggestion).monospace())
-                            .on_hover_text("Tab para completar")
+                            .on_hover_text(t("Tab para completar"))
                             .clicked()
                         {
                             picked = Some(suggestion.clone());
@@ -2775,7 +2777,7 @@ impl SessionTab {
         let mut close = false;
         egui::Frame::new().fill(theme::CARD).corner_radius(8).inner_margin(6).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Buscar").small().color(theme::MUTED));
+                ui.label(RichText::new(t("Buscar")).small().color(theme::MUTED));
                 let width = (ui.available_width() - 330.0).max(110.0);
                 let response = ui.add_sized(
                     [width, 24.0],
@@ -2785,18 +2787,18 @@ impl SessionTab {
                 if std::mem::take(&mut self.search_focus) {
                     response.request_focus();
                 }
-                ui.checkbox(&mut self.search_case_sensitive, "Mayúsculas")
-                    .on_hover_text("Distinguir mayúsculas y minúsculas");
+                ui.checkbox(&mut self.search_case_sensitive, t("Mayúsculas"))
+                    .on_hover_text(t("Distinguir mayúsculas y minúsculas"));
                 let status = if self.search.trim().is_empty() {
                     "escribe para buscar".to_owned()
                 } else {
                     search_status(self.search_current.unwrap_or(0), self.search_matches.len())
                 };
                 ui.label(RichText::new(status).small().color(theme::MUTED));
-                previous = ui.small_button("Anterior").clicked();
-                next = ui.small_button("Siguiente").clicked();
-                clear = ui.small_button("Limpiar").clicked();
-                close = ui.small_button("Cerrar").clicked();
+                previous = ui.small_button(t("Anterior")).clicked();
+                next = ui.small_button(t("Siguiente")).clicked();
+                clear = ui.small_button(t("Limpiar")).clicked();
+                close = ui.small_button(t("Cerrar")).clicked();
                 if response.has_focus()
                     && ui.input(|input| input.key_pressed(Key::Enter))
                     && ui.input(|input| input.modifiers.shift)
@@ -2841,12 +2843,12 @@ impl SessionTab {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Aplicación de pantalla completa detectada")
+                        RichText::new(t("Aplicación de pantalla completa detectada"))
                             .small()
                             .color(theme::AMBER),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Usar terminal real").clicked() {
+                        if ui.button(t("Usar terminal real")).clicked() {
                             self.raw_mode = true;
                             self.alternate_hint = false;
                         }
@@ -3159,12 +3161,12 @@ impl SessionTab {
         let mut export = false;
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("MÉTRICAS").small().color(theme::MUTED));
+            ui.label(RichText::new(t("MÉTRICAS")).small().color(theme::MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.metrics.latest.is_some() && ui.small_button("Exportar").clicked() {
+                if self.metrics.latest.is_some() && ui.small_button(t("Exportar")).clicked() {
                     export = true;
                 }
-                ui.label(RichText::new("cada 2 s").small().color(theme::MUTED));
+                ui.label(RichText::new(t("cada 2 s")).small().color(theme::MUTED));
             });
         });
         ui.label(RichText::new(&self.title).strong().size(17.0));
@@ -3243,7 +3245,7 @@ impl SessionTab {
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("CONTENEDOR").small().color(theme::MUTED));
+                            ui.label(RichText::new(t("CONTENEDOR")).small().color(theme::MUTED));
                             ui.label(RichText::new(container).strong().small());
                         });
                         ui.label(RichText::new(detail).small().color(theme::MUTED));
@@ -3332,7 +3334,7 @@ impl SessionTab {
                 egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(
                     ui,
                     |ui| {
-                        ui.label(RichText::new("CARGA MEDIA").small().color(theme::MUTED));
+                        ui.label(RichText::new(t("CARGA MEDIA")).small().color(theme::MUTED));
                         ui.horizontal(|ui| {
                             for (label, value) in
                                 [("1m", load[0]), ("5m", load[1]), ("15m", load[2])]
@@ -3366,10 +3368,10 @@ impl SessionTab {
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("RED").small().color(theme::MUTED));
+                            ui.label(RichText::new(t("RED")).small().color(theme::MUTED));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if has_rates {
-                                    ui.label(RichText::new("ahora").small().color(theme::MUTED));
+                                    ui.label(RichText::new(t("ahora")).small().color(theme::MUTED));
                                 }
                             });
                         });
@@ -3416,13 +3418,13 @@ impl SessionTab {
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("UPTIME").small().color(theme::MUTED));
+                        ui.label(RichText::new(t("UPTIME")).small().color(theme::MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(metrics.uptime_human()).strong());
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("MUESTRA").small().color(theme::MUTED));
+                        ui.label(RichText::new(t("MUESTRA")).small().color(theme::MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(
@@ -3443,7 +3445,7 @@ impl SessionTab {
             ui.add_space(10.0);
             if let Some(summary) = history_summary(&self.metrics.history) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Historial").small().color(theme::MUTED));
+                    ui.label(RichText::new(t("Historial")).small().color(theme::MUTED));
                     ui.label(
                         RichText::new(format!(
                             "mín {:.0}% · med {:.0}% · máx {:.0}%",
@@ -3454,23 +3456,23 @@ impl SessionTab {
                     );
                 });
             }
-            ui.label(RichText::new("CPU (últimas muestras)").small().color(theme::MUTED));
+            ui.label(RichText::new(t("CPU (últimas muestras)")).small().color(theme::MUTED));
             sparkline(ui, &self.metrics.history, &self.metrics.history_times, accent);
         } else if self.metrics.pending {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
-                ui.label(RichText::new("Midiendo el servidor…").color(theme::MUTED));
+                ui.label(RichText::new(t("Midiendo el servidor…")).color(theme::MUTED));
             });
         } else {
             ui.label(
-                RichText::new("Aún no hay métricas. Abre una sesión activa.")
+                RichText::new(t("Aún no hay métricas. Abre una sesión activa."))
                     .small()
                     .color(theme::MUTED),
             );
         }
 
         ui.add_space(8.0);
-        if ui.button("Actualizar ahora").clicked() {
+        if ui.button(t("Actualizar ahora")).clicked() {
             if !self.metrics.pending {
                 self.metrics.mark_due();
             }
@@ -4180,7 +4182,7 @@ fn render_message(
                         ui.label(text);
                     }
                 });
-                if ui.small_button("Copiar").clicked() {
+                if ui.small_button(t("Copiar")).clicked() {
                     ui.ctx().copy_text(message.text.clone());
                 }
             });
@@ -4214,7 +4216,7 @@ fn render_message(
                     ui.vertical(|ui| {
                         render_linked_text(ui, &message.text, theme::TEXT, active_match, rich);
                         ui.horizontal(|ui| {
-                            if ui.small_button("Copiar").clicked() {
+                            if ui.small_button(t("Copiar")).clicked() {
                                 ui.ctx().copy_text(message.text.clone());
                             }
                             let label = if confirming { "¿Seguro?" } else { "Reejecutar" };
@@ -4224,7 +4226,7 @@ fn render_message(
                                     "Pulsa otra vez para confirmar el comando destructivo",
                                 )
                             } else {
-                                button.on_hover_text("Enviar este comando otra vez al terminal")
+                                button.on_hover_text(t("Enviar este comando otra vez al terminal"))
                             };
                             if button.clicked() {
                                 action = Some(ChatAction::Rerun { command: command.to_owned() });
@@ -4285,11 +4287,11 @@ fn render_message(
                             // collapsed preview. The command button only shows
                             // up when the originating line is known.
                             if let Some(command) = copyable_command(message.command.as_deref()) {
-                                if ui.small_button("Copiar comando").clicked() {
+                                if ui.small_button(t("Copiar comando")).clicked() {
                                     ui.ctx().copy_text(command.to_owned());
                                 }
                             }
-                            if ui.small_button("Copiar salida").clicked() {
+                            if ui.small_button(t("Copiar salida")).clicked() {
                                 ui.ctx().copy_text(message.text.clone());
                             }
                             if long {
@@ -4416,7 +4418,7 @@ fn render_linked_text(
     for line in text.split('\n') {
         let line_length = line.chars().count();
         if line.is_empty() {
-            ui.label(RichText::new(" ").monospace().size(SIZE).color(color));
+            ui.label(RichText::new(t(" ")).monospace().size(SIZE).color(color));
         } else if is_image_placeholder(line) {
             // Detected image protocols are never decoded: the placeholder is
             // the whole rendering, and the original bytes stay out of the chat.
@@ -4461,7 +4463,7 @@ fn render_linked_text(
                                 }
                                 let response = ui
                                     .add(egui::Label::new(link).sense(Sense::click()))
-                                    .on_hover_text("Ctrl+clic para abrir en el navegador");
+                                    .on_hover_text(t("Ctrl+clic para abrir en el navegador"));
                                 if response.clicked() && ui.input(|input| input.modifiers.ctrl) {
                                     ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
                                 }
@@ -4496,7 +4498,7 @@ fn human_bytes_short(bytes: u64) -> String {
 fn core_grid(ui: &mut Ui, usage: &[f32]) {
     egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("NÚCLEOS").small().color(theme::MUTED));
+            ui.label(RichText::new(t("NÚCLEOS")).small().color(theme::MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{} hilos", usage.len())).small().color(theme::MUTED),
@@ -4565,7 +4567,7 @@ fn latency_card(ui: &mut Ui, milliseconds: f64) {
         .inner_margin(10)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("LATENCIA (ida y vuelta)").small().color(theme::MUTED));
+                ui.label(RichText::new(t("LATENCIA (ida y vuelta)")).small().color(theme::MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(latency_quality(milliseconds)).small().color(theme::MUTED),
@@ -4600,7 +4602,7 @@ fn rate_cell(ui: &mut Ui, label: &str, value: &str) {
 fn top_processes_card(ui: &mut Ui, processes: &[TopProcess]) {
     egui::Frame::new().fill(theme::CARD).corner_radius(10).inner_margin(10).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("PROCESOS").small().color(theme::MUTED));
+            ui.label(RichText::new(t("PROCESOS")).small().color(theme::MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{} con más CPU", processes.len()))

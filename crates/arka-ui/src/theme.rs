@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -201,11 +202,18 @@ pub struct UiSettings {
     pub theme: ThemeKind,
     pub font_size: u16,
     pub active_profile: Option<String>,
+    /// UI language (ARK-409).
+    pub language: Lang,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { theme: ThemeKind::Oscuro, font_size: DEFAULT_FONT_SIZE, active_profile: None }
+        Self {
+            theme: ThemeKind::Oscuro,
+            font_size: DEFAULT_FONT_SIZE,
+            active_profile: None,
+            language: Lang::Es,
+        }
     }
 }
 
@@ -222,7 +230,14 @@ impl UiSettings {
             theme: theme.kind,
             font_size: clamp_font_size(theme.font_size),
             active_profile: None,
+            language: Lang::Es,
         }
+    }
+
+    #[must_use]
+    pub fn with_language(mut self, language: Lang) -> Self {
+        self.language = language;
+        self
     }
 
     #[must_use]
@@ -256,6 +271,11 @@ impl UiSettings {
                         settings.active_profile = Some(id.to_owned());
                     }
                 }
+                "language" | "lang" | "idioma" => {
+                    if let Some(lang) = Lang::parse(value) {
+                        settings.language = lang;
+                    }
+                }
                 _ => {}
             }
         }
@@ -266,7 +286,12 @@ impl UiSettings {
     /// extra dependency is needed and unknown future keys can be ignored.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut text = format!("theme={}\nfont_size={}\n", self.theme.id(), self.font_size);
+        let mut text = format!(
+            "theme={}\nfont_size={}\nlanguage={}\n",
+            self.theme.id(),
+            self.font_size,
+            self.language.id()
+        );
         if let Some(id) = self.active_profile.as_deref().map(str::trim).filter(|id| !id.is_empty())
         {
             text.push_str(&format!("active_profile={id}\n"));
@@ -710,8 +735,17 @@ mod tests {
             theme: ThemeKind::AltoContraste,
             font_size: 16,
             active_profile: Some("6f2c1f0e-1111-4222-8333-944455556666".into()),
+            language: Lang::En,
         };
         assert_eq!(UiSettings::parse(&settings.render()), settings);
+    }
+
+    #[test]
+    fn settings_persist_the_language() {
+        let settings = UiSettings::parse("theme=oscuro\nlanguage=en\n");
+        assert_eq!(settings.language, Lang::En);
+        assert!(UiSettings::parse(&settings.render()).language == Lang::En);
+        assert_eq!(UiSettings::parse("language=fr").language, Lang::Es);
     }
 
     #[test]

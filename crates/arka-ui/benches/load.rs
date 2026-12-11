@@ -13,6 +13,10 @@ use std::{num::NonZeroU16, time::Duration};
 // `terminal.rs` re-exports a lot of UI helpers that this benchmark does not
 // exercise; without the allow the bench target would fail clippy on dead code.
 #[allow(dead_code, unused_imports)]
+#[path = "../src/i18n.rs"]
+mod i18n;
+
+#[allow(dead_code, unused_imports)]
 #[path = "../src/ansi.rs"]
 mod ansi;
 

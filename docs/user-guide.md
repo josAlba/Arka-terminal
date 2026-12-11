@@ -138,6 +138,8 @@ La búsqueda cubre el chat; el grid del terminal real no se indexa.
 
 ### Historial del terminal
 
+El idioma de la interfaz (español/inglés) y el tema se cambian en **Tu perfil → Apariencia** y se guardan al instante.
+
 El selector **Historial** de la barra del terminal permite 1k/5k/10k/50k líneas
 de scrollback. Cambiarlo reconstruye el parser y descarta el historial actual
 del grid (el chat no se toca).
