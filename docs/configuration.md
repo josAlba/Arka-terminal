@@ -36,6 +36,9 @@ defecto.
 | `history_retention_days` | entero | Días de sesiones cerradas que se conservan; `0` = siempre. |
 | `crash_reports` | `"local"` | Guarda informes de fallo en `<datos>/crashes/` (máx. 20). Apagado por defecto. |
 | `telemetry` | booleano | Contadores locales en `<datos>/telemetry.json`. Sin red y apagado por defecto. |
+| `shell_integration` | `"auto"` | Añade OSC 7/133 a bash/zsh locales con rc generados. Apagado por defecto. |
+| `update_manifest_url` | URL | Manifiesto firmado de actualizaciones (ARK-804). |
+| `update_public_key` | base64 | Clave Ed25519 que firma el manifiesto. |
 | `portable` | booleano | Guarda los datos en `./arka-data`. |
 | `data_dir` | ruta | Directorio de datos explícito. Se ignora si `ARKA_DATA_DIR` está definida. |
 | `secrets_encryption` | `"passphrase"` | Cifra `secrets.json` en reposo. La passphrase se lee del entorno; nunca se guarda en `config.json`. |
@@ -241,3 +244,36 @@ Ambas opciones están apagadas por defecto y **no envían nada por la red**:
 - `telemetry: true`: incrementa contadores locales (`launches`, `crashes`) en
   `<datos>/telemetry.json`. No hay endpoint ni peticiones de red; borrar el
   archivo reinicia los contadores.
+
+## Actualizaciones firmadas
+
+Arka **no instala nada automáticamente**. Si configuras
+`update_manifest_url` y `update_public_key`, el menú de perfil puede comprobar
+un manifiesto firmado con Ed25519, verificar el SHA-256 del artefacto y
+descargarlo en `<datos>/updates/` para que lo instales tú (o tu gestor de
+paquetes).
+
+Manifiesto:
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "Notas de la versión",
+  "artifacts": [
+    {
+      "target": "linux-x86_64",
+      "url": "https://example.com/arka-0.2.0",
+      "sha256": "hex…"
+    }
+  ],
+  "signature": "base64…"
+}
+```
+
+La firma cubre exactamente `{"version":…,"notes":…,"artifacts":[…]}` en JSON
+compacto (mismo orden). Firma con
+`packaging/sign-update-manifest.sh manifiesto.json clave.pem`, que usa `jq` y
+`openssl pkeyutl -sign -rawin`, y pega la salida en `signature`.
+
+Limitaciones: no hay instalación automática ni claves de release publicadas;
+la URL y la clave las eliges tú, así que sirve también para un servidor propio.

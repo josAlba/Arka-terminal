@@ -37,6 +37,7 @@ pub mod ssh;
 pub mod ssh_config;
 pub mod ssh_manager;
 pub mod ssh_terminal;
+pub mod updater;
 pub mod vault_file;
 pub mod workspace;
 

@@ -78,6 +78,11 @@ pub struct ArkaConfig {
     /// OSC 133 snippet to local terminals. `None` (the default) leaves the
     /// user's shell untouched. It never affects remote shells.
     pub shell_integration: Option<String>,
+    /// Signed update manifest URL. When set together with the public key,
+    /// Arka can check for updates (ARK-804).
+    pub update_manifest_url: Option<String>,
+    /// Base64 Ed25519 public key used to verify the update manifest.
+    pub update_public_key: Option<String>,
 }
 
 /// Environment values that take precedence over `config.json`.
@@ -120,6 +125,10 @@ pub struct ResolvedConfig {
     /// Whether generated bash/zsh startup files add the OSC 7/133 snippet to
     /// local terminals. Only `"auto"` enables it; remote shells are untouched.
     pub shell_integration: bool,
+    /// Signed update manifest URL, if configured.
+    pub update_manifest_url: Option<String>,
+    /// Base64 Ed25519 public key, if configured.
+    pub update_public_key: Option<String>,
     /// Path of the file that was read successfully, if any.
     pub source: Option<PathBuf>,
     /// Non-fatal problems, in Spanish, ready to show in the UI.
@@ -216,6 +225,14 @@ pub fn resolve_with(
         crash_reports,
         telemetry,
         shell_integration,
+        update_manifest_url: config
+            .update_manifest_url
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        update_public_key: config
+            .update_public_key
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         source,
         warnings,
     }

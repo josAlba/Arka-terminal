@@ -25,6 +25,10 @@ use arka_domain::{
     AlertThresholds, AuthMethod, HostId, ProfileId, ServerMetrics, SnippetId, WorkspaceContext,
 };
 use arka_infrastructure::profile_sync::{decrypt_profile_sync, encrypt_profile_sync};
+use arka_infrastructure::updater::{
+    check_for_update, current_target, download_artifact, UpdateArtifact, UpdateCheck,
+    UpdateManifest,
+};
 use arka_infrastructure::{
     AuthPromptHandle, AuthPromptRequest, HostKeyDecision, HostKeyPromptRequest, HostKeyStatus,
     Zeroizing, AUTH_PROMPT_TIMEOUT,
@@ -65,6 +69,9 @@ pub struct ArkaApp {
     active_profile: Option<ProfileId>,
     gravatar: GravatarCache,
     profile_sync: Option<ProfileSyncPanel>,
+    update_url: Option<String>,
+    update_key: Option<String>,
+    update: Option<UpdatePanel>,
     pending_profile_delete: Option<ProfileView>,
     profile_create_pending: bool,
     onboarding: Option<ProfileDraft>,
@@ -178,6 +185,22 @@ struct ForwardsPanel {
     target_host: String,
     target_port: String,
     error: Option<String>,
+}
+
+/// Signed update check state (ARK-804).
+#[derive(Default)]
+struct UpdatePanel {
+    status: Option<String>,
+    manifest: Option<UpdateManifest>,
+    artifact: Option<UpdateArtifact>,
+    downloaded: Option<String>,
+    error: Option<String>,
+    rx: Option<Receiver<UpdateMessage>>,
+}
+
+enum UpdateMessage {
+    Check(Result<UpdateCheck, String>),
+    Downloaded(Result<PathBuf, String>),
 }
 
 /// File-based encrypted profile sync (ARK-407).
@@ -1438,6 +1461,9 @@ impl ArkaApp {
             active_profile,
             gravatar: GravatarCache::default(),
             profile_sync: None,
+            update_url: runtime.config.update_manifest_url.clone(),
+            update_key: runtime.config.update_public_key.clone(),
+            update: None,
             pending_profile_delete: None,
             profile_create_pending: false,
             onboarding,
@@ -2918,6 +2944,10 @@ impl ArkaApp {
                                 edit = true;
                                 ui.close();
                             }
+                            if ui.button("Buscar actualizaciones…").clicked() {
+                                self.open_update_check();
+                                ui.close();
+                            }
                             if ui.button("Sincronizar perfil…").clicked() {
                                 self.profile_sync = Some(ProfileSyncPanel {
                                     path: self
@@ -3967,10 +3997,133 @@ impl ArkaApp {
         self.render_profile_import_confirm(ctx);
         self.render_profile_delete_confirm(ctx);
         self.render_profile_sync(ctx);
+        self.render_update(ctx);
         self.render_broadcast(ctx);
         self.render_palette(ctx);
         self.render_exec_only(ctx);
         self.render_dashboard(ctx);
+    }
+
+    fn open_update_check(&mut self) {
+        let (url, key) = match (&self.update_url, &self.update_key) {
+            (Some(url), Some(key)) => (url.clone(), key.clone()),
+            _ => {
+                self.error(
+                    "Configura update_manifest_url y update_public_key en config.json para buscar \
+                     actualizaciones.",
+                );
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = check_for_update(&url, &key, env!("CARGO_PKG_VERSION"), &current_target())
+                .map_err(|error| error.to_string());
+            let _ = sender.send(UpdateMessage::Check(result));
+        });
+        self.update = Some(UpdatePanel {
+            status: Some("Buscando actualizaciones…".to_owned()),
+            rx: Some(receiver),
+            ..UpdatePanel::default()
+        });
+    }
+
+    fn poll_update(&mut self) {
+        let Some(panel) = self.update.as_mut() else {
+            return;
+        };
+        let Some(rx) = panel.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(UpdateMessage::Check(Ok(UpdateCheck::Available { manifest, artifact }))) => {
+                panel.status = Some(format!("Versión {} disponible.", manifest.version));
+                panel.manifest = Some(manifest);
+                panel.artifact = Some(artifact);
+            }
+            Ok(UpdateMessage::Check(Ok(UpdateCheck::UpToDate { version }))) => {
+                panel.status = Some(format!("Ya estás en la última versión ({version})."));
+            }
+            Ok(UpdateMessage::Check(Ok(UpdateCheck::NoArtifactForTarget { version }))) => {
+                panel.status =
+                    Some(format!("La versión {version} no tiene binario para esta plataforma."));
+            }
+            Ok(UpdateMessage::Check(Err(error))) => panel.error = Some(error),
+            Ok(UpdateMessage::Downloaded(Ok(path))) => {
+                panel.downloaded = Some(path.display().to_string());
+            }
+            Ok(UpdateMessage::Downloaded(Err(error))) => panel.error = Some(error),
+            Err(TryRecvError::Empty) => panel.rx = Some(rx),
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+
+    fn download_update(&mut self) {
+        let Some(panel) = self.update.as_mut() else {
+            return;
+        };
+        let Some(artifact) = panel.artifact.clone() else {
+            return;
+        };
+        let dir = self.data_dir.join("updates");
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = download_artifact(&artifact, &dir).map_err(|error| error.to_string());
+            let _ = sender.send(UpdateMessage::Downloaded(result));
+        });
+        panel.rx = Some(receiver);
+        panel.status = Some("Descargando actualización…".to_owned());
+    }
+
+    fn render_update(&mut self, ctx: &egui::Context) {
+        let Some(panel) = self.update.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        let mut download = false;
+        egui::Window::new("Actualizaciones")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                if let Some(status) = &panel.status {
+                    ui.label(RichText::new(status).strong());
+                }
+                if let Some(manifest) = &panel.manifest {
+                    if !manifest.notes.is_empty() {
+                        ui.label(RichText::new(&manifest.notes).small().color(self.theme.muted));
+                    }
+                }
+                if let Some(path) = &panel.downloaded {
+                    ui.label(
+                        RichText::new(format!("Descargado en {path}. Instálalo manualmente."))
+                            .small()
+                            .color(self.theme.green),
+                    );
+                }
+                if let Some(error) = &panel.error {
+                    announce_error(ui, &self.theme, error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if panel.artifact.is_some()
+                        && panel.downloaded.is_none()
+                        && ui.button("Descargar").clicked()
+                    {
+                        download = true;
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if download {
+            self.download_update();
+        }
+        if close {
+            self.update = None;
+        }
     }
 
     fn export_profile_sync(&mut self, panel: &mut ProfileSyncPanel) {
@@ -6112,6 +6265,7 @@ impl eframe::App for ArkaApp {
             self.render_shell(ui);
         }
 
+        self.poll_update();
         self.sync_gravatar();
         self.drain_tab_events(&ctx);
         self.render_modals(&ctx);
