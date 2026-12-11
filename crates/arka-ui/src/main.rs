@@ -9,6 +9,7 @@ mod sftp_panel;
 mod shortcuts;
 mod terminal;
 mod theme;
+mod tmux;
 
 use arka_infrastructure::builder::StartupTrace;
 use eframe::egui;

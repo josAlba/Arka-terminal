@@ -21,6 +21,10 @@ mod chat_filter;
 #[path = "../src/theme.rs"]
 mod theme;
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/tmux.rs"]
+mod tmux;
+
 #[allow(dead_code)]
 #[path = "../src/terminal.rs"]
 mod terminal;

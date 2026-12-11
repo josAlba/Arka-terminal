@@ -142,6 +142,17 @@ El selector **Historial** de la barra del terminal permite 1k/5k/10k/50k líneas
 de scrollback. Cambiarlo reconstruye el parser y descarta el historial actual
 del grid (el chat no se toca).
 
+### tmux control mode
+
+La acción **Nueva pestaña tmux** (paleta **Ctrl+K** o botón `tmux`) abre
+`tmux -CC new-session -A -s arka` en una pestaña propia. Arka interpreta el
+protocolo de control: lista las ventanas, permite cambiar con los botones de la
+barra, crear (`+`) y cerrar (`x`) ventanas. Requiere `tmux` instalado.
+
+Limitaciones: el teclado no se reenvía al panel (usa la barra para cambiar de
+ventana), no se interpreta el layout completo y al cambiar de ventana solo se
+muestran los deltas nuevos.
+
 ### Paneles y pestañas
 
 - **Dividir →** / **Dividir ↓** abren un segundo panel con otra pestaña; el

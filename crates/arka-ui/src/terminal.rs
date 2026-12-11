@@ -23,7 +23,12 @@ use egui::{
 };
 use vt100::{Color as VtColor, Parser};
 
-use crate::{ansi, chat_filter::ChatFilter, theme};
+use crate::{
+    ansi,
+    chat_filter::ChatFilter,
+    theme,
+    tmux::{self, TmuxControl},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabStatus {
@@ -1583,6 +1588,11 @@ pub struct SessionTab {
     pending_resize: Option<(u16, u16)>,
     /// When `pending_resize` last changed, used by the debounce.
     resize_changed_at: Option<Instant>,
+    /// `Some` when this tab drives `tmux -CC` control mode (ARK-217).
+    pub tmux: Option<TmuxControl>,
+    /// Whether the end of the tmux client was already reported, so the generic
+    /// disconnect and the explicit `%exit` do not duplicate the message.
+    tmux_end_noted: bool,
 }
 
 impl SessionTab {
@@ -1658,7 +1668,21 @@ impl SessionTab {
             scrollback: SCROLLBACK_DEFAULT,
             pending_resize: None,
             resize_changed_at: None,
+            tmux: None,
+            tmux_end_noted: false,
         }
+    }
+
+    /// Turns the tab into a `tmux -CC` control-mode view.
+    ///
+    /// The raw grid is shown by default because control-mode tabs have no
+    /// shell prompt of their own: the grid is the active tmux pane. Normal
+    /// tabs never call this and keep their previous behavior.
+    pub fn enable_tmux_control(&mut self) {
+        self.tmux = Some(TmuxControl::new());
+        self.raw_mode = true;
+        self.rich_render = false;
+        self.tmux_end_noted = false;
     }
 
     /// Drains terminal events. Returns cwd updates reported by shell integration.
@@ -1667,23 +1691,19 @@ impl SessionTab {
         loop {
             match self.events.try_recv() {
                 Ok(TerminalEvent::Data(data)) => {
-                    if contains_bell(&data) {
-                        self.bell = true;
-                        self.bell_since_command_start = true;
-                    }
-                    let osc133 = self.osc133.feed(&String::from_utf8_lossy(&data));
-                    self.parser.process(&data);
-                    self.append_output(&data);
-                    for event in osc133 {
-                        self.apply_osc133_event(event);
-                    }
-                    self.alternate_hint = alternate_hint_visible(
-                        self.parser.screen().alternate_screen(),
-                        self.raw_mode,
-                    );
-                    if let Some(update) = self.osc7.feed(&data) {
-                        self.cwd = Some(std::path::PathBuf::from(&update.path));
-                        cwds.push(update.path);
+                    if self.tmux.is_some() {
+                        // Control-mode lines are protocol, not screen bytes:
+                        // only the active pane's `%output` reaches the grid.
+                        let outputs =
+                            self.tmux.as_mut().map_or_else(Vec::new, |control| control.feed(&data));
+                        for output in outputs {
+                            cwds.extend(self.ingest_output(&output.data));
+                        }
+                        if self.tmux.as_ref().is_some_and(|control| control.model().exited()) {
+                            self.note_tmux_end();
+                        }
+                    } else {
+                        cwds.extend(self.ingest_output(&data));
                     }
                 }
                 Ok(event) => {
@@ -1692,6 +1712,7 @@ impl SessionTab {
                         if matches!(status, TabStatus::Closed | TabStatus::Failed) {
                             let tail = self.filter.finish();
                             self.append_terminal_text(&tail);
+                            self.note_tmux_end();
                         }
                         self.push_system(message);
                     }
@@ -1703,11 +1724,61 @@ impl SessionTab {
                     }
                     let tail = self.filter.finish();
                     self.append_terminal_text(&tail);
+                    self.note_tmux_end();
                     break;
                 }
             }
         }
         cwds
+    }
+
+    /// Feeds screen bytes to the VT parser, chat transcript and shell
+    /// integrations. Returns cwd updates reported by OSC 7.
+    ///
+    /// Control-mode tabs call this only with the active pane's `%output`, so
+    /// the control-protocol lines themselves never reach the grid.
+    fn ingest_output(&mut self, data: &[u8]) -> Vec<String> {
+        let mut cwds = Vec::new();
+        if contains_bell(data) {
+            self.bell = true;
+            self.bell_since_command_start = true;
+        }
+        let osc133 = self.osc133.feed(&String::from_utf8_lossy(data));
+        self.parser.process(data);
+        self.append_output(data);
+        for event in osc133 {
+            self.apply_osc133_event(event);
+        }
+        self.alternate_hint =
+            alternate_hint_visible(self.parser.screen().alternate_screen(), self.raw_mode);
+        if let Some(update) = self.osc7.feed(data) {
+            self.cwd = Some(std::path::PathBuf::from(&update.path));
+            cwds.push(update.path);
+        }
+        cwds
+    }
+
+    /// Reports the end of a control client exactly once.
+    ///
+    /// A client that never emitted a window almost always means the wrapper
+    /// could not find `tmux`; the shell then exits with status 127 and the
+    /// protocol produced no `%window-add`. The message is Spanish and stays in
+    /// the chat so the failure is visible, not only in the PTY stream.
+    fn note_tmux_end(&mut self) {
+        if self.tmux.is_none() || self.tmux_end_noted {
+            return;
+        }
+        self.tmux_end_noted = true;
+        let (exited, has_windows) = self.tmux.as_ref().map_or((false, false), |control| {
+            (control.model().exited(), !control.model().windows().is_empty())
+        });
+        if exited {
+            self.push_system("tmux terminó.");
+        } else if !has_windows {
+            self.push_system(
+                "No se pudo iniciar tmux. Comprueba que está instalado y disponible en PATH.",
+            );
+        }
     }
 
     fn append_output(&mut self, bytes: &[u8]) {
@@ -2179,6 +2250,10 @@ impl SessionTab {
         // raw view before the deadline.
         self.flush_resize_if_stable(app);
         self.render_toolbar(ui);
+        if self.tmux.is_some() {
+            ui.separator();
+            self.render_tmux_bar(ui, app);
+        }
         ui.separator();
         self.window_focused = ui.ctx().input(|input| input.focused);
         self.alternate_hint =
@@ -2187,6 +2262,75 @@ impl SessionTab {
             self.render_raw(ui, app, accent);
         } else {
             self.render_chat(ui, app, profile, accent);
+        }
+    }
+
+    /// Window bar of a `tmux -CC` tab.
+    ///
+    /// It only reads the model and dispatches control commands through the
+    /// application; no business rule lives here. Switching updates the local
+    /// model optimistically so the highlight responds immediately, while the
+    /// `select-window` command asks tmux to do the same.
+    fn render_tmux_bar(&mut self, ui: &mut Ui, app: &Arc<Application>) {
+        let Some(control) = self.tmux.as_ref() else {
+            return;
+        };
+        let windows: Vec<(u32, String)> = control
+            .model()
+            .windows()
+            .iter()
+            .map(|window| (window.id, window.name.clone()))
+            .collect();
+        let active = control.model().active_window();
+        let exited = control.model().exited();
+        let mut select = None;
+        let mut command = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("tmux").small().strong().color(theme::AMBER));
+            if exited {
+                ui.label(RichText::new("cliente terminado").small().color(theme::MUTED));
+            } else if windows.is_empty() {
+                ui.label(RichText::new("iniciando…").small().color(theme::MUTED));
+            }
+            for (id, name) in &windows {
+                if ui
+                    .selectable_label(active == Some(*id), format!("{name} @{id}"))
+                    .on_hover_text("Cambiar a esta ventana (select-window)")
+                    .clicked()
+                    && active != Some(*id)
+                {
+                    select = Some(*id);
+                }
+            }
+            if !exited {
+                if ui.small_button("+").on_hover_text("Nueva ventana (new-window)").clicked() {
+                    command = Some(tmux::NEW_WINDOW_COMMAND.to_owned());
+                }
+                if ui
+                    .small_button("x")
+                    .on_hover_text("Cerrar la ventana activa (kill-window)")
+                    .clicked()
+                {
+                    command = Some(tmux::KILL_WINDOW_COMMAND.to_owned());
+                }
+            }
+            ui.label(
+                RichText::new("el teclado no se reenvía al panel").small().color(theme::MUTED),
+            );
+        });
+        if let Some(id) = select {
+            if let Some(control) = self.tmux.as_mut() {
+                control.model_mut().select(id);
+            }
+            command = Some(tmux::select_window_command(id));
+        }
+        let Some(command) = command else {
+            return;
+        };
+        if let Err(error) =
+            app.dispatch(WriteToSession { session_id: self.id, data: command.into_bytes() })
+        {
+            self.push_system(format!("No se pudo enviar el comando a tmux: {error}"));
         }
     }
 
@@ -2864,7 +3008,9 @@ impl SessionTab {
             painter.text(position, Align2::LEFT_TOP, &self.ime_preedit, font.clone(), theme::AMBER);
         }
 
-        if response.has_focus() {
+        // In tmux control mode the keyboard belongs to the tmux client;
+        // window actions are buttons, not raw key bytes.
+        if response.has_focus() && self.tmux.is_none() {
             let application_cursor = self.parser.screen().application_cursor();
             let events = ui.input(|input| input.events.clone());
             for event in events {

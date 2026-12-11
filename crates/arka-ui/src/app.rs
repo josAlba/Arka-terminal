@@ -485,6 +485,7 @@ enum PaletteAction {
     Dashboard,
     Broadcast,
     Voice,
+    Tmux,
 }
 
 impl PaletteAction {
@@ -506,6 +507,7 @@ impl PaletteAction {
             Self::OpenChanges => "Abrir cambios".to_owned(),
             Self::Dashboard => "Dashboard de hosts".to_owned(),
             Self::Voice => "Dictado por voz".to_owned(),
+            Self::Tmux => "Nueva pestaña tmux".to_owned(),
             Self::Broadcast => "Broadcast a pestañas".to_owned(),
         }
     }
@@ -1982,6 +1984,53 @@ impl ArkaApp {
         }
     }
 
+    /// Opens a control-mode tmux session as its own tab (ARK-217).
+    fn open_tmux(&mut self) {
+        #[cfg(not(unix))]
+        {
+            self.error("El modo control de tmux solo está soportado en Linux y macOS.");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = self.data_dir.join("integrations");
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                self.error(format!("No se pudo crear {}: {error}", dir.display()));
+                return;
+            }
+            let script = dir.join("tmux-control.sh");
+            if let Err(error) = std::fs::write(&script, crate::tmux::wrapper_script()) {
+                self.error(format!("No se pudo escribir {}: {error}", script.display()));
+                return;
+            }
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
+            match self.application.dispatch(OpenLocalTerminal {
+                cols: 120,
+                rows: 32,
+                shell: Some(script.display().to_string()),
+            }) {
+                Ok(opened) => {
+                    let mut tab = SessionTab::new(
+                        opened.session_id,
+                        None,
+                        "tmux".into(),
+                        "control mode".into(),
+                        opened.events,
+                        32,
+                        120,
+                    );
+                    tab.enable_tmux_control();
+                    if let Ok(cwd) = std::env::current_dir() {
+                        tab.cwd = Some(cwd);
+                    }
+                    self.tabs.push(tab);
+                    self.active = Some(self.tabs.len() - 1);
+                }
+                Err(error) => self.error(format!("No se pudo abrir tmux: {error}")),
+            }
+        }
+    }
+
     fn open_local(&mut self) {
         match self.application.dispatch(OpenLocalTerminal { cols: 120, rows: 32, shell: None }) {
             Ok(opened) => {
@@ -2546,6 +2595,7 @@ impl ArkaApp {
             PaletteAction::Dashboard,
             PaletteAction::Broadcast,
             PaletteAction::Voice,
+            PaletteAction::Tmux,
         ]);
         actions
     }
@@ -2631,6 +2681,7 @@ impl ArkaApp {
             }
             PaletteAction::Dashboard => self.dashboard = true,
             PaletteAction::Voice => self.start_voice(),
+            PaletteAction::Tmux => self.open_tmux(),
             PaletteAction::OpenChanges => {
                 let root = self
                     .git
