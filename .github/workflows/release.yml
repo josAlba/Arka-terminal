@@ -137,8 +137,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          shopt -s nullglob
-          FILES=("${ASSET}".tar.gz "${ASSET}".zip "${ASSET}".dmg)
+          FILES=()
+          for candidate in "${ASSET}.tar.gz" "${ASSET}.zip" "${ASSET}.dmg"; do
+            if [ -f "$candidate" ]; then
+              FILES+=("$candidate")
+            fi
+          done
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "::error::No se encontró el artefacto de ${ASSET}."
             exit 1
